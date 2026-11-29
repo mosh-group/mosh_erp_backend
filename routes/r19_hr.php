@@ -1,10 +1,13 @@
 <?php
 // Included by routes/web.php inside its existing api.session group.
 use Illuminate\Support\Facades\Route;
-use App\Http\Controllers\R19HrController;
+use App\Http\Controllers\{ExternalContactController,R19HrController};
 
 Route::get('r19/hr', [R19HrController::class, 'index']);
 Route::get('r19/hr/presence', [R19HrController::class, 'presence']);
+Route::get('r19/hr/external-contacts', [ExternalContactController::class, 'index']);
+Route::post('r19/hr/external-contacts', [ExternalContactController::class, 'store']);
+Route::put('r19/hr/external-contacts/{id}', [ExternalContactController::class, 'update'])->whereUlid('id');
 Route::get('r19/hr/compensation', [R19HrController::class, 'compensation']);
 Route::put('r19/hr/compensation', [R19HrController::class, 'saveCompensation']);
 Route::get('r19/hr/employees/{id}/compensation', [R19HrController::class, 'compensation']);

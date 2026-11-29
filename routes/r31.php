@@ -4,6 +4,7 @@ use App\Http\Controllers\{R31UploadController,R31ItController};
 Route::get('files-upload/limits',[R31UploadController::class,'limits']);
 Route::post('files-upload/start',[R31UploadController::class,'begin']);
 Route::put('files-upload/{id}/parts/{part}',[R31UploadController::class,'part'])->where('id','[a-f0-9]{64}')->where('part','[0-9]{1,12}');
+Route::put('files-upload/{id}/bytes/{offset}',[R31UploadController::class,'append'])->where('id','[a-f0-9]{64}')->where('offset','[0-9]{1,16}');
 Route::post('files-upload/{id}/complete',[R31UploadController::class,'complete'])->where('id','[a-f0-9]{64}');
 Route::delete('files-upload/{id}',[R31UploadController::class,'cancel'])->where('id','[a-f0-9]{64}');
 Route::prefix('it')->group(function(){

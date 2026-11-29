@@ -2,6 +2,7 @@
 namespace App\Support;
 
 use App\Models\{Announcement, AdminDecision, Setting, SupportRequest, Task, User};
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\{DB, Validator};
 use Illuminate\Support\Str;
 
@@ -11,6 +12,7 @@ use Illuminate\Support\Str;
 final class R19Notifications
 {
     private const CIRCULAR_PREFIX = 'r19-administrative-circular:';
+    private const ROUTINE_TASK_NOTICE_SOURCE = 'task-transaction-v1';
 
     public static function publishCircular(User $actor, array $input): array
     {
@@ -82,8 +84,127 @@ final class R19Notifications
 
     private static function key(User $user): string
     {
-        return 'r19-notifications:'.hash('sha256', (string) $user->id);
+        return self::keyForAccount((string) $user->id);
     }
+
+    private static function keyForAccount(string $accountId): string
+    {
+        return 'r19-notifications:'.hash('sha256', $accountId);
+    }
+
+    public static function version(User $user): int
+    {
+        return (int) Setting::whereKey(self::key($user))->value('version');
+    }
+
+    /** Called by the normal task write transaction, under its business lock. */
+    public static function observeTaskChange(User $actor, ?array $previous, ?array $task): void
+    {
+        $taskId = (string) ($task['id'] ?? $previous['id'] ?? '');
+        $assignee = self::assignee($task ?? []);
+        $priorAssignee = self::assignee($previous ?? []);
+        $assignment = $assignee !== $priorAssignee;
+        $visible = $task !== null && self::routineTaskVisible($task);
+
+        if ($priorAssignee !== '' && ($assignment || !$visible)) {
+            self::removeRoutineNotices($priorAssignee, $taskId);
+        }
+        $open = ['new', 'in_progress'];
+        $activeChange = in_array($task['status'] ?? '', $open, true)
+            || (!$assignment && in_array($previous['status'] ?? '', $open, true));
+        if (!$visible || !$activeChange || $assignee === '' || $assignee === (string) $actor->employee_id) {
+            return;
+        }
+        if ($assignment && self::isUrgentTask($task)) {
+            // The existing urgent source already has a notice for this assignment.
+            return;
+        }
+        if (!$assignment && (!self::materialTaskChange($previous ?? [], $task)
+            || (!empty($task['returnedForRevision']) && ($previous['employeeState'] ?? '') === 'submitted'))) {
+            return;
+        }
+
+        $recipient = User::where('employee_id', $assignee)->where('active', true)
+            ->first(['id', 'employee_id', 'department', 'role_id', 'active', 'is_root', 'must_change', 'data']);
+        if (!$recipient || $recipient->is($actor) || !self::canSeeRoutineTask($recipient, $task)) {
+            return;
+        }
+
+        $event = $assignment ? 'assignment' : 'update';
+        $id = self::id('task:'.$taskId.':'.$recipient->id.':'.$event.':'.(int) ($task['_version'] ?? 0));
+        $key = self::key($recipient);
+        $box = R19Store::get($key) ?? ['items' => [], '_version' => 0];
+        if (isset($box['items'][$id])) {
+            return;
+        }
+        $title = (string) (($task['title'] ?? '') ?: ($task['service'] ?? 'مهمة'));
+        $box['items'][$id] = [
+            'id' => $id, 'type' => 'task', 'taskEvent' => $event, 'taskId' => $taskId,
+            'eventSource' => self::ROUTINE_TASK_NOTICE_SOURCE,
+            'title' => ($assignment ? 'مهمة جديدة: ' : 'تحديث مهمة: ').$title,
+            'body' => $assignment ? 'تم إسناد المهمة إليك.' : 'تم تعديل تفاصيل المهمة المسندة إليك.',
+            'recipientIds' => [$assignee],
+            'source' => $actor->name, 'sourceId' => '', 'details' => '', 'urgent' => false,
+            'createdAt' => (string) ($task['updatedAt'] ?? now()->toIso8601String()),
+        ];
+
+        R19Store::put($key, $box, $box['_version']);
+    }
+
+    private static function assignee(array $task): string
+    {
+        return (string) (array_key_exists('assigneeId', $task) ? $task['assigneeId'] : ($task['employeeId'] ?? ''));
+    }
+
+    private static function isUrgentTask(array $task): bool
+    {
+        return (bool) ($task['isUrgent'] ?? $task['urgent'] ?? (($task['priority'] ?? '') === 'urgent'));
+    }
+
+    private static function routineTaskVisible(array $task): bool
+    {
+        return empty($task['deletedAt']) && empty($task['sharedTeamContainer']) && empty($task['sharedDistributionRoot'])
+            && ($task['sharedNodeType'] ?? '') !== 'team'
+            && !in_array($task['status'] ?? '', ['cancelled', 'canceled', 'deleted', 'shared_container'], true);
+    }
+
+    private static function canSeeRoutineTask(User $user, array $task): bool
+    {
+        return self::routineTaskVisible($task) && RecordAccess::taskOwn($user, $task)
+            && RecordAccess::readable($user, 'tasks', $task, 'details');
+    }
+
+    private static function materialTaskChange(array $previous, array $task): bool
+    {
+        foreach (['title', 'description', 'notes', 'dueDate', 'customer', 'customerId', 'department', 'status',
+            'serviceCode', 'serviceDescription'] as $field) {
+            if (($previous[$field] ?? '') !== ($task[$field] ?? '')) {
+                return true;
+            }
+        }
+
+        return ($task['employeeState'] ?? '') === 'finished' && ($previous['employeeState'] ?? '') !== 'finished';
+    }
+
+    private static function removeRoutineNotices(string $assignee, string $taskId): void
+    {
+        $accountId = User::where('employee_id', $assignee)->value('id');
+        if (!$accountId) {
+            return;
+        }
+        $key = self::keyForAccount((string) $accountId);
+        $box = R19Store::get($key);
+        if (empty($box['items'])) {
+            return;
+        }
+        $items = array_filter($box['items'], fn ($notice) =>
+            ($notice['taskId'] ?? '') !== $taskId
+            || ($notice['eventSource'] ?? '') !== self::ROUTINE_TASK_NOTICE_SOURCE);
+        if (count($items) !== count($box['items'])) {
+            R19Store::put($key, ['items' => $items], $box['_version']);
+        }
+    }
+
 
     private static function owner(User $user): string
     {
@@ -167,7 +288,7 @@ final class R19Notifications
             // manufacture an upgrade backlog for old completed work.
             if (in_array(strtolower((string) ($d['status'] ?? '')), ['completed','cancelled','canceled','deleted','done','archived','archived_invoiced','archived_no_invoice','invoiced','awaiting_invoice','no_invoice'], true)) continue;
             $title = (string) (($d['title'] ?? '') ?: ($d['service'] ?? 'مهمة'));
-            $urgent = (bool) ($d['isUrgent'] ?? $d['urgent'] ?? (($d['priority'] ?? '') === 'urgent'));
+            $urgent = self::isUrgentTask($d);
             $base = ['type' => 'task', 'taskId' => (string) $task->id, 'recipientIds' => [$recipient],
                 'source' => (string) ($d['department'] ?? 'مدير القسم'), 'sourceId' => '',
                 'details' => '', 'urgent' => $urgent];
@@ -301,20 +422,25 @@ final class R19Notifications
     }
 
     /** Authorization is checked again for retained delivery snapshots. */
-    private static function visible(User $user, array $notice): bool
+    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null): bool
     {
         if (!$user->active) return false;
         if (($notice['type'] ?? '') === 'task') {
-            $task = Task::find((string) ($notice['taskId'] ?? ''));
+            $taskId = (string) ($notice['taskId'] ?? '');
+            $task = $taskSnapshots === null ? Task::find($taskId) : $taskSnapshots->get($taskId);
             if (($notice['taskEvent'] ?? '') === 'approval') {
                 if (!$task) return false;
                 $d = $task->document();
                 return self::canReviewTask($user, $d, self::managedDepartments($user))
                     && ($notice['id'] ?? '') === self::reviewNoticeId($user, $d);
             }
+            if (in_array($notice['taskEvent'] ?? '', ['assignment', 'update'], true)) {
+                return ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE
+                    && in_array(self::owner($user), $notice['recipientIds'] ?? [], true)
+                    && $task && self::canSeeRoutineTask($user, $task->document());
+            }
             if (!$task || !self::canSeeTask($user, $task->document())) return false;
-            // Hide legacy routine-assignment notices that may already exist in an inbox
-            // from R19/R20. Keep only urgency and revision events.
+            // Older routine snapshots without explicit event types remain hidden.
             $event = (string) ($notice['taskEvent'] ?? '');
             if (in_array($event, ['urgent', 'revision'], true)) return true;
             if (str_starts_with((string) ($notice['title'] ?? ''), 'مطلوب تعديل:')) return true;
@@ -368,7 +494,14 @@ final class R19Notifications
 
     private static function project(User $user, array $box): array
     {
-        $stored = array_filter($box['items'] ?? [], fn($item) => is_array($item) && self::visible($user, $item));
+        $items = array_filter($box['items'] ?? [], 'is_array');
+        $taskIds = array_filter(array_unique(array_column(array_filter($items,
+            fn (array $notice) => ($notice['type'] ?? '') === 'task'), 'taskId')), fn ($id) => (string) $id !== '');
+        $taskSnapshots = collect();
+        foreach (array_chunk($taskIds, 400) as $batch) {
+            $taskSnapshots = $taskSnapshots->union(Task::whereIn('id', $batch)->get()->keyBy('id'));
+        }
+        $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots));
         $items = array_values($stored + self::activeCirculars($user));
         foreach ($items as &$item) {
             if ($item['type'] === 'administrative-circular') {

@@ -9,6 +9,7 @@ final class ChunkStorage
     // Representational limit only; there is no configured per-file business ceiling.
     public const MAX_BYTES = PHP_INT_MAX;
     public const PART_BYTES = 256 * 1024;
+    public const STREAM_BYTES = 4 * 1024 * 1024;
     private const TTL = 86400;
     public function __construct(private string $root) {}
     private function folder(string $owner): string {
@@ -48,7 +49,12 @@ final class ChunkStorage
         $m=json_decode(file_get_contents($dir.'/meta.json'),true,32,JSON_THROW_ON_ERROR);
         if(($m['expiresAt']??0)<time())throw new \DomainException('انتهت جلسة رفع الملف؛ أعد اختياره.');return $m;
     }
-    private function view(array $m): array {return ['id'=>$m['id'],'chunkSize'=>self::PART_BYTES,'parts'=>$m['parts'],'received'=>array_map('intval',array_keys($m['received']??[])),'complete'=>isset($m['result'])];}
+    private function view(array $m,string $dir): array {
+        if (!empty($m['stream'])) {
+            return ['id'=>$m['id'],'chunkSize'=>self::STREAM_BYTES,'transport'=>'binary',
+                'offset'=>isset($m['result']) ? $m['size'] : $this->streamSize($dir),'complete'=>isset($m['result'])];
+        }
+        return ['id'=>$m['id'],'chunkSize'=>self::PART_BYTES,'parts'=>$m['parts'],'received'=>array_map('intval',array_keys($m['received']??[])),'complete'=>isset($m['result'])];}
     public function begin(string $owner,array $input): array {
         self::validateName((string)($input['name']??''));$size=$input['size']??0;
         if(!is_int($size)||$size<1)throw new \DomainException('حجم الملف غير صالح أو الملف فارغ.');
@@ -60,13 +66,14 @@ final class ChunkStorage
         $id=hash('sha256',$owner.'|'.$key);$root=$this->folder($owner);$this->prune($root);
         $lock=fopen($root.'/quota.lock','c');if(!$lock)throw new \RuntimeException('تعذر فتح مساحة الرفع.');
         try {flock($lock,LOCK_EX);
-            return $this->locked($owner,$id,function($dir)use($id,$spec,$root){
-                if(is_file($dir.'/meta.json')){$m=$this->load($dir);foreach($spec as $k=>$v)if(($m[$k]??null)!==$v)throw new \DomainException('مفتاح الرفع مستخدم لملف مختلف.');return $this->view($m);}
+            return $this->locked($owner,$id,function($dir)use($id,$spec,$root,$input){
+                if(is_file($dir.'/meta.json')){$m=$this->load($dir);foreach($spec as $k=>$v)if(($m[$k]??null)!==$v)throw new \DomainException('مفتاح الرفع مستخدم لملف مختلف.');return $this->view($m,$dir);}
                 $open=0;foreach(glob($root.'/*/meta.json')?:[] as $f){$x=json_decode(file_get_contents($f),true);if(empty($x['result'])&&($x['expiresAt']??0)>time())$open++;}
                 if($open>=12)throw new \DomainException('لديك 12 عملية رفع غير مكتملة؛ أكملها أو ألغها قبل إضافة ملفات.');
                 $this->space($dir, $spec['size']);
                 $m=$spec+['id'=>$id,'parts'=>(int)ceil($spec['size']/self::PART_BYTES),'received'=>[],'expiresAt'=>time()+self::TTL];
-                $this->atomic($dir.'/meta.json',json_encode($m,JSON_THROW_ON_ERROR));return $this->view($m);
+                if (!empty($input['stream'])) $m['stream']=true;
+                $this->atomic($dir.'/meta.json',json_encode($m,JSON_THROW_ON_ERROR));return $this->view($m,$dir);
             },true);
         }finally{flock($lock,LOCK_UN);fclose($lock);}
     }
@@ -74,7 +81,7 @@ final class ChunkStorage
         if(strlen($base64)>4*(int)ceil(self::PART_BYTES/3))throw new \DomainException('جزء الرفع أكبر من المسموح.');
         $bytes=base64_decode($base64,true);if($bytes===false)throw new \DomainException('جزء الملف تالف.');
         return $this->locked($owner,$id,function($dir)use($index,$bytes){
-            $m=$this->load($dir);if($index<0||$index>=$m['parts'])throw new \DomainException('رقم جزء غير صالح.');
+            $m=$this->load($dir);if (!empty($m['stream'])) throw new \DomainException('جلسة الرفع تتطلب أجزاء ثنائية.');if($index<0||$index>=$m['parts'])throw new \DomainException('رقم جزء غير صالح.');
             $expected=min(self::PART_BYTES,$m['size']-$index*self::PART_BYTES);if(strlen($bytes)!==$expected)throw new \DomainException('حجم جزء الملف غير مطابق.');
             $hash=hash('sha256',$bytes);
             if(isset($m['received'][$index])) {if(!hash_equals($m['received'][$index],$hash))throw new \DomainException('الجزء المكرر مختلف؛ لم يُستبدل الجزء المحفوظ.');return ['index'=>$index,'received'=>count($m['received'])];}
@@ -84,12 +91,92 @@ final class ChunkStorage
             $this->atomic($dir.'/meta.json',json_encode($m,JSON_THROW_ON_ERROR));return ['index'=>$index,'received'=>count($m['received'])];
         });
     }
+    private function streamSize(string $dir): int
+    {
+        $path = $dir.'/payload';
+        clearstatcache(true,$path);
+        if (!is_file($path)) return 0;
+        $size = filesize($path);
+        if ($size === false) throw new \RuntimeException('تعذر قراءة حجم المرفق.');
+        return $size;
+    }
+
+    public function append(string $owner,string $id,int $offset,string $bytes): array
+    {
+        $length = strlen($bytes);
+        if ($length === 0 || $length > self::STREAM_BYTES) {
+            throw new \DomainException('حجم جزء الرفع غير صالح.');
+        }
+
+        return $this->locked($owner,$id,function ($dir) use ($offset,$bytes,$length) {
+            $m = $this->load($dir);
+            if (empty($m['stream']) || isset($m['result'])) {
+                throw new \DomainException('جلسة الرفع غير متاحة لاستلام أجزاء جديدة.');
+            }
+
+            $received = $this->streamSize($dir);
+            if ($offset < 0 || $offset > $received || $length > $m['size'] - $offset) {
+                throw new \DomainException('موضع جزء الملف غير مطابق؛ أعد المحاولة لاستكمال الرفع.');
+            }
+
+            $path = $dir.'/payload';
+            $overlap = min($length,$received - $offset);
+            $remaining = $length - $overlap;
+            if ($remaining > 0) $this->space($dir,$remaining);
+            $file = @fopen($path,'c+b');
+            if (!$file) throw new \RuntimeException('تعذر فتح المرفق للكتابة.');
+            try {
+                if ($overlap > 0) {
+                    if (fseek($file,$offset) !== 0) throw new \RuntimeException('تعذر قراءة جزء المرفق.');
+                    if (stream_get_contents($file,$overlap) !== substr($bytes,0,$overlap)) {
+                        throw new \DomainException('الجزء المكرر مختلف؛ لم يُستبدل الجزء المحفوظ.');
+                    }
+                }
+                if ($remaining > 0) {
+                    if (fseek($file,$received) !== 0) throw new \RuntimeException('تعذر تحديد موضع الكتابة.');
+                    if (@fwrite($file,substr($bytes,$overlap)) !== $remaining || !fflush($file)) {
+                        @ftruncate($file,$received);
+                        throw new \RuntimeException('تعذرت كتابة جزء المرفق كاملاً.');
+                    }
+                }
+            } finally {
+                fclose($file);
+            }
+
+            $m['expiresAt'] = time() + self::TTL;
+            $this->atomic($dir.'/meta.json',json_encode($m,JSON_THROW_ON_ERROR));
+            return ['offset' => $received + $remaining];
+        });
+    }
+
+    private function finishStream(string $dir,array $m,callable $finalizer): array
+    {
+        if ($this->streamSize($dir) !== $m['size']) {
+            throw new \DomainException('لم تصل كل أجزاء الملف؛ أعد المحاولة لاستكمالها.');
+        }
+        if (function_exists('set_time_limit')) @set_time_limit(0);
+
+        $path = $dir.'/payload';
+        $hash = hash_file('sha256',$path);
+        if ($hash === false || !hash_equals($m['sha256'],$hash)) {
+            throw new \DomainException('بصمة الملف غير مطابقة؛ لم يتم حفظ المرفق.');
+        }
+
+        $result = $finalizer($path,$m);
+        $m['result'] = $result;
+        $m['expiresAt'] = time() + self::TTL;
+        $this->atomic($dir.'/meta.json',json_encode($m,JSON_THROW_ON_ERROR));
+        @unlink($path);
+        return $result;
+    }
+
     /** Finalizer validates/stores the file through the normal private attachment service. */
     public function complete(string $owner,string $id,callable $finalizer,?callable $authorize=null): array {
         return $this->locked($owner,$id,function($dir)use($finalizer,$authorize){
             $m=$this->load($dir);
             if($authorize) $authorize($m);
             if(isset($m['result']))return $m['result'];
+            if (!empty($m['stream'])) return $this->finishStream($dir,$m,$finalizer);
             if(count($m['received'])!==$m['parts'])throw new \DomainException('لم تصل كل أجزاء الملف؛ أعد المحاولة لاستكمالها.');
             $this->space($dir,$m['size']);
             if(function_exists('set_time_limit')) @set_time_limit(0);
@@ -101,6 +188,6 @@ final class ChunkStorage
             }finally{if(is_file($path))@unlink($path);}
         });
     }
-    public function cancel(string $owner,string $id): void {$this->locked($owner,$id,function($dir){$m=$this->load($dir);if(isset($m['result']))return;foreach(glob($dir.'/*.part')?:[] as $f)@unlink($f);@unlink($dir.'/meta.json');});}
-    private function prune(string $root): void {foreach(glob($root.'/*/meta.json')?:[] as $f){$m=json_decode(@file_get_contents($f)?:'{}',true);if(($m['expiresAt']??PHP_INT_MAX)>=time())continue;$d=dirname($f);$l=@fopen($d.'/lock','c');if(!$l)continue;if(flock($l,LOCK_EX|LOCK_NB)){foreach(glob($d.'/*')?:[] as $p)if(is_file($p)&&basename($p)!=='lock')@unlink($p);flock($l,LOCK_UN);}fclose($l);}}
+    public function cancel(string $owner,string $id): void {$this->locked($owner,$id,function($dir){$m=$this->load($dir);if(isset($m['result']))return;foreach(glob($dir.'/*.part')?:[] as $f)@unlink($f);if(is_file($dir.'/payload'))@unlink($dir.'/payload');@unlink($dir.'/meta.json');});}
+    private function prune(string $root): void {foreach(glob($root.'/*/meta.json')?:[] as $f){$m=json_decode(@file_get_contents($f)?:'{}',true);if(($m['expiresAt']??PHP_INT_MAX)>=time())continue;$d=dirname($f);$l=@fopen($d.'/lock','c');if(!$l)continue;if(flock($l,LOCK_EX|LOCK_NB)){$current=json_decode(@file_get_contents($f)?:'{}',true);if(($current['expiresAt']??PHP_INT_MAX)<time()){foreach(glob($d.'/*')?:[] as $p)if(is_file($p)&&basename($p)!=='lock')@unlink($p);}flock($l,LOCK_UN);}fclose($l);}}
 }
