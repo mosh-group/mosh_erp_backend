@@ -5,6 +5,10 @@ namespace App\Models;
 use App\Support\{ExternalContactDirectory, R19HrCompensation};
 use Illuminate\Database\Eloquent\{Builder, Model};
 
+/**
+ * @method static Builder<StoredFile> includingHrCompensation()
+ * @method static Builder<StoredFile> includingPrivateHrAttachments()
+ */
 class StoredFile extends Model
 {
     private const HR_COMPENSATION_SCOPE = 'private-hr-compensation';
