@@ -5,11 +5,11 @@ use App\Models\{AuditEvent, Customer, Employee, FileLink, Setting, StoredFile, T
 use App\Support\{R19Attendance, R19HrWorkflow, R19Store};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
-use Illuminate\Support\Carbon;
+use Illuminate\Support\{Carbon, Collection};
 use Illuminate\Support\Facades\{DB, Storage};
 use Tests\TestCase;
 
-/** Full HTTP decisions against an isolated :memory: database. No user data,
+/** Full HTTP decisions against the dedicated MySQL test database. No user data,
  * storage, device or production seed is touched by these fixtures. */
 class R19HrWorkflowTest extends TestCase
 {
@@ -20,8 +20,16 @@ class R19HrWorkflowTest extends TestCase
 
     protected function beforeRefreshingDatabase(): void
     {
-        if (config('database.default') !== 'sqlite' || config('database.connections.sqlite.database') !== ':memory:') {
-            throw new \RuntimeException('R19 tests require an isolated SQLite :memory: database.');
+        if (!$this->app->environment('testing') || config('database.default') !== 'mysql') {
+            throw new \RuntimeException('Run this test with phpunit.mysql.xml.');
+        }
+
+        $connection = DB::connection('mysql');
+        if ($connection->getDriverName() !== 'mysql' ||
+            $connection->getDatabaseName() !== 'mosherptest' ||
+            $connection->getConfig('username') !== 'mosherptest' ||
+            $connection->getPdo()->query('SELECT DATABASE()')->fetchColumn() !== 'mosherptest') {
+            throw new \RuntimeException('This test requires the dedicated mosherptest database and user.');
         }
     }
 
@@ -91,7 +99,7 @@ class R19HrWorkflowTest extends TestCase
     {
         $this->asRole($role);
         $rows = $this->getJson('/api/r19/hr?date='.$date)->assertOk()->json('data.attendance');
-        return collect($rows)->firstWhere('employeeId', 'E') ?? [];
+        return (new Collection($rows))->firstWhere('employeeId', 'E') ?? [];
     }
     private function overtimePayload(array $row, string $decision, array $extra = []): array
     {
@@ -441,7 +449,10 @@ class R19HrWorkflowTest extends TestCase
         $this->asRole('hr');
         $this->postJson('/api/r19/hr/disciplinary/'.$r['id'].'/decision', ['decision' => 'approve', 'version' => 1, 'requestId' => $this->key()])->assertConflict();
         $this->assertSame(2, AuditEvent::where('resource', 'r19-disciplinary')->count());
-        $tx = DB::table('transactions')->where('actor_id', 'U-A')->value('id'); $this->asRole('admin');
+        $transactions = DB::table('transactions');
+        $transactions->where('actor_id', 'U-A');
+        $tx = $transactions->value('id');
+        $this->asRole('admin');
         $this->withHeader('Idempotency-Key', 'r19-deny-generic-undo')->postJson('/api/transactions/'.$tx.'/undo')->assertConflict();
     }
 
@@ -461,7 +472,7 @@ class R19HrWorkflowTest extends TestCase
         $this->asRole('manager');
         $file = $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('evidence.txt', 'real test attachment'), 'key' => 'R19-PROOF'])->assertCreated()->json('data');
         $r = $this->createRequest(['attachments' => [['key' => $file['key']]]]);
-        $this->assertSame('evidence.txt', $r['attachments'][0]['name']); $this->assertSame(1, FileLink::count());
+        $this->assertSame('evidence.txt', $r['attachments'][0]['name']); $this->assertSame(1, DB::table('file_links')->count());
         $this->deleteJson('/api/files/'.$file['key'])->assertConflict();
         foreach (['employee', 'other'] as $role) { $this->asRole($role); $this->get('/api/files/'.$file['key'].'/content')->assertNotFound(); }
         $this->asRole('admin'); $this->get('/api/files/'.$file['key'].'/content')->assertOk();
@@ -577,7 +588,7 @@ class R19HrWorkflowTest extends TestCase
         $records[] = ['date' => '2026-10-07', 'inTime' => '09:00', 'outTime' => '16:00']; $this->records($records);
         $this->asRole('hr');
         $before = $this->getJson('/api/r19/hr?month=2026-10')->assertOk()->json('data');
-        $monthly = collect($before['monthly'])->firstWhere('employeeId', 'E');
+        $monthly = (new Collection($before['monthly']))->firstWhere('employeeId', 'E');
         $this->assertNull($monthly['required']); $this->assertNull($monthly['netExtra']);
         $policy = ['month' => '2026-10', 'workdays' => 2, 'version' => 0, 'requestId' => $this->key()];
         foreach (['manager', 'admin', 'employee'] as $role) { $this->asRole($role); $this->putJson('/api/r19/hr/policy', $policy)->assertForbidden(); }
@@ -587,7 +598,8 @@ class R19HrWorkflowTest extends TestCase
         $this->putJson('/api/r19/hr/policy', $policy)->assertOk()->assertJsonPath('data._version', 1);
         $this->putJson('/api/r19/hr/policy', $policy)->assertOk()->assertJsonPath('data._version', 1);
         $this->putJson('/api/r19/hr/policy', array_merge($policy, ['requestId' => $this->key()]))->assertConflict();
-        $monthly = collect($this->getJson('/api/r19/hr?month=2026-10')->assertOk()->json('data.monthly'))->firstWhere('employeeId', 'E');
+        $monthlyRows = $this->getJson('/api/r19/hr?month=2026-10')->assertOk()->json('data.monthly');
+        $monthly = (new Collection($monthlyRows))->firstWhere('employeeId', 'E');
         $this->assertSame(900, $monthly['basic']); $this->assertSame(960, $monthly['required']); $this->assertSame(60, $monthly['deficit']);
         $this->assertSame(90, $monthly['finalApproved']); $this->assertSame(60, $monthly['compensation']); $this->assertSame(30, $monthly['netExtra']);
         $this->assertFalse($monthly['complete']); $this->assertFalse($monthly['payrollCreated']);
@@ -638,7 +650,9 @@ class R19HrWorkflowTest extends TestCase
         foreach (AuditEvent::where('record_id', 'E')->get() as $event) {
             $this->assertStringNotContainsString('latitude', json_encode([$event->before_data, $event->after_data]));
         }
-        $this->assertStringNotContainsString('latitude', (string)DB::table('transactions')->where('idempotency_key', 'r19:'.$start['requestId'])->value('changes'));
+        $transactions = DB::table('transactions');
+        $transactions->where('idempotency_key', 'r19:'.$start['requestId']);
+        $this->assertStringNotContainsString('latitude', (string)$transactions->value('changes'));
     }
 
     public function test_office_and_fingerprint_clock_behaviour_is_preserved_and_legacy_shift_can_end_in_field_mode(): void
@@ -669,9 +683,9 @@ class R19HrWorkflowTest extends TestCase
 
     public function test_read_only_reports_do_not_create_policy_approvals_or_change_attendance(): void
     {
-        $this->closedDay(); $before = [Setting::count(), AuditEvent::count(), Employee::find('E')->version, DB::table('transactions')->count()];
+        $this->closedDay(); $before = [DB::table('settings')->count(), AuditEvent::count(), Employee::find('E')->version, DB::table('transactions')->count()];
         $this->day(); $this->day('employee'); $this->day('hr');
-        $this->assertSame($before, [Setting::count(), AuditEvent::count(), Employee::find('E')->version, DB::table('transactions')->count()]);
+        $this->assertSame($before, [DB::table('settings')->count(), AuditEvent::count(), Employee::find('E')->version, DB::table('transactions')->count()]);
         $this->assertNull(Setting::find(R19HrWorkflow::POLICY_KEY));
     }
 
@@ -686,9 +700,9 @@ class R19HrWorkflowTest extends TestCase
         // that broad editing alone cannot bypass the urgent-manager rule.
         $u = $this->accounts['employee']; $u->update(['data' => ['moduleOverrides' => ['design' => ['edit' => true]]]]);
         $this->asRole('employee');
-        $this->patchJson('/api/tasks/T', ['_version' => 1, 'isUrgent' => true])->assertForbidden();
+        $this->patchJson('/api/tasks/T', ['_version' => 1, 'isUrgent' => true, 'urgentReason' => 'Delivery deadline'])->assertForbidden();
         $this->asRole('manager');
-        $r = $this->patchJson('/api/tasks/T', ['_version' => 1, 'isUrgent' => true, 'urgentUpdatedBy' => 'forged', 'urgentUpdatedAt' => '1999-01-01'])->assertOk()->json('data');
+        $r = $this->patchJson('/api/tasks/T', ['_version' => 1, 'isUrgent' => true, 'urgentReason' => 'Delivery deadline', 'urgentUpdatedBy' => 'forged', 'urgentUpdatedAt' => '1999-01-01'])->assertOk()->json('data');
         $this->assertTrue($r['isUrgent']); $this->assertTrue($r['returnedForRevision']); $this->assertSame('U-M', $r['urgentUpdatedBy']);
         $this->assertNotSame('1999-01-01', $r['urgentUpdatedAt']);
         $this->asRole('employee');

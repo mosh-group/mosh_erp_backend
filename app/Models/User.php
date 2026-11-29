@@ -1,10 +1,11 @@
 <?php
 namespace App\Models;
 
-use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Foundation\Auth\User as LaravelUser;
 use Illuminate\Notifications\Notifiable;
 
-class User extends Authenticatable
+class User extends LaravelUser implements Authenticatable
 {
     use Notifiable;
     public $incrementing = false;
