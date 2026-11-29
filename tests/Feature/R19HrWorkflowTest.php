@@ -134,6 +134,92 @@ class R19HrWorkflowTest extends TestCase
         $this->getJson('/api/r19/hr/employees/E/compensation')->assertOk()->assertJsonPath('data.monthlySalary', null);
     }
 
+    public function test_external_contacts_require_exact_account_employee_pairs_and_keep_photos_private(): void
+    {
+        $url = '/api/r19/hr/external-contacts';
+        $this->getJson($url)->assertUnauthorized();
+        config(['mosh.external_contact_accounts' => ['U-H' => 'H', 'U-A' => 'A', 'U-M' => 'M']]);
+        $this->asRole('other');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.manageExternalContacts', false);
+        $this->getJson($url)->assertForbidden();
+        $this->postJson($url, [])->assertForbidden();
+
+        $root = User::create(['id' => 'UNLISTED-ROOT', 'name' => 'Synthetic root', 'username' => 'synthetic-root',
+            'role_id' => 'app_programmer', 'active' => true, 'is_root' => true, 'must_change' => false,
+            'password' => 'Test-only-Password123!', 'auth_version' => 1, 'version' => 1, 'data' => []]);
+        $this->actingAs($root)->withSession(['auth_version' => 1, 'last_activity' => time()]);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.manageExternalContacts', false);
+        $this->getJson($url)->assertForbidden();
+
+        $this->asRole('hr');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.manageExternalContacts', true);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.canManage', true)->assertJsonCount(0, 'data.contacts');
+        $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('fake.png', 'plain text'),
+            'kind' => 'hr-external-contact'])->assertUnprocessable();
+        $image = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9ZkAAAAASUVORK5CYII=', true);
+        $photoKey = 'EXT-CONTACT-PHOTO-PRIVATE';
+        $fileUrl = '/api/files/'.$photoKey;
+        $upload = ['kind' => 'hr-external-contact', 'name' => 'directory-photo.png', 'key' => $photoKey,
+            'size' => strlen($image), 'sha256' => hash('sha256', $image)];
+        $uploadId = $this->postJson('/api/files-upload/start', $upload)->assertOk()->json('data.id');
+        $this->putJson("/api/files-upload/{$uploadId}/parts/0", ['base64' => base64_encode($image)])->assertOk();
+        $this->postJson("/api/files-upload/{$uploadId}/complete")->assertOk()->assertJsonPath('data.kind', 'hr-external-contact');
+
+        $payload = ['type' => 'freelancer', 'fullName' => 'اسم مستقل للتجربة', 'mobile1' => '0001234', 'mobile2' => '٠٩٣١٢',
+            'address' => 'Private-only directory address', 'portfolioUrl' => 'https://example.test/work',
+            'projectRate' => '450.50', 'dailyRate' => 45, 'photoKey' => $photoKey, 'requestId' => 'external-contact-create'];
+        $this->postJson($url, array_replace($payload, ['portfolioUrl' => 'javascript:alert(1)']))->assertUnprocessable();
+        $this->postJson($url, array_replace($payload, ['dailyRate' => '-1']))->assertUnprocessable();
+        $result = $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.type', 'freelancer')
+            ->assertJsonPath('data.mobile1', '0001234')->assertJsonPath('data.mobile2', '٠٩٣١٢')
+            ->assertJsonPath('data.portfolioUrl', 'https://example.test/work')
+            ->assertJsonPath('data.projectRate', '450.50')->assertJsonPath('data.dailyRate', '45.00')
+            ->assertJsonPath('data.photo.mime', 'image/png')->assertJsonPath('data._version', 1);
+        $this->assertStringContainsString('no-store', $result->headers->get('Cache-Control'));
+        $id = $result->json('data.id');
+        $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.id', $id);
+        $this->getJson($url)->assertOk()->assertJsonCount(1, 'data.contacts');
+
+        $audit = AuditEvent::where(['resource' => 'r19-hr-external-contact', 'record_id' => $id])->sole();
+        $this->assertNull($audit->after_data);
+        $bootstrap = $this->getJson('/api/bootstrap')->assertOk()->getContent();
+        $this->assertStringNotContainsString('Private-only directory address', $bootstrap);
+        $this->assertStringNotContainsString($photoKey, $bootstrap);
+        $this->getJson('/api/settings/_r19_hr_external_contact_'.$id)->assertNotFound();
+        $this->assertFalse(StoredFile::where('logical_key', $photoKey)->exists());
+        $stagedPhoto = StoredFile::includingPrivateHrAttachments()->where('logical_key', $photoKey)->firstOrFail();
+        FileLink::create(['file_id' => $stagedPhoto->id, 'resource' => 'employees', 'record_id' => 'E']);
+
+        $this->asRole('admin');
+        $edit = ['type' => 'influencer', 'fullName' => 'اسم مؤثر للتجربة', '_version' => 1, 'requestId' => 'external-contact-edit'];
+        $this->putJson($url.'/'.$id, $edit)->assertOk()->assertJsonPath('data.type', 'influencer')
+            ->assertJsonPath('data.photo.key', $photoKey)->assertJsonPath('data.projectRate', '450.50')
+            ->assertJsonPath('data._version', 2);
+        $this->putJson($url.'/'.$id, array_replace($edit, ['requestId' => 'external-contact-stale']))->assertConflict();
+        $this->assertSame($image, $this->get($fileUrl.'/content')->assertOk()->streamedContent());
+        $this->deleteJson($url.'/'.$id)->assertMethodNotAllowed();
+
+        $this->asRole('manager');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.contacts.0._version', 2);
+        $this->getJson($fileUrl)->assertOk();
+        $this->asRole('employee');
+        $this->getJson($url)->assertForbidden();
+        $this->putJson($url.'/'.$id, $edit)->assertForbidden();
+        $this->getJson($fileUrl)->assertNotFound();
+        $this->getJson($fileUrl.'/content')->assertNotFound();
+        $this->postJson('/api/files-upload/start', $upload)->assertForbidden();
+        $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('directory-photo.png', $image),
+            'kind' => 'hr-external-contact'])->assertForbidden();
+
+        config(['mosh.external_contact_accounts.U-H' => 'DIFFERENT-EMPLOYEE']);
+        $this->asRole('hr');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.manageExternalContacts', false);
+        $this->getJson($url)->assertForbidden();
+        $this->getJson($fileUrl.'/content')->assertNotFound();
+        $this->postJson("/api/files-upload/{$uploadId}/complete")->assertForbidden();
+    }
+
+
     public function test_hr_compensation_and_its_attachment_remain_private(): void
     {
         $url = '/api/r19/hr/employees/E/compensation';

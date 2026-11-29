@@ -19,22 +19,23 @@ final class InstagramController extends Controller
             '_version'=>'required|integer|min:0','requestId'=>'required|string|min:8|max:128']);return $this->ok(SocialSettings::save($r->user(),$v));
     }
     public function start(Request $r){
-        $v=$r->validate(['customerId'=>'required|string|max:190']);$actor=$r->user();SocialAccess::customer($actor,$v['customerId'],'edit');
+        $v=$r->validate(['customerId'=>'required|string|max:190','locale'=>'sometimes|in:ar,en']);$actor=$r->user();SocialAccess::customer($actor,$v['customerId'],'edit');
         abort_unless(SocialAccess::permission($actor,'connectInstagram'),403);$c=SocialSettings::privateConfig();
         abort_unless(SocialSettings::configured($c),409,'إعداد تطبيق Meta غير مكتمل. افتح إعدادات Instagram من الحساب الأساسي.');
         $nonce=bin2hex(random_bytes(32));$key=hash('sha256',$nonce);
         $states=array_filter($r->session()->get('mosh_ig_states',[]),fn($s)=>($s['expires']??0)>time());
-        $states=array_slice($states,-4,null,true);$states[$key]=['customerId'=>$v['customerId'],'userId'=>(string)$actor->id,'expires'=>time()+600,'requestId'=>(string)Str::uuid()];
+        $states=array_slice($states,-4,null,true);$states[$key]=['customerId'=>$v['customerId'],'userId'=>(string)$actor->id,'locale'=>$v['locale']??'ar','expires'=>time()+600,'requestId'=>(string)Str::uuid()];
         $r->session()->put('mosh_ig_states',$states);
         return $this->ok(['authorizationUrl'=>'https://www.instagram.com/oauth/authorize?'.http_build_query(['enable_fb_login'=>'0','force_authentication'=>'1','client_id'=>$c['appId'],
             'redirect_uri'=>$c['redirectUri'],'response_type'=>'code','scope'=>implode(',',SocialPolicy::SCOPES),'state'=>$nonce], '', '&', PHP_QUERY_RFC3986)]);
     }
     public function callback(Request $r){
-        $nonce=$r->query('state','');$success=false;$message='لم يتم الربط. أعد المحاولة من داخل موش.';
+        $nonce=$r->query('state','');$success=false;$en=false;$message='لم يتم الربط. أعد المحاولة من داخل موش.';
         if(is_string($nonce)&&preg_match('/^[a-f0-9]{64}$/D',$nonce)){
             $key=hash('sha256',$nonce);$states=$r->session()->get('mosh_ig_states',[]);$saved=$states[$key]??null;
             unset($states[$key]);$r->session()->put('mosh_ig_states',$states); // Single use, including a declined request.
             if($saved&&($saved['expires']??0)>=time()&&($saved['userId']??'')===(string)$r->user()->id){
+                $en=($saved['locale']??'ar')==='en';
                 if($r->query('error'))$message='أُلغي تفويض Instagram. لم يتغير الحساب في موش.';
                 elseif(is_string($r->query('code'))&&strlen($r->query('code'))<4096){
                     try{$this->hub->connect($r->user(),$saved['customerId'],$r->query('code'),$saved['requestId']);$success=true;$message='تم ربط Instagram. أغلق هذه النافذة ثم حدّث قسم السوشال ميديا في موش.';}
@@ -42,8 +43,16 @@ final class InstagramController extends Controller
                 }
             }
         }
-        $text=htmlspecialchars($message,ENT_QUOTES,'UTF-8');$title=$success?'تم الربط':'لم يكتمل الربط';
-        return response('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>'.$title.'</title><body><main><h1>'.$title.'</h1><p>'.$text.'</p></main></body></html>', $success?200:400)
+        if ($en) {
+            $message = match ($message) {
+                'أُلغي تفويض Instagram. لم يتغير الحساب في موش.' => 'Instagram authorization was canceled. Your MOSH connection is unchanged.',
+                'تم ربط Instagram. أغلق هذه النافذة ثم حدّث قسم السوشال ميديا في موش.' => 'Instagram connected. Close this window and refresh Social Media in MOSH.',
+                default => 'Could not connect Instagram. Check the account and app permissions, then retry in MOSH.',
+            };
+        }
+        $text=htmlspecialchars($message,ENT_QUOTES,'UTF-8');
+        $title=$en ? ($success?'Instagram Connected':'Connection Failed') : ($success?'تم الربط':'لم يكتمل الربط');
+        return response('<!doctype html><html lang="'.($en?'en':'ar').'" dir="'.($en?'ltr':'rtl').'"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>'.$title.'</title><body><main><h1>'.$title.'</h1><p>'.$text.'</p></main></body></html>', $success?200:400)
             ->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','no-store')->header('Referrer-Policy','no-referrer')
             ->header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     }

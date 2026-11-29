@@ -113,6 +113,7 @@ class User extends Authenticatable
         return array_merge($this->data??[], ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
+            'manageExternalContacts'=>\App\Support\ExternalContactDirectory::canManage($this),
             'lastLogin'=>$this->last_login?->toIso8601String()??'','createdAt'=>$this->created_at?->toIso8601String(),
             '_version'=>$this->version]);
     }

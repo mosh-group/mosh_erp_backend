@@ -1,17 +1,16 @@
 <?php
 namespace App\Http\Controllers;
-use App\Models\{StoredFile,FileLink};
-use App\Support\{RecordAccess,Records,Audit,R19HrCompensation};
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Storage;
+use App\Models\{StoredFile,FileLink,User};
+use App\Support\{RecordAccess,Records,Audit,ExternalContactDirectory,PrivateHrFiles};
+use Illuminate\Http\{Request,UploadedFile};
+use Illuminate\Support\Facades\{DB,Storage};
 use Illuminate\Support\Str;
-use Illuminate\Validation\Rule;
 class FileController extends Controller
 {
     private function find(Request $r,string $key): StoredFile {
-        $f = StoredFile::includingHrCompensation()->where('logical_key', $key)->firstOrFail();
-        if ($f->kind === R19HrCompensation::FILE_KIND) {
-            abort_unless(R19HrCompensation::canReadFile($r->user(), $f), 404);
+        $f = StoredFile::includingPrivateHrAttachments()->where('logical_key', $key)->firstOrFail();
+        if (PrivateHrFiles::isPrivate($f->kind)) {
+            abort_unless(PrivateHrFiles::canRead($r->user(), $f), 404);
 
             return $f;
         }
@@ -62,15 +61,28 @@ class FileController extends Controller
         // R34: no application per-file cap; PHP multipart limits still apply to the legacy path.
         // The standard uploader uses bounded chunks. Disk space is checked before storing.
         if ($r->hasFile('file')) {
-            $size=(int)$r->file('file')->getSize();
-            $free=@disk_free_space(Storage::disk('local')->path(''));
-            abort_if($size<1,422,'الملف فارغ.');
-            abort_if($free!==false && ($size>$free || $free-$size<32*1024*1024),507,'مساحة الخادم لا تكفي لحفظ الملف.');
+            $this->assertRoomForCopy((int) $r->file('file')->getSize(),Storage::disk('local')->path(''));
         }
         $v=$r->validate(['file'=>'required|file','key'=>'nullable|string|max:190','kind'=>'nullable|string|max:80']);
-        R19HrCompensation::authorizeUpload($r->user(), $v['kind'] ?? null);
+        PrivateHrFiles::authorizeUpload($r->user(), $v['kind'] ?? null, (int) $v['file']->getSize());
         $file=$v['file'];$key=$v['key']??('FILE-'.Str::ulid());
-        abort_if(StoredFile::includingHrCompensation()->where('logical_key',$key)->exists(),409,'مفتاح الملف مستخدم.');
+        abort_if(StoredFile::includingPrivateHrAttachments()->where('logical_key',$key)->exists(),409,'مفتاح الملف مستخدم.');
+        $kind = $v['kind'] ?? 'attachment';
+        [$name,$mime] = $this->describeAttachment($file,$kind);
+        $id = (string) Str::ulid();
+        $path = $file->storeAs('attachments/'.$r->user()->id,$id,'local');
+        abort_unless($path,503,'تعذر حفظ الملف.');
+        try {
+            $saved = $this->recordAttachment($id,$r->user(),$key,$name,$mime,$kind,$file->getSize(),$path);
+        } catch (\Throwable $error) {
+            Storage::disk('local')->delete($path);
+            throw $error;
+        }
+        return $this->ok($this->metadata($saved),201);
+    }
+
+    private function describeAttachment(UploadedFile $file,string $kind): array
+    {
         $name=$file->getClientOriginalName();
         $original=method_exists($file,'getClientOriginalPath')?$file->getClientOriginalPath():$name;
         abort_if($original!==$name||preg_match('/[\\\\\/\x00-\x1F\x7F]/u',$name)||in_array($name,['','.','..'],true)||mb_strlen($name)>250,422,'اسم ملف غير آمن.');
@@ -83,18 +95,91 @@ class FileController extends Controller
             'zip','rar','7z','psd','ai','eps','indd','dwg','dxf'];
         abort_unless(in_array($extension,$allowedExtensions,true),422,'نوع الملف غير مسموح كمرفق.');
         $mime=$file->getMimeType() ?: 'application/octet-stream';
-        $id=(string)Str::ulid();$path=$file->storeAs('attachments/'.$r->user()->id,$id,'local');
-        abort_unless($path,503,'تعذر حفظ الملف.');
-        try { $f=StoredFile::create(['id'=>$id,'owner_id'=>$r->user()->id,'logical_key'=>$key,'name'=>$name,'mime'=>$mime,'kind'=>$v['kind']??'attachment','size'=>$file->getSize(),'path'=>$path]); }
-        catch (\Throwable $e) { Storage::disk('local')->delete($path);throw $e; }
-        return $this->ok($this->metadata($f),201);
+        if ($kind === ExternalContactDirectory::FILE_KIND) {
+            $image = @getimagesize($file->getPathname());
+            abort_unless(in_array($mime, ExternalContactDirectory::PHOTO_TYPES, true)
+                && ($image['mime'] ?? null) === $mime, 422, 'ارفع صورة صالحة بصيغة JPEG أو PNG أو WebP أو GIF.');
+        }
+        return [$name,$mime];
     }
+
+    // The upload service verifies the payload before calling this method.
+    public function saveVerifiedUpload(User $user,string $source,array $upload): array
+    {
+        $disk = Storage::disk('local');
+        $key = $upload['key'];
+        $kind = $upload['kind'];
+        $existing = StoredFile::includingPrivateHrAttachments()->where('logical_key',$key)->first();
+        if ($existing) {
+            $this->assertMatchingUpload($existing,$user,$upload);
+            $hash = @hash_file('sha256',$disk->path($existing->path));
+            abort_unless($hash !== false && hash_equals($upload['sha256'],$hash),409,'مفتاح المرفق مستخدم لملف آخر.');
+
+            return $this->commitUpload(function () use ($existing,$disk) {
+                $saved = StoredFile::includingPrivateHrAttachments()->find($existing->id);
+                abort_unless($saved && $saved->path === $existing->path && $disk->exists($saved->path),409,'تعذر تأكيد المرفق المحفوظ؛ أعد المحاولة.');
+                return $saved->document();
+            });
+        }
+
+        $file = new UploadedFile($source,$upload['name'],null,UPLOAD_ERR_OK,true);
+        [$name,$mime] = $this->describeAttachment($file,$kind);
+        $id = (string) Str::ulid();
+        $directory = 'attachments/'.$user->id;
+        $path = $directory.'/'.$id;
+        // The upload and published path usually share a volume. Publishing a
+        // second name for the same file keeps the source available for retry.
+        abort_unless($disk->makeDirectory($directory),503,'تعذر إنشاء مجلد المرفقات.');
+        try {
+            if (!@link($source,$disk->path($path))) {
+                $this->assertRoomForCopy($upload['size'],$disk->path($directory));
+                abort_unless($file->storeAs($directory,$id,'local'),503,'تعذر حفظ الملف.');
+            }
+
+            return $this->commitUpload(function () use ($id,$user,$key,$name,$mime,$kind,$upload,$path) {
+                abort_if(StoredFile::includingPrivateHrAttachments()->where('logical_key',$key)->exists(),409,'مفتاح المرفق مستخدم لملف آخر.');
+                return $this->recordAttachment($id,$user,$key,$name,$mime,$kind,$upload['size'],$path)->document();
+            });
+        } catch (\Throwable $error) {
+            // If the commit response is lost, leave a file referenced by that transaction intact.
+            if (!StoredFile::includingPrivateHrAttachments()->whereKey($id)->exists()) $disk->delete($path);
+            throw $error;
+        }
+    }
+
+    private function assertMatchingUpload(StoredFile $file,User $user,array $upload): void
+    {
+        abort_unless($file->owner_id === $user->id && $file->name === $upload['name']
+            && $file->kind === $upload['kind'] && (int) $file->size === $upload['size'],409,'مفتاح المرفق مستخدم لملف آخر.');
+    }
+
+    private function commitUpload(callable $write): array
+    {
+        return DB::transaction(function () use ($write) {
+            abort_unless(DB::table('app_locks')->where('id','business')->increment('revision') === 1,503);
+            return $write();
+        },3);
+    }
+
+    private function assertRoomForCopy(int $size,string $directory): void
+    {
+        $free = @disk_free_space($directory);
+        abort_if($size < 1,422,'الملف فارغ.');
+        abort_if($free !== false && ($size > $free || $free - $size < 32 * 1024 * 1024),507,'مساحة الخادم لا تكفي لحفظ الملف.');
+    }
+
+    private function recordAttachment(string $id,User $owner,string $key,string $name,string $mime,string $kind,int $size,string $path): StoredFile
+    {
+        return StoredFile::create(['id'=>$id,'owner_id'=>$owner->id,'logical_key'=>$key,
+            'name'=>$name,'mime'=>$mime,'kind'=>$kind,'size'=>$size,'path'=>$path]);
+    }
+
     public function show(Request $r, string $key)
     {
         $file = $this->find($r, $key);
         $response = $this->ok($this->metadata($file));
 
-        return $file->kind === R19HrCompensation::FILE_KIND ? $response->header('Cache-Control', 'private, no-store') : $response;
+        return PrivateHrFiles::isPrivate($file->kind) ? $response->header('Cache-Control', 'private, no-store') : $response;
     }
     public function content(Request $r,string $key) {
         $f=$this->find($r,$key);abort_unless(Storage::disk('local')->exists($f->path),404);
@@ -106,8 +191,8 @@ class FileController extends Controller
             // a file while a task or HR request is committing its file link.
             \Illuminate\Support\Facades\DB::table('app_locks')->where('id','business')->increment('revision');
             $visible = $this->find($r, $key);
-            R19HrCompensation::authorizeUpload($r->user(), $visible->kind);
-            $f = StoredFile::includingHrCompensation()->whereKey($visible->id)->lockForUpdate()->firstOrFail();
+            PrivateHrFiles::authorizeUpload($r->user(), $visible->kind);
+            $f = StoredFile::includingPrivateHrAttachments()->whereKey($visible->id)->lockForUpdate()->firstOrFail();
             abort_unless($f->owner_id===$r->user()->id||$r->user()->root(),403);
             abort_if(FileLink::where('file_id',$f->id)->exists(),409,'أزل المرفق من السجل أولاً.');
             $path=$f->path;$f->delete();return $path;

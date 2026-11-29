@@ -40,7 +40,18 @@ class CommunicationController extends Controller
   self::guard($r->user());$q=$this->query($r->user())->whereNull('p.read_at')->where('p.is_sender',false)->where('p.box','!=','trash');
   $user=$r->user();
   $tasks=$user->employee_id ? DB::table('tasks')->where('employee_id',$user->employee_id)->where('status','in_progress')->whereNull('data->deletedAt')->get(['id','department','version'])->filter(fn($t)=>$user->allows(\App\Models\User::departmentApp((string)$t->department),'details'))->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values() : [];
-  return $this->ok(['assignedTasks'=>$tasks,'chat'=>(clone $q)->where('m.kind','chat')->count(),'mail'=>(clone $q)->where('m.kind','mail')->count()]);
+  $latestIncoming = [];
+  foreach (['chat', 'mail'] as $kind) {
+   $latest = (clone $q)->where('m.kind', $kind)->select('m.id', 'm.created_at')
+    ->orderByDesc('m.created_at')->orderByDesc('m.id')->first();
+   $latestIncoming[$kind] = $latest ? [
+    'id' => (string) $latest->id,
+    'at' => \Illuminate\Support\Carbon::parse($latest->created_at, config('app.timezone'))->utc()->format('Y-m-d\TH:i:s.u\Z'),
+   ] : null;
+  }
+  return $this->ok(['assignedTasks'=>$tasks,'chat'=>(clone $q)->where('m.kind','chat')->count(),'mail'=>(clone $q)->where('m.kind','mail')->count(),
+   'notificationVersion'=>\App\Support\R19Notifications::version($user), 'latestIncoming'=>$latestIncoming])
+   ->header('Cache-Control', 'private, no-store');
  }
  public function index(Request $r) {
   $u=$r->user();self::guard($u);$v=$r->validate(['kind'=>'required|in:chat,mail','folder'=>'nullable|string|max:80','peer'=>'nullable|string|max:190','groupId'=>'nullable|ulid','q'=>'nullable|string|max:200','page'=>'nullable|integer|min:1','oversight'=>'nullable|boolean']);

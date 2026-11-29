@@ -44,6 +44,7 @@ class Records
             FileLink::where(['resource'=>$resource,'record_id'=>(string)$id])->delete();
             Audit::record($actor,$spec['module'],$resource,(string)$id,'delete',$old,null,$tx);
             WorkdayHistory::observe($resource,$old,null);
+            if ($resource === 'tasks') R19Notifications::observeTaskChange($actor, $old, null);
             return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>null];
         }
         $input=$op['data']??[];
@@ -96,9 +97,11 @@ class Records
         if($resource==='payroll-hours') \App\Services\R29\PayrollAdjustments::afterHours($row->document(),$old);
         if ($resource==='employees' && config('zkteco.enabled')) app(\App\Services\ZKTeco\ZktecoService::class)->syncPrimaryMapping($row);
         self::links($actor,$resource,(string)$id,$new);
-        Audit::record($actor,$spec['module'],$resource,(string)$id,$action,$old,$row->document(),$tx);
-        WorkdayHistory::observe($resource,$old,$row->document());
-        return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>$row->document()];
+        $after = $row->document();
+        Audit::record($actor,$spec['module'],$resource,(string)$id,$action,$old,$after,$tx);
+        WorkdayHistory::observe($resource, $old, $after);
+        if ($resource === 'tasks') R19Notifications::observeTaskChange($actor, $old, $after);
+        return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>$after];
     }
     private static function identity(string $resource,array &$d,User $actor): void {
         if (in_array($resource,['work-presence','field-work'],true)) {

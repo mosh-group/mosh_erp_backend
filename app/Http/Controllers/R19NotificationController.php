@@ -8,7 +8,8 @@ final class R19NotificationController extends Controller
 {
     public function index(Request $request)
     {
-        return \App\Models\Setting::readOnlySnapshot(fn () => $this->ok(R19Notifications::inbox($request->user())));
+        return \App\Models\Setting::readOnlySnapshot(fn () => $this->ok(R19Notifications::inbox($request->user())))
+            ->header('Cache-Control', 'private, no-store');
     }
 
     public function publishCircular(Request $request)

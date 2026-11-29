@@ -13,11 +13,20 @@ final class FacebookController extends Controller
     public function platforms(Request$r){abort_unless($r->user()->active,403);return$this->ok(['platforms'=>Registry::platforms()]);}
     public function configuration(Request$r){abort_unless($r->user()->root(),403);if($r->isMethod('GET'))return$this->ok(FacebookSettings::public(true));abort_unless($r->isSecure(),422,'يلزم HTTPS لحفظ سر تطبيق Facebook.');
         $v=$r->validate(['appId'=>['required','string','regex:/^\d+$/D'],'appSecret'=>'nullable|string|max:500','redirectUri'=>'required|url:https|max:2000','publicBaseUrl'=>'required|url:https|max:2000','graphVersion'=>['required','string','regex:/^v\d{1,2}\.0$/D'],'_version'=>'required|integer|min:0','requestId'=>'required|string|min:8|max:128']);return$this->ok(FacebookSettings::save($r->user(),$v));}
-    public function start(Request$r){abort_unless($r->isSecure(),422,'الربط الرسمي يتطلب فتح موش عبر HTTPS.');$v=$r->validate(['customerId'=>'required|string|max:190']);return$this->ok($this->hub->start($r->user(),$v['customerId'],$r->session()->getId()));}
+    public function start(Request$r){abort_unless($r->isSecure(),422,'الربط الرسمي يتطلب فتح موش عبر HTTPS.');$v=$r->validate(['customerId'=>'required|string|max:190','locale'=>'sometimes|in:ar,en']);$data=$this->hub->start($r->user(),$v['customerId'],$r->session()->getId());$r->session()->put('mosh_fb_ui_locale',$v['locale']??'ar');return$this->ok($data);}
     public function callback(Request$r){$success=false;$message='لم يكتمل التفويض. أعد الربط من داخل موش.';
         try{$state=$r->query('state','');$code=$r->query('code','');abort_unless(is_string($state)&&is_string($code)&&strlen($code)<4096,400);$declined=(bool)$r->query('error');$this->hub->callback($r->user(),$state,$code,$r->session()->getId(),$declined);$success=!$declined;$message=$success?'اكتمل التفويض. أغلق النافذة، واضغط «اختيار الصفحة بعد التفويض» في موش.':'رُفض التفويض؛ لم يتغير اتصال أي صفحة.';}
         catch(\Throwable$e){if($e instanceof FacebookException)$message=$e->getMessage();}
-        return response('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>ربط Facebook</title><body><h1>ربط Facebook</h1><p>'.htmlspecialchars($message,ENT_QUOTES,'UTF-8').'</p></body></html>',$success?200:400)->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','no-store')->header('Referrer-Policy','no-referrer')->header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+        $en=$r->session()->get('mosh_fb_ui_locale')==='en';
+        if ($en) {
+            $message = match ($message) {
+                'اكتمل التفويض. أغلق النافذة، واضغط «اختيار الصفحة بعد التفويض» في موش.' => 'Authorization complete. Close this window and select the Facebook Page in MOSH.',
+                'رُفض التفويض؛ لم يتغير اتصال أي صفحة.' => 'Facebook authorization was declined.',
+                default => 'Facebook authorization did not complete. Retry the connection from MOSH.',
+            };
+        }
+        $title=$en?'Facebook Connection':'ربط Facebook';
+        return response('<!doctype html><html lang="'.($en?'en':'ar').'" dir="'.($en?'ltr':'rtl').'"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>'.$title.'</title><body><h1>'.$title.'</h1><p>'.htmlspecialchars($message,ENT_QUOTES,'UTF-8').'</p></body></html>',$success?200:400)->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','no-store')->header('Referrer-Policy','no-referrer')->header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     }
     public function selections(Request$r){$v=$r->validate(['customerId'=>'required|string|max:190']);return$this->ok($this->hub->selections($r->user(),$v['customerId'],$r->session()->getId()))->header('Cache-Control','no-store, private');}
     public function choose(Request$r){$v=$r->validate(['selectionId'=>['required','string','regex:/^[a-f0-9]{64}$/D'],'pageId'=>['required','string','regex:/^\d{1,40}$/D'],'_version'=>'required|integer|min:1','requestId'=>'required|string|min:8|max:128']);return$this->ok($this->hub->select($r->user(),$v,$r->session()->getId()));}

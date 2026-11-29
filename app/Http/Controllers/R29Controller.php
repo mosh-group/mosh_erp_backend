@@ -14,6 +14,24 @@ final class R29Controller extends Controller
     public function archive(Request $r,string $id){return $this->run(fn()=>CustomerWork::archive($r->user(),$id,$r->all()));}
     public function adminTasks(Request $r){return $this->run(fn()=>CustomerWork::adminTasks($r->user()));}
     public function certificate(Request $r,string $id){return response(Certificates::html($r->user(),$id))->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','private, no-store')->header('Referrer-Policy','no-referrer')->header('Content-Security-Policy',"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'");}
-    public function settlement(Request $r,string $id){return response(\App\Services\R29\PayrollAdjustments::html($r->user(),$id))->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','private, no-store')->header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'");}
-    public function verify(Request $r,string $token){$d=Certificates::verify($token);$e=fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES,'UTF-8');return response('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>التحقق من شهادة موش</title><body><h1>'.($d['status']==='issued'?'شهادة مسجلة وصالحة':'شهادة ملغاة').'</h1><p>'.$e($d['number']).'</p><p>تاريخ الإصدار: '.$e(substr($d['issuedAt'],0,10)).'</p><p>التحقق من رقم الشهادة وحالتها لا يعرض بيانات الموظف الخاصة. طابق الرقم مع النسخة المقدمة.</p></body></html>')->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','no-store')->header('Referrer-Policy','no-referrer')->header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'");}
+    public function settlement(Request $r,string $id){return response(\App\Services\R29\PayrollAdjustments::html($r->user(),$id,$r->query('lang')==='en'))->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','private, no-store')->header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'");}
+    public function verify(Request $r,string $token)
+    {
+        $d = Certificates::verify($token);
+        $en = $r->query('lang') === 'en';
+        $t = static fn($arabic,$english) => $en ? $english : $arabic;
+        $e = static fn($value) => htmlspecialchars((string) $value,ENT_QUOTES,'UTF-8');
+        $title = $t('التحقق من شهادة موش','Verify a MOSH Certificate');
+        $status = $d['status'] === 'issued'
+            ? $t('شهادة مسجلة وصالحة','Valid registered certificate')
+            : $t('شهادة ملغاة','Revoked certificate');
+        $switch = $en ? '<a href="?lang=ar" lang="en">Arabic</a>' : '<a href="?lang=en" lang="en">English</a>';
+        $html = '<!doctype html><html lang="'.$t('ar','en').'" dir="'.$t('rtl','ltr').'"><meta charset="utf-8">'
+            .'<meta name="viewport" content="width=device-width"><title>'.$title.'</title><body>'.$switch
+            .'<h1>'.$status.'</h1><p>'.$e($d['number']).'</p><p>'.$t('تاريخ الإصدار: ','Issue date: ').$e(substr($d['issuedAt'],0,10)).'</p><p>'
+            .$t('التحقق من رقم الشهادة وحالتها لا يعرض بيانات الموظف الخاصة. طابق الرقم مع النسخة المقدمة.',
+                'Match the certificate number with the physical or digital copy. This page shows the certificate status and number.').'</p></body></html>';
+        return response($html)->header('Content-Type','text/html; charset=UTF-8')->header('Cache-Control','no-store')
+            ->header('Referrer-Policy','no-referrer')->header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+    }
 }
