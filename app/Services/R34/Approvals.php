@@ -29,6 +29,7 @@ final class Approvals
     private static function isHrDepartmentStage(string $resource,array $data): bool
     {
         return $resource==='hr-requests'
+            && !Hierarchy::executiveLeave($data)
             && ($data['route'][$data['stageIndex']??0]??'')==='الموارد البشرية';
     }
 
@@ -48,11 +49,16 @@ final class Approvals
             foreach (['hr-requests'=>HrRequest::class, 'hr-approvals'=>HrApproval::class] as $resource => $model) {
                 foreach ($model::orderBy('created_at', 'desc')->get() as $record) {
                     $data = $record->document();
-                    $namedRoute = !empty($data['r34Approval']);
+                    $executiveLeave = Hierarchy::executiveLeave($data);
+                    $namedRoute = $executiveLeave || !empty($data['r34Approval']);
                     if ((!$namedRoute && !self::isHrDepartmentStage($resource,$data))
                         || !RecordAccess::readable($a,$resource,$data,'details')) continue;
                     $canDecide = ($data['status'] ?? '') === 'pending' && self::canDecideHrStage($a,$resource,$data);
                     if ($canDecide || ($namedRoute && (Hierarchy::wasHrApprover($a,$data) || RecordAccess::own($a,$data)))) {
+                        if ($executiveLeave && ($data['status'] ?? '') === 'pending') {
+                            $data['route'] = [Hierarchy::EXECUTIVE_LEAVE_STAGE];
+                            $data['stageIndex'] = 0;
+                        }
                         $rows[] = $data + ['resource'=>$resource, 'canDecide'=>$canDecide];
                     }
                 }
@@ -73,13 +79,15 @@ final class Approvals
             abort_unless(RecordAccess::readable($a,$resource,$d,'details')&&self::canDecideHrStage($a,$resource,$d),403);
             abort_unless($r->version===(int)$in['_version']&&$d['status']==='pending',409,'تغير الطلب أو أُغلق؛ حدّث البيانات.');
             $reject=$in['action']==='reject';$note=trim((string)($in['reason']??''));abort_if($reject&&$note==='',422,'سبب الرفض مطلوب.');
-            $route=$d['route']??$d['levels'];$key=$resource==='hr-requests'?'stageIndex':'currentLevel';$stage=(int)$d[$key];$last=$stage===count($route)-1;
+            $route=$d['route']??$d['levels'];$key=$resource==='hr-requests'?'stageIndex':'currentLevel';$stage=(int)$d[$key];$executiveLeave = Hierarchy::executiveLeave($d);
+            $last = $executiveLeave || $stage === count($route)-1;
             $status=$reject?'rejected':($last?'approved':'pending');$history=$d['history']??[];
             $fromHr = self::isHrDepartmentStage($resource,$d);
             $label = $fromHr ? ($reject?'رفض الموارد البشرية':'موافقة الموارد البشرية') : ($reject?'رفض المسؤول الأعلى':'موافقة المسؤول الأعلى');
+            if ($executiveLeave) $label = $reject ? 'رفض المدير التنفيذي' : 'موافقة المدير التنفيذي';
             $history[]=['text'=>$label,'action'=>$in['action'],'note'=>$note,'stage'=>$stage,'actorId'=>(string)$a->id];
             $data=['status'=>$status,$key=>!$reject&&!$last?$stage+1:$stage,'history'=>$history];
-            if ($resource==='hr-requests' && ($route[$stage]??'')==='المدير المباشر') {
+            if ($resource==='hr-requests' && !$executiveLeave && ($route[$stage]??'')==='المدير المباشر') {
                 $data += ['managerDecision'=>$reject?'rejected':'approved','managerDecisionBy'=>$a->name,
                     'managerDecisionAt'=>now()->toIso8601String(),'managerNote'=>$note];
             }

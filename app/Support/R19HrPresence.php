@@ -3,7 +3,7 @@
 namespace App\Support;
 
 use App\Models\{Employee, Setting, User};
-use App\Services\R29\Rules;
+use App\Services\R29\{HrWorkflow, Rules};
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Support\Facades\DB;
@@ -23,9 +23,10 @@ final class R19HrPresence
                 ->get(['id', 'value'])->keyBy('id');
 
             $counts = array_fill_keys(['total', 'present', 'left', 'waiting', 'absent', 'late', 'leave', 'unscheduled', 'off', 'review'], 0);
+            $holiday = HrLeavePolicy::holidayOn($now->format('Y-m-d'));
             $rows = [];
             foreach ($employees as $employee) {
-                $row = self::employee($employee, $settings->get('r29:hr:'.$employee->id)?->value ?? [], $now);
+                $row = self::employee($employee, $settings->get('r29:hr:'.$employee->id)?->value ?? [], $now, $holiday);
                 $rows[] = $row;
                 $counts['total']++;
                 $counts[$row['status']]++;
@@ -39,7 +40,28 @@ final class R19HrPresence
         });
     }
 
-    private static function employee(Employee $employee, array $settings, DateTimeImmutable $now): array
+    public static function selfService(Employee $employee, DateTimeImmutable $now): array
+    {
+        $row = self::employee($employee, Setting::valueOf('r29:hr:'.$employee->id), $now, HrLeavePolicy::holidayOn($now->format('Y-m-d')));
+        $workedMinutes = null;
+        if ($row['inDate'] !== null && $row['status'] !== 'review') {
+            $person = ['id' => $row['employeeId'], 'name' => $row['name'], 'department' => $row['department']];
+            $work = R19Attendance::calculate($person, $row['inDate'], $employee->data['attendanceRecords'] ?? [],
+                null, $now->getTimestamp() * 1000, $now->getTimezone()->getName());
+            $workedMinutes = $work['total'] ?? null;
+        }
+
+        return [
+            'inTime' => $row['inTime'],
+            'outTime' => $row['outTime'],
+            'delayMinutes' => $row['delayMinutes'],
+            'workedMinutes' => $workedMinutes,
+            'status' => $row['status'],
+            'canClock' => HrWorkflow::canSelfClock($employee),
+        ];
+    }
+
+    private static function employee(Employee $employee, array $settings, DateTimeImmutable $now, ?array $holiday): array
     {
         $data = $employee->data ?? [];
         $day = $now->setTime(0, 0);
@@ -58,13 +80,24 @@ final class R19HrPresence
         $leaveType = $approvedDay ?? ($hourlyLeaveNow || ($end && $expected >= $end) ? 'ساعية' : null);
 
         $delay = null;
-        if ($attendance['firstToday'] && !$approvedDay && (!$start || $expected < $end)) {
+        if ($attendance['firstToday'] && !$holiday && !$approvedDay && !($todaySchedule['off'] ?? false)
+            && (!$start || $expected < $end)) {
             $delay = $expected ? self::delay($expected, $attendance['firstToday'], $approvedHours)
                 : self::recordedDelay($attendance['firstToday'], $attendance['firstRecord'], $day);
+
+            // Use company office hours for recorded arrivals without an individual schedule.
+            $fieldWork = in_array(trim((string) ($data['workMode'] ?? '')), ['ميداني', 'مختلط'], true);
+            if ($delay === null && $todaySchedule === null && !$fieldWork) {
+                $officeArrival = self::allowedArrival($day->setTime(9, 30), $approvedHours);
+                if ($officeArrival < $day->setTime(17, 30)) {
+                    $delay = self::delay($officeArrival, $attendance['firstToday'], $approvedHours);
+                }
+            }
         }
 
         [$status, $reason] = match (true) {
             $attendance['open'] && !$attendance['unresolved'] => ['present', 'تم تسجيل الدخول ولم يُسجّل الخروج بعد.'],
+            $holiday && !$attendance['unresolved'] && $attendance['out'] === null => ['off', $holiday['name']],
             $leaveType !== null => ['leave', 'إجازة معتمدة.'],
             $attendance['unresolved'] => ['review', 'تحتاج أوقات الحضور إلى مراجعة الموارد البشرية.'],
             $attendance['out'] !== null => ['left', 'تم تسجيل الخروج.'],

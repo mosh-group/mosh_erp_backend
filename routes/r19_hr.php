@@ -5,6 +5,9 @@ use App\Http\Controllers\{ExternalContactController,R19HrController};
 
 Route::get('r19/hr', [R19HrController::class, 'index']);
 Route::get('r19/hr/presence', [R19HrController::class, 'presence']);
+Route::get('r19/hr/advance-limit', [R19HrController::class, 'advanceLimit']);
+Route::get('r19/hr/official-holidays', [R19HrController::class, 'officialHolidays']);
+Route::post('r19/hr/official-holidays', [R19HrController::class, 'addOfficialHoliday']);
 Route::get('r19/hr/external-contacts', [ExternalContactController::class, 'index']);
 Route::post('r19/hr/external-contacts', [ExternalContactController::class, 'store']);
 Route::put('r19/hr/external-contacts/{id}', [ExternalContactController::class, 'update'])->whereUlid('id');

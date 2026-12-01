@@ -1,6 +1,10 @@
 <?php
 namespace App\Http\Controllers;
 
+use App\Models\Employee;
+use App\Support\HrLeavePolicy;
+use App\Support\R19SalaryAdvance;
+use App\Support\R19HrAccess;
 use App\Support\R19HrCompensation;
 use App\Support\R19HrPresence;
 use App\Support\R19HrWorkflow;
@@ -21,6 +25,24 @@ final class R19HrController extends Controller
     public function presence(Request $request)
     {
         return $this->ok(R19HrPresence::today($request->user()))->header('Cache-Control', 'private, no-store');
+    }
+
+    public function advanceLimit(Request $request)
+    {
+        $id = (string) $request->user()->employee_id;
+        abort_if($id === '', 422, 'اربط الحساب بملف موظف لتقديم طلب سلفة.');
+        return $this->ok(R19SalaryAdvance::limit(Employee::findOrFail($id)))->header('Cache-Control', 'private, no-store');
+    }
+
+    public function officialHolidays(Request $request)
+    {
+        abort_unless(R19HrAccess::hr($request->user(), 'details'), 403);
+        return $this->ok(['holidays' => HrLeavePolicy::holidays()])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function addOfficialHoliday(Request $request)
+    {
+        return $this->ok(HrLeavePolicy::addHoliday($request->user(), $request->all()), 201);
     }
 
     public function compensation(Request $request, ?string $id = null)

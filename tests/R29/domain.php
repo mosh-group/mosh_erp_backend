@@ -33,11 +33,17 @@ $l=$p+['annualLeaveDays'=>14,'leaveUsedBeforeSystemByYear'=>['2026'=>['days'=>3,
  ['id'=>'L1','type'=>'سنوية','status'=>'approved','startDate'=>'2026-02-01','endDate'=>'2026-02-02'],
  ['id'=>'L2','type'=>'سنوية','status'=>'pending','startDate'=>'2026-11-01','endDate'=>'2026-11-01'],
  ['id'=>'L3','type'=>'مرضية','status'=>'approved','startDate'=>'2026-03-01','endDate'=>'2026-03-10']]];
-$r=R::leave($l,2026);check('Calendar Jan-Dec boundaries',$r['start']==='2026-01-01'&&$r['end']==='2026-12-31');check('Previous use counted once',$r['usedBefore']===3.0&&$r['used']===5.0);check('Pending annual requests reserve balance',$r['pending']===1.0&&$r['available']===8.0);
-$r=R::leave($l,2027);check('No leave carry-forward or previous-year usage',$r['used']===0.0&&$r['available']===14.0&&$r['carryForward']===0);
-$l['leaveRecords'][]=$l['leaveRecords'][0];check('Duplicate leave IDs counted once',R::leave($l,2026)['used']===5.0);
-$l['leaveRecords'][]=['id'=>'L4','type'=>'سنوية','status'=>'approved','startDate'=>'2026-12-30','endDate'=>'2027-01-02','days'=>4];check('Cross-year leave prorated correctly',R::leave($l,2027)['used']===2.0);
-$l['leaveOpeningBalance']=100;check('Legacy opening balance never silently carried',R::leave($l,2027)['available']===12.0);
+$r=R::leave($l,2026,[],'2026-12-31');check('Calendar Jan-Dec boundaries',$r['start']==='2026-01-01'&&$r['end']==='2026-12-31');check('Previous use counted once',$r['usedBefore']===3.0&&$r['used']===5.0);check('Pending annual requests reserve balance',$r['pending']===1.0&&$r['available']===8.0);
+$r=R::leave($l,2027,[],'2027-01-01');check('No leave carry-forward or previous-year usage',$r['used']===0.0&&$r['available']===0.0&&$r['carryForward']===0);
+$r=R::leave($p,2026,[],'2026-04-30');check('Monthly accrual uses the unrounded rate',$r['months']===4&&$r['monthly']===1.17&&$r['accrued']===4.67&&$r['future']===9.33);
+$r=R::leave($l,2026,[],'2026-09-30');check('Current balance deducts approved, prior, and pending annual days',$r['available']===4.5);
+$r=R::leave(array_replace($p,['hireDate'=>'2026-09-15']),2026,[],'2026-12-01');check('Monthly accrual starts from hire date when later',$r['months']===2&&$r['accrued']===2.33);
+$r=R::leave(array_replace($p,['hireDate'=>'2026-01-31']),2026,[],'2026-02-28');check('Short months count when completed',$r['months']===1&&$r['accrued']===1.17);
+check('Future leave year has zero accrued days',R::leave($p,2027,[],'2026-12-31')['available']===0.0);
+check('Configured entitlement is spread across twelve months',R::leave($p,2026,['annualLeaveDays'=>18],'2026-01-31')['available']===1.5);
+$l['leaveRecords'][]=$l['leaveRecords'][0];check('Duplicate leave IDs counted once',R::leave($l,2026,[],'2026-12-31')['used']===5.0);
+$l['leaveRecords'][]=['id'=>'L4','type'=>'سنوية','status'=>'approved','startDate'=>'2026-12-30','endDate'=>'2027-01-02','days'=>4];check('Cross-year leave prorated correctly',R::leave($l,2027,[],'2027-12-31')['used']===2.0);
+$l['leaveOpeningBalance']=100;check('Legacy opening balance never silently carried',R::leave($l,2027,[],'2027-12-31')['available']===12.0);
 $labels=['دقة','وقت','عمل','تعاون','إبداع'];check('Five criteria accepted',R::criteria($labels)===$labels);check('Equal weighted average',R::evaluation($labels,[100,90,80,70,60])['score']===80.0);
 reject('Four criteria rejected',fn()=>R::criteria(array_slice($labels,0,4)));reject('Duplicate criterion rejected',fn()=>R::criteria(['a','b','c','d','a']));reject('Score above 100 rejected',fn()=>R::evaluation($labels,[101,0,0,0,0]));reject('Negative score rejected',fn()=>R::evaluation($labels,[-1,0,0,0,0]));reject('Missing score rejected',fn()=>R::evaluation($labels,[0,0,0,0]));
 $ev=R::evaluation($labels,[100,90,80,70,60]);$labels[0]='معيار جديد';check('Evaluation stores criteria snapshot',$ev['criteria'][0]==='دقة');

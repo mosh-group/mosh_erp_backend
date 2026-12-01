@@ -59,11 +59,16 @@ final class WorkdayReport
                 ->orderBy('created_at')->orderBy('id')->get()
                 ->map(fn($e) => ['id' => $e->id, 'at' => $e->created_at->getTimestampMs(),
                     'before' => $e->before_data, 'after' => $e->after_data])->all();
-            return self::assemble(
+            $report = self::assemble(
                 ['id' => $eid, 'name' => $name, 'allowName' => $allowName], $date, $zone, $asOf,
                 $employee->data['attendanceRecords'] ?? [], $tasks, $presence, $audit,
                 WorkdayHistory::since($eid)
             );
+            if ($report['live']) {
+                $now = \Illuminate\Support\Carbon::createFromTimestampMs($asOf, $zone)->toImmutable();
+                $report['attendanceToday'] = R19HrPresence::selfService($employee, $now);
+            }
+            return $report;
         });
     }
 

@@ -109,7 +109,7 @@ class UI09Test extends TestCase
 
  public function test_activation_returns_individual_field_errors_and_folder_removal_keeps_mail(): void {
   $this->asUser('root');
-  $this->postJson('/api/employees',['id'=>'E-incomplete','name'=>'Incomplete','department'=>'التسويق','employmentStatus'=>'active','attendanceMode'=>'fingerprint'])->assertUnprocessable()->assertJsonValidationErrors(['jobTitle','hireDate','zktecoEnrollmentNumber','workdayHours']);
+  $this->postJson('/api/employees',['id'=>'E-incomplete','name'=>'Incomplete','department'=>'التسويق','employmentStatus'=>'active','attendanceMode'=>'fingerprint'])->assertUnprocessable()->assertJsonValidationErrors(['jobTitle','hireDate','workdayHours'])->assertJsonMissingValidationErrors(['zktecoEnrollmentNumber']);
   $this->asUser('one');$id=$this->postJson('/api/communication/messages',$this->mail())->assertCreated()->json('data.id');
   $folder=$this->postJson('/api/communication/folders',['name'=>'Temporary'])->assertOk()->json('data.id');
   $this->patchJson('/api/communication/messages/'.$id,['folderId'=>$folder])->assertOk();

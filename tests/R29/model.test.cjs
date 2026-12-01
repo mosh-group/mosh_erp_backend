@@ -2,10 +2,15 @@
 const test=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
 const m=require(path.resolve(__dirname,'../../../mosh_erp_frontend/js/r29-model.js'));
 const employee={id:'E1',annualLeaveDays:14,leaveRecords:[]};
+const annual=(profile,year,requests=[])=>m.leave(profile,year,{},requests,year+'-12-31');
 test('Strict real calendar dates',()=>{assert(m.valid('2024-02-29'));assert(!m.valid('2026-02-29'));assert(!m.valid('2026-13-01'));});
 test('Inclusive leap-year range',()=>assert.equal(m.days('2024-02-28','2024-03-01'),3));
-test('Calendar year has no legacy carry-forward',()=>{const d=m.leave({...employee,leaveOpeningBalance:40},2026);assert.equal(d.available,14);assert.equal(d.carryForward,0);assert.equal(d.start,'2026-01-01');assert.equal(d.end,'2026-12-31');});
-test('Prior use is counted in chosen year only',()=>{const e={...employee,leaveUsedBeforeSystemByYear:{2026:{days:3}}};assert.equal(m.leave(e,2026).available,11);assert.equal(m.leave(e,2027).available,14);});
+test('Calendar year has no legacy carry-forward',()=>{const d=annual({...employee,leaveOpeningBalance:40},2026);assert.equal(d.available,14);assert.equal(d.carryForward,0);assert.equal(d.start,'2026-01-01');assert.equal(d.end,'2026-12-31');});
+test('Prior use is counted in chosen year only',()=>{const e={...employee,leaveUsedBeforeSystemByYear:{2026:{days:3}}};assert.equal(annual(e,2026).available,11);assert.equal(m.leave(e,2027,{},[],'2027-01-01').available,0);});
+test('Monthly rate is only rounded for display',()=>{const r=m.leave(employee,2026,{},[],'2026-04-30');assert.equal(r.monthly,1.17);assert.equal(r.months,4);assert.equal(r.available,4.67);assert.equal(r.future,9.33);});
+test('Monthly accrual uses completed service months when hired midyear',()=>{const r=m.leave({...employee,hireDate:'2026-09-15'},2026,{},[],'2026-12-01');assert.equal(r.months,2);assert.equal(r.available,2.33);});
+test('Short months count when completed',()=>assert.equal(m.leave({...employee,hireDate:'2026-01-31'},2026,{},[],'2026-02-28').available,1.17));
+test('Current balance deducts pending annual days accrued to date',()=>{const r={id:'L1',employeeId:'E1',type:'annual_leave',status:'pending',payload:{startDate:'2026-12-11',endDate:'2026-12-12'}};assert.equal(m.leave(employee,2026,{},[r],'2026-09-30').available,8.5);});
 test('Cross-year leave prorates by calendar days',()=>{const e={...employee,leaveRecords:[{id:'L1',type:'annual',status:'approved',startDate:'2026-12-30',endDate:'2027-01-02',days:4}]};assert.equal(m.leave(e,2026).used,2);assert.equal(m.leave(e,2027).used,2);});
 test('Pending request counted once',()=>{const r={id:'L2',employeeId:'E1',type:'annual_leave',status:'pending',payload:{startDate:'2026-10-01',endDate:'2026-10-02',days:2}};assert.equal(m.leave(employee,2026,{},[r,r]).pending,2);});
 test('Approved duplicate record counted once',()=>{const r={id:'L1',type:'annual',status:'approved',startDate:'2026-10-01',endDate:'2026-10-02',days:2};assert.equal(m.leave({...employee,leaveRecords:[r,r]},2026).used,2);});

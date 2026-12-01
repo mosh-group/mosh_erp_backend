@@ -100,6 +100,9 @@ class FileController extends Controller
             abort_unless(in_array($mime, ExternalContactDirectory::PHOTO_TYPES, true)
                 && ($image['mime'] ?? null) === $mime, 422, 'ارفع صورة صالحة بصيغة JPEG أو PNG أو WebP أو GIF.');
         }
+        if ($kind === PrivateHrFiles::MEDICAL_REPORT) {
+            abort_unless(in_array($mime, PrivateHrFiles::MEDICAL_REPORT_TYPES, true), 422, 'ارفع تقريراً طبياً بصيغة PDF أو صورة JPG أو PNG أو WebP.');
+        }
         return [$name,$mime];
     }
 

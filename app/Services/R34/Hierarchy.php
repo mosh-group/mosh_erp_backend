@@ -1,11 +1,12 @@
 <?php
 namespace App\Services\R34;
 use App\Models\{Employee,User,Setting};
-use App\Support\{R19Store,R19HrAccess,Audit,DepartmentManagers};
+use App\Support\{R19Store,R19HrAccess,Audit,DepartmentManagers,HrLeavePolicy};
 use Illuminate\Support\Facades\Validator;
 final class Hierarchy
 {
     public const KEY='_r34_reporting_hierarchy';
+    public const EXECUTIVE_LEAVE_STAGE = 'المدير التنفيذي';
     public static function get(): array
     {
         return array_replace(['enabled'=>false,'generalManagerId'=>'','executiveId'=>'','reportsTo'=>[],
@@ -107,10 +108,36 @@ final class Hierarchy
             $out[]=['employeeId'=>$id,'userId'=>(string)$u->id,'name'=>$u->name];}
         return $out;
     }
+    public static function executiveLeave(array $request): bool
+    {
+        return isset($request['route']) && HrLeavePolicy::isManager((string) ($request['employeeId'] ?? ''))
+            && in_array($request['type'] ?? '', ['annual_leave', 'sick_leave', 'hourly_leave'], true);
+    }
+
+    private static function executiveLeaveApprover(array $hierarchy, string $employeeId): ?array
+    {
+        $id = (string) $hierarchy['executiveId'];
+        if ($id === '' || $id === $employeeId) return null;
+        $account = self::userFor($id);
+        $employee = $account?->employee;
+        if (!$employee || $account->must_change || !R19HrAccess::activeEmployee($employee)) return null;
+        return ['employeeId' => $id, 'userId' => (string) $account->id, 'name' => $account->name];
+    }
+
     public static function prepareHr(User $a,?array $old,array &$d,string $routeKey='route'): void
     {
         if($old){abort_if(($d['r34Approval']??null)!==($old['r34Approval']??null),403,'مسار الطلب المحفوظ لا يُعدّل من الحفظ العام.');return;}
-        unset($d['r34Approval']);$c=self::get();if(!$c['enabled'])return;
+        unset($d['r34Approval']);
+        $c = self::get();
+        if ($routeKey === 'route' && self::executiveLeave($d)) {
+            $person = self::executiveLeaveApprover($c, (string) $d['employeeId']);
+            abort_unless($person, 422, 'اربط المدير التنفيذي بحساب نشط ليتم إرسال الإجازة إليه.');
+            $d['route'] = [self::EXECUTIVE_LEAVE_STAGE];
+            $d['r34Approval'] = ['hierarchyVersion' => $c['_version'], 'byStage' => [$person],
+                'subjectId' => (string) $d['employeeId'], 'createdAt' => now()->toIso8601String()];
+            return;
+        }
+        if (!$c['enabled']) return;
         $route=$d[$routeKey]??[];$out=[];$assigned=[];$done=false;
         foreach($route as$stage){
             if(!$done&&is_string($stage)&&in_array($stage,['المدير المباشر','مدير القسم','مدير القسم الحالي'],true)){
@@ -122,6 +149,13 @@ final class Hierarchy
     public static function currentHrApprover(array $d): ?array
     {
         $approver = $d['r34Approval']['byStage'][(string)($d['stageIndex']??$d['currentLevel']??0)]??null;
+        if (self::executiveLeave($d) && ($d['status'] ?? '') === 'pending') {
+            // Existing requests that skipped the named approval use the executive without editing their stored history.
+            $stage = $d['route'][$d['stageIndex'] ?? 0] ?? null;
+            return $stage === self::EXECUTIVE_LEAVE_STAGE && $approver
+                ? $approver
+                : self::executiveLeaveApprover(self::get(), (string) $d['employeeId']);
+        }
         if (!$approver || ($d['status']??'') !== 'pending') return $approver;
         $coverage = DepartmentManagers::coverage();
         if (!$coverage['acting']) return $approver;
@@ -146,11 +180,12 @@ final class Hierarchy
     }
     public static function guardHrDecision(User $a,array $old,array $new): void
     {
-        if(empty($old['r34Approval']))return;
+        $executiveLeave = self::executiveLeave($old);
+        if (!$executiveLeave && empty($old['r34Approval'])) return;
         $changed=($old['status']??'')!==($new['status']??'')||($old['stageIndex']??$old['currentLevel']??0)!==($new['stageIndex']??$new['currentLevel']??0);
         if(!$changed)return;
         abort_if((string)$a->employee_id===(string)($old['employeeId']??''),403,'لا تعتمد أو ترفض طلبك الشخصي بنفسك.');
-        if(self::currentHrApprover($old))abort_unless(self::isHrApprover($a,$old)&&\App\Support\RecordAccess::readable($a,isset($old['route'])?'hr-requests':'hr-approvals',$old,'details'),403,'الموافقة من اختصاص المسؤول المحفوظ لهذا الطلب.');
+        if ($executiveLeave || self::currentHrApprover($old)) abort_unless(self::isHrApprover($a,$old)&&\App\Support\RecordAccess::readable($a,isset($old['route'])?'hr-requests':'hr-approvals',$old,'details'),403,'الموافقة من اختصاص المسؤول المحفوظ لهذا الطلب.');
     }
     public static function purchasePolicy(User $a,array $category): array
     {

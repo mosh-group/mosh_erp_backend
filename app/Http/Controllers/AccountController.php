@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,Role,Employee,Setting};
-use App\Support\Audit;
+use App\Support\{AccountAccess,Audit};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -15,17 +15,40 @@ class AccountController extends Controller
     private function resource(Request $r): string { return $r->route('accounts'); }
     public function index(Request $r) {
         $kind=$this->resource($r); $this->guard($r,$kind);
-        $class=$kind==='roles'?Role::class:User::class;
-        $q=$class::query();
+        $q=$kind==='roles'?Role::query():AccountAccess::visibleUsers($r->user());
         if ($s=trim((string)$r->input('q',''))) $q->where('name','like','%'.$s.'%');
         $p=$q->orderBy('name')->paginate(min(100,max(1,(int)$r->input('perPage',50))));
         return $this->ok(array_map(fn($x)=>$x->document(),$p->items()),200,['page'=>$p->currentPage(),'perPage'=>$p->perPage(),'total'=>$p->total(),'lastPage'=>$p->lastPage()]);
     }
     public function show(Request $r, string $id) {
         $kind=$this->resource($r); $this->guard($r,$kind);
-        $class=$kind==='roles'?Role::class:User::class;
-        return $this->ok($class::findOrFail($id)->document());
+        $query=$kind==='roles'?Role::query():AccountAccess::visibleUsers($r->user());
+        return $this->ok($query->findOrFail($id)->document());
     }
+    public function employeeAccountStatus(Request $request)
+    {
+        $this->guard($request, 'users');
+        $actor = $request->user();
+        $employees = Employee::query()
+            ->select(['id', 'department', 'data->name as name'])
+            ->withExists('account')
+            ->where(fn ($query) => $query->whereNull('data->archivedAt')->orWhere('data->archivedAt', ''));
+
+        if (!AccountAccess::coversAllDepartments($actor) && !AccountAccess::canCreateEmployeesAcrossDepartments($actor)) {
+            $department = AccountAccess::department($actor);
+            if ($department === '') return $this->ok([]);
+            $employees->where('department', $department);
+        }
+
+        return $this->ok($employees->orderBy('id')->get()->map(static fn (Employee $employee) => [
+            'id' => (string) $employee->id,
+            'name' => (string) ($employee->name ?: $employee->id),
+            'department' => (string) ($employee->department ?? ''),
+            'hasAccount' => (bool) $employee->account_exists,
+        ])->all());
+    }
+
+
     public function store(Request $r) { return $this->write($r,null); }
     public function update(Request $r, string $id) { return $this->write($r,$id); }
     private function write(Request $r, ?string $id) {
@@ -34,6 +57,7 @@ class AccountController extends Controller
             DB::table('app_locks')->where('id','business')->increment('revision');
             $class=$kind==='roles'?Role::class:User::class;
             $row=$id?$class::findOrFail($id):null;
+            if ($row instanceof User) $this->authorizeTarget($r->user(),$row);
             if ($row) abort_unless((int)$r->input('_version')===$row->version,409,'تغير السجل. حدث الصفحة ثم حاول مجدداً.');
             $before=$row?->document();
             // Validate the merged record: PATCH changes only the fields supplied by the caller.
@@ -48,7 +72,7 @@ class AccountController extends Controller
                 $row??=new Role(['id'=>'ROLE-'.Str::ulid(),'protected'=>false,'version'=>0]);
                 $row->fill(['name'=>$v['name'],'data'=>$v,'version'=>$row->version+1])->save();
             } else {
-                abort_if($row?->root() && !$r->user()->root(),403);
+
                 $p=Setting::valueOf('security');
                 $r->merge(['username'=>mb_strtolower(trim((string)$r->input('username')))]);
                 $v=$r->validate(['name'=>'required|string|max:150','username'=>['required','string','min:3','max:80','regex:/^[\pL\pN_.@-]+$/u',Rule::unique('users')->ignore($id)],
@@ -67,9 +91,13 @@ class AccountController extends Controller
                 $row??=new User(['id'=>'USR-'.Str::ulid(),'data'=>[],'auth_version'=>1,'version'=>0,'is_root'=>false]);
                 $employee=isset($v['employeeId'])?Employee::find($v['employeeId']):null;
                 abort_if($employee&&!empty($employee->data['archivedAt']),422,'ملف الموظف مؤرشف؛ استعده أولاً قبل ربط حساب دخول.');
-                if (!$r->user()->root()&&($r->user()->role?->data['scope']??'')!=='all') abort_unless(($employee?->department??($v['department']??''))===$r->user()->department,403,'إنشاء وإدارة الحسابات خارج قسمك غير متاح.');
+                $department=$employee?->department??($v['department']??'');
+                $hrEmployeeCreation = $id === null && $employee && $role->id === 'role_employee'
+                    && in_array($v['taskScope'] ?? 'inherit', ['inherit','mine'], true)
+                    && AccountAccess::canCreateEmployeesAcrossDepartments($r->user());
+                abort_unless($hrEmployeeCreation || AccountAccess::coversDepartment($r->user(),$department),403,'إنشاء وإدارة الحسابات خارج قسمك غير متاح.');
                 $attrs=['name'=>$v['name'],'username'=>mb_strtolower(trim($v['username'])),'role_id'=>$v['roleId'],
-                    'employee_id'=>$employee?->id,'department'=>$employee?->data['department']??($v['department']??''),
+                    'employee_id'=>$employee?->id,'department'=>$department,
                     'active'=>$v['active'],'must_change'=>$v['mustChange']??($id?$row->must_change:($p['forceNewPassword']??true)),
                     'data'=>array_merge($row->data??[],['taskScope'=>$v['taskScope']??'inherit','landing'=>$v['landing']??'dashboard']),
                     'version'=>$row->version+1];
@@ -88,11 +116,27 @@ class AccountController extends Controller
         foreach ($data['globals']??[] as $key=>$yes) if ($yes) abort_unless($actor->globalPermission($key),403);
         foreach ($data['modules']??[] as $module=>$actions) foreach ($actions as $action=>$yes) if ($yes) abort_unless($actor->allows($module,$action),403);
     }
+    private function authorizeTarget(User $actor, User $target): void
+    {
+        if ($actor->root()) {
+            return;
+        }
+        abort_if($target->root(),403);
+        abort_unless(AccountAccess::coversDepartment($actor,AccountAccess::department($target)),403,'إدارة الحسابات خارج قسمك غير متاحة.');
+        abort_unless($target->taskScope()!=='all'||$actor->taskScope()==='all',403);
+
+        $role=$target->role?->data??[];
+        $role['globals']=array_replace($role['globals']??[],$target->data['globalOverrides']??[]);
+        $role['modules']=array_replace_recursive($role['modules']??[],$target->data['moduleOverrides']??[]);
+        $this->permissionCeiling($actor,$role);
+    }
+
     public function destroy(Request $r,string $id) {
         $kind=$this->resource($r); $this->guard($r,$kind);
         DB::transaction(function () use($r,$id,$kind) {
             DB::table('app_locks')->where('id','business')->increment('revision');
             $class=$kind==='roles'?Role::class:User::class; $row=$class::findOrFail($id);
+            if ($row instanceof User) $this->authorizeTarget($r->user(),$row);
             abort_unless((int)$r->input('_version')===$row->version,409);
             if ($kind==='roles') abort_if($row->protected || $row->users()->exists(),409,'الدور محمي أو مستخدم.');
             else abort_if($row->root() || $id===$r->user()->id,403);
@@ -105,6 +149,7 @@ class AccountController extends Controller
             DB::table('app_locks')->where('id','business')->increment('revision');
         abort_unless($r->user()->globalPermission('managePermissions'),403);
         $u=User::findOrFail($id); abort_if($u->root(),403);
+        $this->authorizeTarget($r->user(),$u);
         $v=$r->validate(['globalOverrides'=>'present|array','globalOverrides.*'=>'boolean',
             'moduleOverrides'=>'present|array','moduleOverrides.*'=>'array','moduleOverrides.*.*'=>'boolean','_version'=>'required|integer']);
         abort_unless($v['_version']===$u->version,409);
@@ -119,7 +164,7 @@ class AccountController extends Controller
         return DB::transaction(function () use ($r,$id) {
             DB::table('app_locks')->where('id','business')->increment('revision');
         $this->guard($r,'users'); $u=User::findOrFail($id);
-        abort_if($u->root() && !$r->user()->root(),403);
+        $this->authorizeTarget($r->user(),$u);
         $min=max(6,Setting::valueOf('security')['minLength']??6);
         $v=$r->validate(['password'=>'required|string|min:'.$min.'|max:128|confirmed','_version'=>'required|integer']);
         abort_unless($v['_version']===$u->version,409);

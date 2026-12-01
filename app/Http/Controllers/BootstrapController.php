@@ -1,8 +1,8 @@
 <?php
 namespace App\Http\Controllers;
-use App\Models\{Setting,Role,User};
+use App\Models\{Setting,Role};
 use App\Services\R34\Hierarchy;
-use App\Support\TaskReadQuery;
+use App\Support\{AccountAccess,TaskReadQuery};
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -68,7 +68,7 @@ class BootstrapController extends Controller
             data_set($state,$spec['path'],$value); $settings[$key]=['value'=>$value,'_version'=>$s?->version??1];
         }
         $roles=($u->globalPermission('managePermissions')||$u->globalPermission('manageUsers'))?Role::all():collect([$u->role])->filter();
-        $users=$u->globalPermission('manageUsers')?User::all():collect([$u]);
+        $users=$u->globalPermission('manageUsers')?AccountAccess::visibleUsers($u)->get():collect([$u]);
         $reportingHierarchy = $u->must_change ? null : Arr::only(
             Hierarchy::get(), ['enabled','generalManagerId','reportsTo','_version']
         );
