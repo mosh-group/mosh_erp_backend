@@ -15,13 +15,17 @@ class ZktecoService
         $c = config('zkteco.primary_device');
         return ZktecoDevice::firstOrCreate(['id' => $c['id']], ['name' => $c['name'], 'serial' => $c['serial'] ?: null, 'ip' => $c['ip'] ?: null, 'port' => $c['port'], 'timezone' => $c['timezone'], 'active' => true, 'status' => 'configured']);
     }
-    public function syncPrimaryMapping(Employee $employee): void
+    public function syncPrimaryMapping(Employee $employee, ?array $before = null): void
     {
         if (!config('zkteco.enabled')) return;
         $d = $employee->data ?? [];
+        $managed = !empty($d['zktecoSameAsEmployeeNo']);
+        if ($managed && ($d['employmentStatus'] ?? '') === 'draft') return;
+        $enroll = trim((string) ($d['zktecoEnrollmentNumber'] ?? ''));
+        $exempt = (bool) ($d['zktecoExempt'] ?? false);
+        if (!$managed && $before && $enroll === trim((string) ($before['zktecoEnrollmentNumber'] ?? ''))
+            && $exempt === (bool) ($before['zktecoExempt'] ?? false)) return;
         $device = $this->ensurePrimaryDevice();
-        $enroll = trim((string)($d['zktecoEnrollmentNumber'] ?? ''));
-        $exempt = (bool)($d['zktecoExempt'] ?? false);
         if ($exempt || $enroll === '') {
             ZktecoEmployeeMapping::where(['device_id' => $device->id, 'employee_id' => $employee->id])->delete();
             return;

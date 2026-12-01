@@ -2,7 +2,7 @@
 namespace App\Support;
 use App\Models\{DataRecord,Employee,Setting,User,StoredFile,FileLink};
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\{DB,Validator};
+use Illuminate\Support\Facades\{DB,Storage,Validator};
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -95,7 +95,7 @@ class Records
         if ($resource === 'tasks' && $action === 'create') TaskIdReservations::registerCreate($actor, (string)$id);
         $row->fill($attrs)->save();
         if($resource==='payroll-hours') \App\Services\R29\PayrollAdjustments::afterHours($row->document(),$old);
-        if ($resource==='employees' && config('zkteco.enabled')) app(\App\Services\ZKTeco\ZktecoService::class)->syncPrimaryMapping($row);
+        if ($resource==='employees' && config('zkteco.enabled')) app(\App\Services\ZKTeco\ZktecoService::class)->syncPrimaryMapping($row,$old);
         self::links($actor,$resource,(string)$id,$new);
         $after = $row->document();
         Audit::record($actor,$spec['module'],$resource,(string)$id,$action,$old,$after,$tx);
@@ -127,6 +127,14 @@ class Records
         };
         $scan($d); $keys=array_values(array_unique($keys));$files=StoredFile::whereIn('logical_key',$keys)->get();
         abort_unless(count($keys)===$files->count(),422,'أحد المرفقات غير موجود. ارفع الملف أولاً.');
+        $reportKey = $resource === 'hr-requests' && ($d['type'] ?? null) === 'sick_leave' ? ($d['data']['medicalReportKey'] ?? null) : null;
+        if ($reportKey !== null) {
+            $report = StoredFile::includingPrivateHrAttachments()->where('kind', PrivateHrFiles::MEDICAL_REPORT)
+                ->where('logical_key', $reportKey)->first();
+            abort_unless($report && in_array($report->mime, PrivateHrFiles::MEDICAL_REPORT_TYPES, true) && Storage::disk('local')->exists($report->path), 422, 'ارفع التقرير الطبي أولاً.');
+            abort_unless($report->owner_id === $actor->id || $report->links()->where('resource', $resource)->where('record_id', $id)->exists(), 403, 'التقرير الطبي غير متاح لهذا الطلب.');
+            $files->push($report);
+        }
         foreach ($files as $f) {
             abort_unless($f->owner_id===$actor->id||FileLink::where('file_id',$f->id)->where('resource',$resource)->where('record_id',$id)->exists()||$actor->root(),403,'المرفق ليس متاحاً لهذا السجل.');
             if ($f->logical_key===$photoKey) {

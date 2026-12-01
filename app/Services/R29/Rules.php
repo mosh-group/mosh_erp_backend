@@ -56,9 +56,18 @@ final class Rules
         }
         return ['type'=>$type,'rows'=>$out];
     }
-    public static function leave(array $p,int $year,array $policy=[]): array {
+    public static function leave(array $p,int $year,array $policy=[],?string $asOf=null): array {
         self::need($year>=1900&&$year<=2199,'سنة إجازات غير صالحة.');$from="$year-01-01";$to="$year-12-31";
         $ent=(float)($p['annualLeaveDays']??$policy['annualLeaveDays']??14);
+        $monthly=$ent/12;
+        $hireDate=(string)($p['hireDate']??'');
+        $serviceStart=self::day(self::date($hireDate)?max($from,$hireDate):$from);
+        // The exclusive cutoff includes service on the last eligible day.
+        $through=self::day(min(($year+1).'-01-01',self::day($asOf??gmdate('Y-m-d'))->modify('+1 day')->format('Y-m-d')));
+        $elapsedMonths=((int)$through->format('Y')-(int)$serviceStart->format('Y'))*12+(int)$through->format('n')-(int)$serviceStart->format('n');
+        $incompleteMonth=(int)$through->format('j')<min((int)$serviceStart->format('j'),(int)$through->format('t'));
+        $months=max(0,min(12,$elapsedMonths-(int)$incompleteMonth));
+        $accrued=$months*$monthly;
         $prior=$p['leaveUsedBeforeSystemByYear'][(string)$year]??[];$usedBefore=(float)($prior['days']??0);
         $used=0.;$pending=0.;$seen=[];
         foreach($p['leaveRecords']??[]as$r){
@@ -73,7 +82,8 @@ final class Rules
             if(($r['status']??'')==='approved')$used+=$amount;else$pending+=$amount;
         }
         return ['year'=>$year,'entitlement'=>round($ent,2),'usedBefore'=>round($usedBefore,2),'used'=>round($used+$usedBefore,2),'recordedUsed'=>round($used,2),
-            'pending'=>round($pending,2),'available'=>round(max(0,$ent-$used-$usedBefore-$pending),2),'carryForward'=>0,'start'=>$from,'end'=>$to,
+            'pending'=>round($pending,2),'available'=>round(max(0,$accrued-$used-$usedBefore-$pending),2),'carryForward'=>0,'start'=>$from,'end'=>$to,
+            'monthly'=>round($monthly,2),'months'=>$months,'accrued'=>round($accrued,2),'future'=>round($ent-$accrued,2),
             'legacyOpeningBalanceNotApplied'=>(float)($p['leaveOpeningBalance']??0),'previousUseIsAdditional'=>true];
     }
     public static function criteria(array $labels): array {

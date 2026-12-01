@@ -8,4 +8,29 @@ class ZktecoIntegrationTest extends TestCase {use RefreshDatabase;protected func
  public function test_repeat_within_sixty_seconds_is_preserved_but_ignored():void{$this->employee();$this->punch('evt-a','2026-10-01 08:00:00')->assertAccepted();$this->punch('evt-b','2026-10-01 08:00:35')->assertAccepted();$e=ZktecoAttendanceEvent::where('event_key','evt-b')->first();$this->assertTrue($e->ignored_for_attendance);$this->assertSame('repeat_within_60_seconds',$e->ignore_reason);$r=collect(Employee::find('E-ZK')->data['attendanceRecords'])->firstWhere('source','zkteco');$this->assertNull($r['outTime']);}
  public function test_unknown_enrollment_is_preserved_then_replayed_after_mapping():void{$this->employee('E-ZK','82');$res=$this->punch('unknown-1','2026-10-01 09:00:00','300')->assertAccepted()->assertJsonPath('data.processingStatus','unmapped');$id=$res->json('data.eventId');$this->postJson('/api/zkteco/mappings',['deviceId'=>'zkteco-primary','employeeId'=>'E-ZK','enrollmentNumber'=>'300'])->assertCreated();$this->postJson('/api/zkteco/events/'.$id.'/replay')->assertOk()->assertJsonPath('data.processing_status','processed');}
  public function test_employee_can_be_explicitly_exempt():void{$this->postJson('/api/employees',['id'=>'E-X','name'=>'Exempt Employee','department'=>'الموارد البشرية','zktecoExempt'=>true,'jobTitle'=>'QA role','hireDate'=>'2025-01-01'])->assertCreated();$this->assertTrue(Employee::find('E-X')->data['zktecoExempt']);}
+ public function test_new_employee_and_terminal_share_an_unpadded_number(): void
+ {
+  $device=app(\App\Services\ZKTeco\ZktecoService::class)->ensurePrimaryDevice();
+  \App\Models\Employee::create(['id'=>'E-LEGACY','department'=>'الموارد البشرية','version'=>1,'data'=>[
+   'name'=>'Existing employee', 'department'=>'الموارد البشرية', 'employeeNo'=>'EMP-00082',
+  ]]);
+  \App\Models\ZktecoEmployeeMapping::create([
+   'device_id'=>$device->id,'employee_id'=>'E-LEGACY','enrollment_number'=>'00082','active'=>true,
+  ]);
+  $this->patchJson('/api/employees/E-LEGACY',['_version'=>1,'notes'=>'Legacy profile update'])->assertOk();
+  $base=['department'=>'الموارد البشرية','jobTitle'=>'QA role','hireDate'=>'2025-01-01','attendanceMode'=>'fingerprint','workdayHours'=>8];
+  $new=$this->postJson('/api/employees',$base+['id'=>'E-NEXT','name'=>'New biometric employee'])->assertCreated()
+   ->assertJsonPath('data.employeeNo','83')->assertJsonPath('data.zktecoEnrollmentNumber','83')->json('data');
+  $this->assertDatabaseHas('zkteco_employee_mappings',['employee_id'=>'E-NEXT','enrollment_number'=>'83']);
+  $this->postJson('/api/employees',$base+['id'=>'E-DUPLICATE','name'=>'Duplicate number','employeeNo'=>'٠٠٨٢'])
+   ->assertUnprocessable()->assertJsonValidationErrors(['employeeNo']);
+  $this->postJson('/api/employees',$base+['id'=>'E-MANUAL','name'=>'Manual number','employeeNo'=>'٠٠٩٥'])
+   ->assertCreated()->assertJsonPath('data.employeeNo','95')->assertJsonPath('data.zktecoEnrollmentNumber','95');
+  $this->patchJson('/api/employees/E-NEXT',['_version'=>$new['_version'],'zktecoEnrollmentNumber'=>'99'])
+   ->assertOk()->assertJsonPath('data.zktecoEnrollmentNumber','83');
+  $this->assertDatabaseHas('zkteco_employee_mappings',['employee_id'=>'E-NEXT','enrollment_number'=>'83']);
+  $this->assertDatabaseHas('zkteco_employee_mappings',['employee_id'=>'E-LEGACY','enrollment_number'=>'00082']);
+ }
+
+
 }

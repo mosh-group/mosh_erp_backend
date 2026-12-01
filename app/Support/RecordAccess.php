@@ -25,6 +25,10 @@ class RecordAccess
         if ($resource==='employees') return true;
         // Self-service and a manager's assigned approval are available from their own workspaces.
         if ($resource === 'hr-requests' && in_array($action, ['list', 'details'], true)) {
+            if (($d['type'] ?? null) === 'sick_leave' && !empty($d['data']['medicalReportKey'])) {
+                return self::own($u, $d) || $u->allows('hr', $action) || $u->allows('hr', 'approve')
+                    || (\App\Services\R34\Hierarchy::executiveLeave($d) && \App\Services\R34\Hierarchy::isHrApprover($u, $d));
+            }
             if (self::own($u, $d) || (($d['status'] ?? '') === 'pending' && \App\Services\R34\Hierarchy::isHrApprover($u, $d))) return true;
         }
         // Customers are shared: denying Sales must not cancel a Marketing grant.
@@ -108,6 +112,10 @@ class RecordAccess
     }
     public static function document(User $u,string $resource,array $d): array {
         if ($resource==='tasks') return self::taskDocuments($u,[$d])[0];
+        if ($resource === 'hr-requests' && ($d['status'] ?? '') === 'pending'
+            && \App\Services\R34\Hierarchy::executiveLeave($d)) {
+            $d['pendingApprovalStage'] = \App\Services\R34\Hierarchy::EXECUTIVE_LEAVE_STAGE;
+        }
         if ($resource==='employees' && !$u->root() && !($u->allows('hr','view') && $u->allows('hr','details')) && (string)$u->employee_id!==(string)($d['id']??'')) {
             return Arr::only($d,['id','_version','employeeNo','name','department','jobTitle','employmentStatus','active','directManager','isManager','fieldWorkTemplateId','fieldTemplateId']);
         }
@@ -197,7 +205,7 @@ class RecordAccess
         if (in_array($resource,['hr-requests','hr-approvals'],true)) {
             if ($action==='create') { abort_unless(self::own($u,$new)||$u->allows('hr','create'),403); return; }
             if (!array_diff($changed,['finalSeenAt','finalSeenBy','resultSeenAt','resultSeenBy','employeeSeenAt','employeeSeenBy'])) { abort_unless(self::own($u,$d),403); return; }
-            if (\App\Services\R34\Hierarchy::currentHrApprover($d)) {abort_unless(\App\Services\R34\Hierarchy::isHrApprover($u,$d)&&self::readable($u,$resource,$d,'details'),403,'هذا الطلب مخصص للمسؤول المحدد في سلسلة الاعتماد.');return;}
+            if (\App\Services\R34\Hierarchy::executiveLeave($d) || \App\Services\R34\Hierarchy::currentHrApprover($d)) {abort_unless(\App\Services\R34\Hierarchy::isHrApprover($u,$d)&&self::readable($u,$resource,$d,'details'),403,'هذا الطلب مخصص للمسؤول المحدد في سلسلة الاعتماد.');return;}
             $stage=($d['route']??$d['levels']??[])[$d['stageIndex']??$d['currentLevel']??0]??'';
             $dep=$d['department']??Employee::find($d['employeeId']??'')?->department??'';
             $manager=in_array($stage,['المدير المباشر','مدير القسم','مدير القسم الحالي','مدير القسم الجديد'],true);

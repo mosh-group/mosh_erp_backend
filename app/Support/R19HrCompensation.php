@@ -39,6 +39,15 @@ final class R19HrCompensation
             || ((string) $file->owner_id === (string) $actor->id && !$file->links()->exists());
     }
 
+    public static function monthlySalary(Employee $employee): string
+    {
+        $record = R19Store::get(self::SETTINGS_PREFIX.$employee->id);
+        $value = $record === null
+            ? ($employee->data['monthlySalary'] ?? $employee->data['salary'] ?? null)
+            : ($record['monthlySalary'] ?? null);
+        return preg_match('/^[0-9]{1,12}(?:\.[0-9]{1,2})?$/D', (string) $value) ? (string) $value : '0';
+    }
+
     public static function show(User $actor, string $id): array
     {
         abort_unless(self::canRead($actor), 403);

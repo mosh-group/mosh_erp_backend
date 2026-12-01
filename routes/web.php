@@ -25,6 +25,7 @@ Route::prefix('api')->group(function () {
         Route::match(['GET','DELETE'],'auth/audit',[AuthController::class,'audit']);
         Route::put('users/{id}/permissions',[AccountController::class,'permissions']);
         Route::post('users/{id}/password',[AccountController::class,'password']);
+        Route::get('users/employee-account-status',[AccountController::class,'employeeAccountStatus']);
         foreach (['users','roles'] as $kind) {
             Route::get($kind,[AccountController::class,'index'])->defaults('accounts',$kind);
             Route::post($kind,[AccountController::class,'store'])->defaults('accounts',$kind);

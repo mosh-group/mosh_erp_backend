@@ -98,24 +98,7 @@ class BusinessRules
         foreach ($fields as $key) self::need(($old[$key]??null)===($d[$key]??null),'لا يمكن تعديل الحقل المعتمد: '.$key);
     }
     private static function employee(User $a,?array $old,array &$d,bool $derived=false): void {
-        if ($old) {
-            $oldNumber=$old['employeeNo']??null;
-            if ($oldNumber!==null && $oldNumber!=='') {
-                self::need(($d['employeeNo']??null)===$oldNumber,'رقم الموظف ثابت بعد إنشاء الملف.');
-            } elseif (array_key_exists('employeeNo',$old)) {
-                $d['employeeNo']=$oldNumber;
-            } else {
-                // Older clients may send a display number for a legacy profile with no saved number.
-                unset($d['employeeNo']);
-            }
-        } elseif (array_key_exists('employeeNo',$d)) {
-            if (is_string($d['employeeNo'])) $d['employeeNo']=trim($d['employeeNo']);
-            Validator::make($d,['employeeNo'=>'nullable|string|max:100'])->validate();
-            $number=$d['employeeNo']??'';
-            if ($number!=='') {
-                self::need(!Employee::where('data->employeeNo',$number)->exists(),'رقم الموظف مستخدم مسبقاً.');
-            }
-        }
+        EmployeeNumbers::apply($old,$d);
         \App\Services\R29\Guards::employee($a,$old,$d);
         self::need(empty($old['archivedAt']), 'هذا الموظف مؤرشف؛ استعده من الأرشيف قبل تعديل ملفه.');
         foreach(['archivedAt','archivedBy'] as $field) self::need(($d[$field]??null)===($old[$field]??null),'الأرشفة من الإجراء المخصص فقط.');
@@ -131,6 +114,12 @@ class BusinessRules
 
         if ((string)$a->employee_id===(string)$d['id']) self::need(($d['active']??true)&&($d['employmentStatus']??'active')==='active','لا يمكنك تعطيل ملف حسابك الحالي.');
         if (!$derived) {
+            $paid = fn (array $profile) => array_values(array_filter($profile['leaveRecords'] ?? [],
+                fn ($leave) => in_array($leave['type'] ?? '', [HrLeavePolicy::PAID_TYPE, 'إجازة مدفوعة', 'paid_leave'], true)));
+            if (R19Store::hash($paid($old ?? [])) !== R19Store::hash($paid($d))) {
+                abort_unless(HrLeavePolicy::canManage($a) && (string) $a->employee_id !== (string) $d['id'],
+                    403, 'تسجيل الإجازة المدفوعة من صلاحيات مدير الموارد البشرية المحدد.');
+            }
             self::employeeRelative($old, $d);
             $custody=fn($data)=>array_values(array_filter($data['assets']??[],fn($x)=>in_array(($x['source']??''),['warehouse18','it31'],true)||!empty($x['movementId'])));
             self::need($custody($old??[])===$custody($d),'عهد المستودع وIT تعدّل من سجلاتها الأصلية فقط.');
@@ -153,7 +142,12 @@ class BusinessRules
             }
         }
         Validator::make($d,['zktecoEnrollmentNumber'=>'nullable|string|max:100','zktecoExempt'=>'nullable|boolean'])->validate();
-        if (($d['employmentStatus']??'active')!=='draft' && config('zkteco.enabled') && (config('zkteco.require_employee_mapping') || array_key_exists('zktecoEnrollmentNumber',$d) || array_key_exists('zktecoExempt',$d))) {
+        $wasActive = $old && ($old['employmentStatus'] ?? 'active') === 'active' && ($old['active'] ?? true);
+        $isActive = ($d['employmentStatus'] ?? 'active') === 'active' && ($d['active'] ?? true);
+        $enrollmentChanged = !$old || (!$wasActive && $isActive)
+            || trim((string) ($old['zktecoEnrollmentNumber'] ?? '')) !== trim((string) ($d['zktecoEnrollmentNumber'] ?? ''))
+            || (bool) ($old['zktecoExempt'] ?? false) !== (bool) ($d['zktecoExempt'] ?? false);
+        if ($enrollmentChanged && ($d['employmentStatus']??'active')!=='draft' && config('zkteco.enabled') && (config('zkteco.require_employee_mapping') || array_key_exists('zktecoEnrollmentNumber',$d) || array_key_exists('zktecoExempt',$d))) {
             $enrollment=trim((string)($d['zktecoEnrollmentNumber']??'')); $exempt=(bool)($d['zktecoExempt']??false);
             self::need($exempt || $enrollment!=='','حدد رقم تسجيل ZKTeco أو اختر إعفاء الموظف من البصمة.');
             self::need(!($exempt && $enrollment!==''),'لا يمكن الجمع بين إعفاء ZKTeco ورقم التسجيل.');
@@ -351,6 +345,7 @@ class BusinessRules
         self::need(isset($routes[$d['type']]),'نوع طلب الموظف غير معروف.');
         $p=Employee::find($d['employeeId']); self::need((bool)$p,'الموظف غير موجود.');
         if (!$old) {
+            abort_if($d['type']==='attendance_correction',403,'تصحيح الدوام من صلاحيات الموارد البشرية. استخدم شاشة الدوام.');
             $d['route']=$routes[$d['type']]; $d['stageIndex']=0; $d['status']='pending'; $d['employeeName']=$p->data['name']; $d['department']=$p->data['department'];
             $d['createdDate']=now()->toDateString();
             $d+=['managerDecision'=>'','managerDecisionBy'=>'','managerDecisionAt'=>'','managerNote'=>''];
@@ -369,7 +364,7 @@ class BusinessRules
                     abort_if((string)$a->employee_id === (string)$old['employeeId'],403,'لا يمكنك اعتماد طلب إجازتك بنفسك.');
                 }
                 self::need($old['status']==='pending','الطلب مغلق.');
-                $last=($old['stageIndex']??0)>=count($old['route'])-1;
+                $last=\App\Services\R34\Hierarchy::executiveLeave($old) || ($old['stageIndex']??0)>=count($old['route'])-1;
                 self::need(in_array($d['status'],['pending','approved','rejected','cancelled'],true),'حالة غير صالحة.');
                 if ($d['status']==='approved') self::need($last,'لا يمكن تجاوز مرحلة اعتماد.');
                 if ($d['status']==='pending') self::need(($d['stageIndex']??0)===($old['stageIndex']??0)+1&&!$last,'مرحلة غير صالحة.');
@@ -384,6 +379,15 @@ class BusinessRules
         if (!$old && in_array($d['type'], ['annual_leave','sick_leave','hourly_leave'], true)) {
             $hourly = $d['type'] === 'hourly_leave';
             self::validateLeaveStart($hourly ? $data['date'] : $data['startDate'], $hourly ? $data['fromTime'] : '');
+        }
+        if (!$old && $d['type'] === 'advance') {
+            Validator::make($data, ['amount' => ['regex:/^\d{1,12}(?:\.\d{1,2})?$/D']])->validate();
+            R19SalaryAdvance::enforce($p, $data);
+        }
+        if (!$old && $d['type'] === 'sick_leave') {
+            Validator::make($data, ['medicalReportKey' => 'required|string|max:190'], [
+                'medicalReportKey.required' => 'يرجى إرفاق تقرير طبي قبل إرسال الإجازة المرضية.',
+            ])->validate();
         }
         if ($d['type']==='transfer') self::need(in_array($data['target']??'',self::departments(),true),'القسم المطلوب غير موجود.');
         if (in_array($d['type'],['promotion','recruitment'],true)) Validator::make($data,['jobTitle'=>'required|string|max:500']+($d['type']==='recruitment'?['headcount'=>'required|integer|between:1,1000']:[]))->validate();
