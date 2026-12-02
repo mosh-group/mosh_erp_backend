@@ -83,6 +83,7 @@ final class R24AdminController extends Controller
 
     public function overview(Request $request) {
         $u=$request->user();self::requireAdmin($u);
+        abort_unless($u->allows('admin', 'dashboard'), 403, 'صلاحية لوحة الإدارة غير متاحة.');
         $people=Employee::orderBy('id')->get();$tasks=Task::all()->map(fn($r)=>$r->document());
         $running=[];
         foreach($tasks as $d) {
