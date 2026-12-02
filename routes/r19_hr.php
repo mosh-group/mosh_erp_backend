@@ -1,10 +1,11 @@
 <?php
 // Included by routes/web.php inside its existing api.session group.
 use Illuminate\Support\Facades\Route;
-use App\Http\Controllers\{ExternalContactController,R19HrController};
+use App\Http\Controllers\{ExternalContactController,FieldLocationController,R19HrController};
 
 Route::get('r19/hr', [R19HrController::class, 'index']);
 Route::get('r19/hr/presence', [R19HrController::class, 'presence']);
+Route::get('r19/hr/field-locations', [FieldLocationController::class, 'hrRows'])->middleware('throttle:30,1');
 Route::get('r19/hr/advance-limit', [R19HrController::class, 'advanceLimit']);
 Route::get('r19/hr/official-holidays', [R19HrController::class, 'officialHolidays']);
 Route::post('r19/hr/official-holidays', [R19HrController::class, 'addOfficialHoliday']);
