@@ -389,6 +389,7 @@
         "photoName",
         "photoUpdatedAt",
         "employeeNo",
+        "employeeNoChangedAt",
         "zktecoSameAsEmployeeNo",
         "username",
         "name",

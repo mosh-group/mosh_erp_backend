@@ -4,6 +4,8 @@ namespace App\Services\ZKTeco;
 
 use App\Models\{Employee, ZktecoDevice, ZktecoEmployeeMapping, ZktecoAttendanceEvent};
 use Illuminate\Support\Facades\DB;
+use App\Services\R29\{FieldAttendance,HrWorkflow,Rules};
+use App\Support\R19Store;
 use Illuminate\Support\Str;
 use Carbon\CarbonImmutable;
 use Throwable;
@@ -98,6 +100,7 @@ class ZktecoService
             $event->update(['processing_status' => 'processed', 'ignored_for_attendance' => true, 'ignore_reason' => 'repeat_within_60_seconds', 'processed_at' => now()]);
             return;
         }
+        if (Rules::mode($employee->data) === 'field' && $this->closeMobileShift($employee, $event, $tz)) return;
         $events = ZktecoAttendanceEvent::where('employee_id', $employee->id)->where('id', '!=', $event->id)->where('processing_status', 'processed')->where('ignored_for_attendance', false)->get()->filter(fn($e) => $e->device_time->copy()->format('Y-m-d') === $date)->push($event)->sortBy('device_time')->values();
         $first = $events->first();
         $last = $events->last();
@@ -128,6 +131,31 @@ class ZktecoService
     'processing_error' => null,
 ]);
     }
+    private function closeMobileShift(Employee $employee, ZktecoAttendanceEvent $event, string $zone): bool
+    {
+        $state = HrWorkflow::state((string) $employee->id);
+        $id = $state['openShift']['id'] ?? null;
+        if (!$id) return false;
+
+        $data = $employee->data;
+        $time = CarbonImmutable::parse($event->device_time->format('Y-m-d H:i:s'), $zone)
+            ->setTimezone(config('app.timezone', 'Asia/Damascus'));
+        foreach ($data['attendanceRecords'] ?? [] as $index => $record) {
+            if (($record['id'] ?? null) !== $id || !empty($record['endAt']) || ($record['status'] ?? '') !== 'approved') continue;
+            if (!FieldAttendance::finish($record, $time, 'zkteco')) return false;
+            $data['attendanceRecords'][$index] = $record;
+            $data['updatedAt'] = now()->toIso8601String();
+            $data['updatedBy'] = 'ZKTeco Integration';
+            $state['openShift'] = null;
+            R19Store::put('r29:hr:'.$employee->id, $state, (int) $state['_version']);
+            $employee->update(['data'=>$data, 'version'=>$employee->version + 1]);
+            $event->update(['processing_status'=>'processed', 'ignored_for_attendance'=>false,
+                'ignore_reason'=>null, 'processed_at'=>now(), 'processing_error'=>null]);
+            return true;
+        }
+        return false;
+    }
+
     public function replay(ZktecoAttendanceEvent $event): void
     {
         $mapping = ZktecoEmployeeMapping::where(['device_id' => $event->device_id, 'enrollment_number' => $event->enrollment_number, 'active' => true])->first();

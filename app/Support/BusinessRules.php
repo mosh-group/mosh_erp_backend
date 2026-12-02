@@ -614,7 +614,7 @@ class BusinessRules
         if ($type==='termination') {$oid='OFF-'.Str::ulid();self::derived($a,'offboarding',$oid,['id'=>$oid,'employeeId'=>$p->id,'employeeName'=>$d['name'],'reason'=>($r['data']['target']??'')?:$r['reason'],'lastWorkDay'=>$r['data']['endDate']??'','hr'=>false,'logistics'=>false,'accounting'=>false,'system'=>false,'status'=>'open','requestId'=>$id],$changes,$tx);}
     }
     public static function departments(): array {
-        return ['تكنولوجيا المعلومات','الإدارة','الموارد البشرية','المبيعات','التسويق','السوشال ميديا','التصميم','التصوير','المونتاج','الترويج','اللوجستيات','المشتريات','المحاسبة','المستودعات العامة','المهمات','MOSH MEDIA'];
+        return ['تكنولوجيا المعلومات','الإدارة','الموارد البشرية','المبيعات','التسويق','السوشال ميديا','التصميم','التصوير','المونتاج','الترويج','اللوجستيات','الخدمات الإدارية','المشتريات','المحاسبة','المستودعات العامة','المهمات','MOSH MEDIA'];
     }
     public static function activeEmployee(string $id): bool {
         $p=Employee::find($id);return $p&&($p->data['active']??true)&&($p->data['employmentStatus']??'active')==='active';
