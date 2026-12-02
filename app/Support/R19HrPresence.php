@@ -2,7 +2,7 @@
 
 namespace App\Support;
 
-use App\Models\{Employee, Setting, User};
+use App\Models\{Employee, HrRequest, Setting, User};
 use App\Services\R29\{HrWorkflow, Rules};
 use DateTimeImmutable;
 use DateTimeZone;
@@ -38,6 +38,148 @@ final class R19HrPresence
             return ['date' => $now->format('Y-m-d'), 'asOf' => $now->format(DATE_ATOM),
                 'timeZone' => $now->getTimezone()->getName(), 'counts' => $counts, 'rows' => $rows];
         });
+    }
+
+
+    public static function calendar(User $actor, ?string $month): array
+    {
+        abort_unless(R19HrAccess::hr($actor, 'reports') || R19HrAccess::hr($actor, 'details'), 403);
+        $now = now()->toImmutable()->setTimezone(new DateTimeZone(config('app.timezone', 'Asia/Damascus')));
+        $month ??= $now->format('Y-m');
+        $first = new DateTimeImmutable($month.'-01', $now->getTimezone());
+        $nextMonth = $first->modify('first day of next month');
+        $dates = [];
+        $days = [];
+        for ($day = $first; $day < $nextMonth; $day = $day->modify('+1 day')) {
+            $date = $day->format('Y-m-d');
+            $dates[$date] = $day;
+            $days[] = ['date' => $date, 'day' => (int) $day->format('j'), 'weekday' => (int) $day->format('w')];
+        }
+
+        return DB::transaction(function () use ($month, $now, $dates, $days) {
+            $employees = Employee::orderBy('id')->get(['id', 'data'])->filter(
+                fn (Employee $employee) => R19HrAccess::activeEmployee($employee) && empty($employee->data['archivedAt'])
+            );
+            $settings = Setting::whereIn('id', $employees->map(fn (Employee $employee) => 'r29:hr:'.$employee->id)->all())
+                ->get(['id', 'value'])->keyBy('id');
+            $approvedRequests = HrRequest::whereIn('employee_id', $employees->modelKeys())
+                ->where('status', 'approved')
+                ->whereIn('data->type', ['annual_leave', 'sick_leave', 'hourly_leave'])
+                ->get(['id', 'employee_id', 'data'])->groupBy('employee_id');
+            $holidays = [];
+            foreach (HrLeavePolicy::holidays() as $holiday) {
+                foreach ($dates as $date => $day) {
+                    if ($date >= $holiday['startDate'] && $date <= $holiday['endDate']) {
+                        $holidays[$date] = true;
+                    }
+                }
+            }
+
+            $rows = [];
+            foreach ($employees as $employee) {
+                $data = $employee->data ?? [];
+                $data['leaveRecords'] = self::calendarLeaves($data['leaveRecords'] ?? [], $approvedRequests->get($employee->id, []));
+                $rows[] = [
+                    'id' => (string) $employee->id,
+                    'name' => (string) ($data['name'] ?? ''),
+                    'department' => (string) ($data['department'] ?? ''),
+                    'days' => self::calendarDays($data, $settings->get('r29:hr:'.$employee->id)?->value ?? [], $dates, $now, $holidays),
+                ];
+            }
+
+            return ['month' => $month, 'timeZone' => $now->getTimezone()->getName(), 'days' => $days, 'employees' => $rows];
+        });
+    }
+
+    private static function calendarLeaves(array $leaves, iterable $requests): array
+    {
+        $linked = [];
+        foreach ($leaves as $leave) {
+            foreach (['id', 'requestId', 'sourceRequestId'] as $field) {
+                if (!empty($leave[$field])) {
+                    $linked[(string) $leave[$field]] = true;
+                }
+            }
+        }
+        foreach ($requests as $request) {
+            if (isset($linked[(string) $request->id])) {
+                continue;
+            }
+            $details = $request->data['data'] ?? $request->data['payload'] ?? [];
+            $start = $details['startDate'] ?? $details['date'] ?? '';
+            $leaves[] = [
+                'type' => $request->data['type'],
+                'status' => 'approved',
+                'startDate' => $start,
+                'endDate' => $details['endDate'] ?? $start,
+                'fromTime' => $details['fromTime'] ?? null,
+                'toTime' => $details['toTime'] ?? null,
+            ];
+        }
+
+        return $leaves;
+    }
+
+    private static function calendarDays(array $data, array $settings, array $dates, DateTimeImmutable $now, array $holidays): array
+    {
+        $recordsByDate = [];
+        foreach ($data['attendanceRecords'] ?? [] as $record) {
+            $date = $record['date'] ?? $record['workDate'] ?? '';
+            if (is_string($date) && isset($dates[$date])) {
+                $recordsByDate[$date][] = $record;
+            }
+        }
+
+        $today = $now->format('Y-m-d');
+        $hireDate = $data['hireDate'] ?? null;
+        $days = [];
+        foreach ($dates as $date => $day) {
+            $schedule = self::schedule($settings, $day);
+            [$approvedDay, $approvedHours] = self::leaves($data, $day, true);
+            // An overnight shift belongs to its recorded work date in the calendar.
+            $attendance = self::attendance(['attendanceRecords' => $recordsByDate[$date] ?? []], $settings, $day, $now, $schedule, null);
+            $clockIn = $attendance['in'];
+            $clockOut = $attendance['out'];
+            $coversShift = $schedule !== null && isset($schedule['start'])
+                && self::allowedArrival($schedule['start'], $approvedHours) >= $schedule['end'];
+
+            $status = match (true) {
+                $date <= $today && ($attendance['unresolved'] || ($clockIn !== null && $approvedDay !== null)) => 'review',
+                $clockIn !== null => 'present',
+                $approvedDay === 'مرضية' => 'sick',
+                $approvedDay !== null || $coversShift => 'leave',
+                isset($holidays[$date]) || ($schedule['off'] ?? false) => 'off',
+                $date > $today => 'future',
+                $schedule === null || self::beforeEmployment($hireDate, $settings['servicePeriods'] ?? [], $date) => 'unscheduled',
+                $now >= $schedule['end'] => 'absent',
+                default => 'waiting',
+            };
+
+            $cell = ['status' => $status];
+            if ($clockIn !== null) {
+                $cell['inTime'] = $clockIn->format('H:i');
+            }
+            if ($clockOut !== null) {
+                $cell['outTime'] = $clockOut->format('H:i');
+            }
+            $days[] = $cell;
+        }
+
+        return $days;
+    }
+
+    private static function beforeEmployment(mixed $hireDate, array $previousPeriods, string $date): bool
+    {
+        if (!is_string($hireDate) || !Rules::date($hireDate) || $date >= $hireDate) {
+            return false;
+        }
+        foreach ($previousPeriods as $period) {
+            if (($period['start'] ?? $hireDate) <= $date && ($period['end'] ?? '') >= $date) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public static function selfService(Employee $employee, DateTimeImmutable $now): array
@@ -236,7 +378,7 @@ final class R19HrPresence
             'open' => $open, 'unresolved' => $unresolved || ($open && $staleOpen), 'source' => $source];
     }
 
-    private static function leaves(array $data, DateTimeImmutable $day): array
+    private static function leaves(array $data, DateTimeImmutable $day, bool $preferSick = false): array
     {
         $date = $day->format('Y-m-d');
         $fullDay = null;
@@ -252,6 +394,9 @@ final class R19HrPresence
             }
             $type = (string) ($leave['type'] ?? '');
             if (!in_array($type, ['hourly', 'hourly_leave', 'ساعية'], true)) {
+                if ($preferSick && $fullDay === 'مرضية') {
+                    continue;
+                }
                 $fullDay = match ($type) {
                     'annual', 'annual_leave' => 'سنوية',
                     'sick', 'sick_leave' => 'مرضية',

@@ -5,6 +5,7 @@ use App\Http\Controllers\{ExternalContactController,FieldLocationController,R19H
 
 Route::get('r19/hr', [R19HrController::class, 'index']);
 Route::get('r19/hr/presence', [R19HrController::class, 'presence']);
+Route::get('r19/hr/attendance-calendar', [R19HrController::class, 'attendanceCalendar']);
 Route::get('r19/hr/field-locations', [FieldLocationController::class, 'hrRows'])->middleware('throttle:30,1');
 Route::get('r19/hr/advance-limit', [R19HrController::class, 'advanceLimit']);
 Route::get('r19/hr/official-holidays', [R19HrController::class, 'officialHolidays']);

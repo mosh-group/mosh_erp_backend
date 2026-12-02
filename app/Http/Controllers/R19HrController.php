@@ -27,6 +27,13 @@ final class R19HrController extends Controller
         return $this->ok(R19HrPresence::today($request->user()))->header('Cache-Control', 'private, no-store');
     }
 
+    public function attendanceCalendar(Request $request)
+    {
+        $data = $request->validate(['month' => 'sometimes|required|date_format:Y-m']);
+        return $this->ok(R19HrPresence::calendar($request->user(), $data['month'] ?? null))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function advanceLimit(Request $request)
     {
         $id = (string) $request->user()->employee_id;
