@@ -2,7 +2,7 @@
 namespace App\Services\R29;
 
 use App\Models\{Employee,EmploymentContract,User,Setting,StoredFile,FileLink,PayrollHours,FinancialDocument};
-use App\Support\{R19Store,R19HrAccess,Records,RecordAccess,BusinessRules,Audit,Money};
+use App\Support\{R19Store,R19HrAccess,Records,RecordAccess,BusinessRules,Audit,Money,EmployeeNumbers};
 use Illuminate\Support\Facades\{DB,Validator};
 use Illuminate\Support\Str;
 
@@ -18,7 +18,7 @@ final class HrWorkflow
     public static function canSelfClock(Employee $employee): bool
     {
         return empty($employee->data['archivedAt']) && R19HrAccess::activeEmployee($employee)
-            && in_array(Rules::mode($employee->data), ['flexible','daily'], true);
+            && in_array(Rules::mode($employee->data), ['field','flexible','daily'], true);
     }
     public static function template(string $title): array { return R19Store::get('r29:criteria:'.hash('sha256',trim($title)))??['jobTitle'=>$title,'labels'=>[],'_version'=>0]; }
     public static function index(User $a): array {
@@ -27,12 +27,6 @@ final class HrWorkflow
             if(self::hr($a)){ $s=self::state((string)$p->id);foreach(Rules::probation($d,self::today())as$x)if(empty($s['acknowledged'][$x['id']]))$alerts[]=$x; }}
         return ['employees'=>$people,'alerts'=>$alerts,'canCreate'=>self::hr($a,'create'),'canEdit'=>self::hr($a,'edit'),'canApprove'=>self::hr($a,'approve'),'today'=>self::today(),'departments'=>BusinessRules::departments()];
     }
-    private static function fieldClockNeedsLocation(array $profile): bool
-    {
-        $mode = $profile['workMode'] ?? '';
-        return is_string($mode) && in_array(trim($mode), ['ميداني', 'مختلط'], true);
-    }
-
     private static function punchLocation(array $input, string $capturedAt): array
     {
         $location = Validator::make($input, [
@@ -78,8 +72,8 @@ final class HrWorkflow
         unset($record);
         return ['employee'=>$profile,'workflowVersion'=>$s['_version'],'today'=>self::today(),'missing'=>Rules::activationMissing($p->document()),
             'capabilities'=>['edit'=>empty($p->data['archivedAt'])&&self::hr($a,'edit'),'approve'=>empty($p->data['archivedAt'])&&self::hr($a,'approve'),'evaluate'=>empty($p->data['archivedAt'])&&self::canEvaluate($a,$p),'own'=>$own,
-                'clock'=>$canClock,'fieldClockLocation'=>$canClock&&self::fieldClockNeedsLocation($p->data),'contracts'=>$isHr],
-            'leave'=>self::leaveBalance($p,$year),'schedules'=>$s['schedules']??[],'openShift'=>$s['openShift']??null,
+                'clock'=>$canClock,'fieldClockLocation'=>$canClock&&Rules::fieldWork($p->data),'contracts'=>$isHr],
+            'leave'=>self::leaveBalance($p,$year),'schedules'=>$s['schedules']??[],'openShift'=>$s['openShift']??FieldAttendance::terminalOpening($p->data,now()->timezone(config('app.timezone','Asia/Damascus'))),
             'attendance'=>$attendance, 'career'=>$career,'contracts'=>$contracts,'certificates'=>$certificates,
             'settlements'=>$settlements,'criteria'=>self::template((string)($p->data['jobTitle']??'')),'evaluations'=>$p->data['evaluationRecords']??[]];
     }
@@ -98,6 +92,9 @@ final class HrWorkflow
     private static function saveEmployee(User $a,Employee $p,array $data,string $tx,string $action): void {
         $old=$p->document();$data['id']=$old['id'];
         self::$internal=true;try{BusinessRules::validate($a,'employees',$old,$data);}finally{self::$internal=false;}
+        self::persistEmployee($a,$p,$old,$data,$tx,$action);
+    }
+    private static function persistEmployee(User $a,Employee $p,array $old,array $data,string $tx,string $action): void {
         unset($data['_version']);$data['updatedAt']=now()->toIso8601String();$data['updatedBy']=$a->name;
         $p->update(['data'=>$data,'department'=>$data['department']??null,'version'=>$p->version+1]);
         Audit::record($a,'hr','employees',(string)$p->id,$action,$old,$p->document(),$tx);
@@ -112,18 +109,21 @@ final class HrWorkflow
     public static function mutate(User $a,string $id,array $in): array {
         Validator::make($in,['action'=>'required|string','_version'=>'required|integer|min:1','workflowVersion'=>'required|integer|min:0','viewYear'=>'sometimes|integer|between:1900,2199'])->validate();
         $result=R19Store::commit($a,'r29:employee:'.$id,$in,function($tx)use($a,$id,$in){
-            $p=Employee::findOrFail($id);$s=self::state($id);$d=$p->document();$action=$in['action'];
+            $action=$in['action'];
+            $employee=Employee::query();
+            $employee->lockForUpdate();
+            $p=$employee->findOrFail($id);$s=self::state($id);$d=$p->document();
             abort_unless(self::allowed($a,$p),403);
             abort_if(!empty($d['archivedAt']),422,'الموظف مؤرشف. استعد الملف أولاً قبل أي تعديل.');
             abort_unless($p->version===(int)$in['_version']&&(int)$s['_version']===(int)$in['workflowVersion'],409,'الملف تغير. حدّثه قبل الحفظ.');
-            if($action==='clock')abort_unless((string)$a->employee_id===$id&&self::canSelfClock($p),403,'بدء وإنهاء الدوام الذاتي للموظف المعفى المخول فقط.');
+            if($action==='clock')abort_unless((string)$a->employee_id===$id&&self::canSelfClock($p),403,'تسجيل الدوام من النظام متاح للموظف المخوّل فقط.');
             elseif($action==='evaluate')abort_unless(self::canEvaluate($a,$p),403,'التقييم لمدير قسم الموظف ولا يعتمد الموظف تقييم نفسه.');
             else abort_unless(self::hr($a,in_array($action,['settlement-decision','certificate','certificate-revoke'],true)?'approve':'edit'),403);
             $changed=false;$extra=[];
             if($action==='profile'){
                 $v=Validator::make($in,['profile'=>'required|array','profile.name'=>'required|string|max:200','profile.department'=>'present|nullable|string|max:200',
                     'profile.jobTitle'=>'nullable|string|max:200','profile.hireDate'=>'nullable|date_format:Y-m-d','profile.employmentStatus'=>'required|in:draft,active,inactive,resigned',
-                    'profile.attendanceMode'=>'required|in:fingerprint,flexible,daily','profile.workdayHours'=>'nullable|numeric|gt:0|max:24','profile.zktecoEnrollmentNumber'=>'nullable|string|max:100',
+                    'profile.attendanceMode'=>'sometimes|required|in:'.implode(',', Rules::ATTENDANCE_MODES),'profile.workdayHours'=>'nullable|numeric|gt:0|max:24','profile.zktecoEnrollmentNumber'=>'nullable|string|max:100',
                     'profile.probationEndDate'=>'nullable|date_format:Y-m-d','profile.probationMonths'=>'nullable|numeric|min:0|max:24','profile.annualLeaveDays'=>'nullable|numeric|min:0|max:366',
                     'profile.resignationDate'=>'nullable|date_format:Y-m-d','profile.resignationReason'=>'nullable|string|max:2000'])->validate()['profile'];
                 $allowed=['name','department','jobTitle','hireDate','employmentStatus','attendanceMode','workdayHours','zktecoEnrollmentNumber','probationEndDate','probationMonths','annualLeaveDays','resignationDate','resignationReason'];
@@ -132,24 +132,43 @@ final class HrWorkflow
                 if(($d['department']??'')!=='')abort_unless(in_array($d['department'],BusinessRules::departments(),true),422,'القسم غير معروف.');
                 if(($d['employmentStatus']??'')==='active'&&($p->data['employmentStatus']??'active')==='resigned')abort(422,'استخدم إعادة التوظيف لحفظ فترة الخدمة السابقة.');
                 $after=array_intersect_key($d,array_flip(array_keys($before)));if($before!==$after)foreach($s['career']??[]as$event)abort_if(($event['status']??'')==='scheduled',409,'ألغِ التغيير الوظيفي المجدول قبل تغيير بياناته الأساسية.');if($before!==$after)$s['career'][]=['id'=>(string)Str::ulid(),'type'=>'profile','effectiveDate'=>self::today(),'before'=>$before,'after'=>$after,'by'=>$a->name,'at'=>now()->toIso8601String(),'status'=>'applied'];$changed=true;
+            }elseif($action==='employee-number'){
+                $value=Validator::make($in,['employeeNo'=>'required|string|max:100'])->validate()['employeeNo'];
+                self::persistEmployee($a,$p,$d,EmployeeNumbers::correct($p,$value),$tx,'r29-employee-number');
             }elseif($action==='schedule'){
                 $schedule=Rules::schedule($in['schedule']??[]);$v=Validator::make($in,['effectiveFrom'=>'required|date_format:Y-m-d','effectiveTo'=>'nullable|date_format:Y-m-d|after_or_equal:effectiveFrom','reason'=>'required|string|max:2000'])->validate();
                 $schedule+=['id'=>(string)Str::ulid(),'effectiveFrom'=>$v['effectiveFrom'],'effectiveTo'=>$v['effectiveTo']??null,'reason'=>$v['reason'],'by'=>$a->name,'at'=>now()->toIso8601String()];
                 $s['schedules'][]=$schedule;
             }elseif($action==='clock'){
                 $kind=$in['kind']??'';abort_unless(in_array($kind,['start','end'],true),422);$time=now()->timezone(config('app.timezone','Asia/Damascus'));
-                $location = self::fieldClockNeedsLocation($d) ? self::punchLocation($in, $time->toIso8601String()) : null;
+                $location = Rules::fieldWork($d) ? self::punchLocation($in, $time->toIso8601String()) : null;
+                $terminal = empty($s['openShift']) ? FieldAttendance::terminalOpening($d, $time) : null;
                 if($kind==='start'){
-                    abort_if(!empty($s['openShift']),409,'لديك دوام مفتوح. أنهه أولاً أو اطلب تصحيحاً من الموارد البشرية.');
+                    abort_if(!empty($s['openShift']) || $terminal,409,'لديك دوام مفتوح. أنهه أولاً أو اطلب تصحيحاً من الموارد البشرية.');
                     $record=['id'=>'R29-'.Str::ulid(),'date'=>$time->format('Y-m-d'),'inTime'=>$time->format('H:i'),'outTime'=>null,'startAt'=>$time->toIso8601String(),'endAt'=>null,'source'=>'self_r29','status'=>'approved','breakMinutes'=>0,'createdBy'=>$a->name];
                     $attendanceId = $record['id'];
                     $s['openShift']=['id'=>$attendanceId,'startAt'=>$record['startAt']];$d['attendanceRecords'][]=$record;
                 }else{
+                    if ($terminal) {
+                        $terminalIndex=$terminal['recordIndex'];
+                        $record=$d['attendanceRecords'][$terminalIndex];
+                        $d['attendanceRecords'][$terminalIndex]['status']='overridden';
+                        $record['id']='R29-'.Str::ulid();
+                        $record['source']='self_r29';
+                        $record['inSource']='zkteco';
+                        $record['startAt']=$terminal['startAt'];
+                        $record['status']='approved';
+                        $record['needsHrReview']=false;
+                        $d['attendanceRecords'][]=$record;
+                        $s['openShift']=['id'=>$record['id'], 'startAt'=>$record['startAt']];
+                    }
                     abort_unless(!empty($s['openShift']),409,'لا يوجد دوام مفتوح.');$found=false;
                     $attendanceId = $s['openShift']['id'];
-                    foreach($d['attendanceRecords']as&$record)if(($record['id']??'')===$attendanceId){$found=true;$start=new \DateTimeImmutable($record['startAt']);$seconds=$time->getTimestamp()-$start->getTimestamp();
-                        abort_unless($seconds>=0&&$seconds<=24*3600,422,'الدوام تجاوز 24 ساعة أو وقته غير صالح؛ يلزم تصحيح HR بسبب موثق.');
-                        $record['endAt']=$time->toIso8601String();$record['outTime']=$time->format('H:i');$record['outDate']=$time->format('Y-m-d');$record['hours']=round($seconds/3600,4);$record['updatedBy']=$a->name;break;}unset($record);
+                    foreach($d['attendanceRecords']as&$record)if(($record['id']??'')===$attendanceId){
+                        $found=true;
+                        abort_unless(FieldAttendance::finish($record,$time,'mobile'),422,'الدوام تجاوز 24 ساعة أو وقته غير صالح؛ يلزم تصحيح HR بسبب موثق.');
+                        $record['updatedBy']=$a->name;break;
+                    }unset($record);
                     abort_unless($found,409,'سجل الدوام غير موجود.');$s['openShift']=null;
                 }
                 if ($location !== null) $s['attendanceLocations'][$attendanceId][$kind === 'start' ? 'in' : 'out'] = $location;

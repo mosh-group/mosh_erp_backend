@@ -26,7 +26,9 @@ class Records
         $spec=self::spec($resource); $class=self::model($resource);
         $id=$op['id']??$op['data']['id']??(string)Str::ulid();
         Validator::make(['id'=>$id],['id'=>['required',fn($a,$v,$fail)=>is_scalar($v)&&preg_match('/^[\pL\pN_.:@\/-]{1,190}$/u',(string)$v)?null:$fail('معرّف غير صالح.')]])->validate();
-        $row=$class::find((string)$id);
+        $query=$class::query();
+        if ($resource==='employees' && $action!=='create') $query->lockForUpdate();
+        $row=$query->find((string)$id);
         if ($action==='create') abort_if($row,409,'السجل موجود مسبقاً.');
         else { abort_unless($row,404); abort_unless((int)($op['version']??0)===$row->version,409,'تم تعديل هذا السجل. حدث البيانات قبل إعادة المحاولة.'); }
         $old=$row?->document();

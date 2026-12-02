@@ -4,6 +4,20 @@ namespace App\Services\R29;
 /** Domain calculations have no network, database or browser dependencies. */
 final class Rules
 {
+    public const ATTENDANCE_MODES = ['fingerprint', 'field'];
+    private const LEGACY_ATTENDANCE_MODES = ['flexible', 'daily'];
+
+    public static function usesTerminal(array $profile): bool
+    {
+        return in_array(self::mode($profile), self::ATTENDANCE_MODES, true);
+    }
+
+    public static function fieldWork(array $profile): bool
+    {
+        return self::mode($profile) === 'field'
+            || in_array(trim((string)($profile['workMode'] ?? '')), ['ميداني', 'مختلط'], true);
+    }
+
     public static function need(bool $ok, string $message): void { if (!$ok) throw new \DomainException($message); }
     public static function date(string $v): bool {
         $d=\DateTimeImmutable::createFromFormat('!Y-m-d',$v,new \DateTimeZone('UTC'));
@@ -17,8 +31,8 @@ final class Rules
         foreach (['name'=>'اسم الموظف','department'=>'القسم','jobTitle'=>'المسمى الوظيفي','hireDate'=>'تاريخ التعيين'] as $key=>$label) if(trim((string)($p[$key]??''))==='')$out[$key]='أكمل '.$label;
         if(!empty($p['hireDate'])&&!self::date($p['hireDate']))$out['hireDate']='أدخل تاريخ تعيين صالحاً';
         $mode=self::mode($p);
-        if(!in_array($mode,['fingerprint','flexible','daily'],true))$out['attendanceMode']='اختر نظام الدوام';
-        if($mode==='fingerprint'&&trim((string)($p['zktecoEnrollmentNumber']??''))==='')$out['zktecoEnrollmentNumber']='أدخل رقم البصمة أو اختر نظاماً معفى';
+        if(!in_array($mode,[...self::ATTENDANCE_MODES,...self::LEGACY_ATTENDANCE_MODES],true))$out['attendanceMode']='اختر نظام الدوام';
+        if($mode==='fingerprint'&&trim((string)($p['zktecoEnrollmentNumber']??''))==='')$out['zktecoEnrollmentNumber']='أدخل رقم التسجيل في جهاز البصمة.';
         if($mode!=='daily'&&(!is_numeric($p['workdayHours']??null)||(float)$p['workdayHours']<=0||(float)$p['workdayHours']>24))$out['workdayHours']='أدخل ساعات يوم العمل من أكثر من صفر وحتى 24';
         return $out;
     }
@@ -27,8 +41,10 @@ final class Rules
         self::need(in_array($p['employmentStatus']??'active',['draft','active','inactive','resigned'],true),'حالة الموظف غير صالحة.');
         if(($p['employmentStatus']??'active')==='draft')$p['active']=false;
         if(isset($p['attendanceMode'])){
-            self::need(in_array($p['attendanceMode'],['fingerprint','flexible','daily'],true),'نظام الدوام غير صالح.');
-            $p['zktecoExempt']=$p['attendanceMode']!=='fingerprint';
+            $mode = $p['attendanceMode'];
+            $sameLegacyMode = $old && self::mode($old) === $mode && in_array($mode,self::LEGACY_ATTENDANCE_MODES,true);
+            self::need(self::usesTerminal($p) || $sameLegacyMode,'نظام الدوام غير صالح.');
+            $p['zktecoExempt'] = $sameLegacyMode || ($mode === 'field' && empty($p['zktecoEnrollmentNumber']));
             self::need(!$p['zktecoExempt']||empty($p['zktecoEnrollmentNumber']),'امسح رقم البصمة قبل اختيار الدوام المعفى.');
         }
         $becomesActive=($p['employmentStatus']??'active')==='active'&&($p['active']??true)!==false;

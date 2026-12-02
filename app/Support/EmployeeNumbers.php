@@ -11,6 +11,8 @@ final class EmployeeNumbers
 {
     public static function apply(?array $old, array &$data): void
     {
+        unset($data['employeeNoChangedAt']);
+        if (isset($old['employeeNoChangedAt'])) $data['employeeNoChangedAt'] = $old['employeeNoChangedAt'];
         if ($old) {
             $number = $old['employeeNo'] ?? null;
             if ($number !== null && $number !== '') {
@@ -32,13 +34,35 @@ final class EmployeeNumbers
 
             $requested = trim((string) ($data['employeeNo'] ?? ''));
             // Older callers can still supply an existing terminal ID on initial enrollment.
-            if ($requested === '' && Rules::mode($data) === 'fingerprint') {
+            if ($requested === '' && Rules::usesTerminal($data)) {
                 $requested = trim((string) ($data['zktecoEnrollmentNumber'] ?? ''));
             }
             $data['employeeNo'] = self::reserve($requested);
         }
         $data['zktecoSameAsEmployeeNo'] = true;
-        $data['zktecoEnrollmentNumber'] = Rules::mode($data) === 'fingerprint' ? $data['employeeNo'] : '';
+        $data['zktecoEnrollmentNumber'] = Rules::usesTerminal($data) ? $data['employeeNo'] : '';
+    }
+
+    /** Called inside the versioned HR transaction while the employee row is locked. */
+    public static function correct(Employee $employee, string $requested): array
+    {
+        $data = $employee->data;
+        abort_unless(empty($data['employeeNoChangedAt']), 409, 'تم استخدام تعديل الرقم لمرة واحدة');
+        $number = self::normalize($requested);
+        if ($number === null) {
+            throw ValidationException::withMessages(['employeeNo'=>'أدخل رقم موظف صحيحاً من 1 إلى 12 خانة.']);
+        }
+        if ($number === (string) ($data['employeeNo'] ?? '')) {
+            throw ValidationException::withMessages(['employeeNo'=>'اختر رقماً مختلفاً عن الرقم الحالي.']);
+        }
+        $data['employeeNo'] = self::reserve($number, (string) $employee->id);
+        if (Rules::usesTerminal($data)) {
+            $data['zktecoSameAsEmployeeNo'] = true;
+            $data['zktecoEnrollmentNumber'] = $data['employeeNo'];
+            $data['zktecoExempt'] = false;
+        }
+        $data['employeeNoChangedAt'] = now()->toIso8601String();
+        return $data;
     }
 
     private static function normalize(mixed $value): ?string
@@ -53,18 +77,19 @@ final class EmployeeNumbers
         return $number !== '' && strlen($number) <= 12 ? $number : null;
     }
 
-    private static function reserve(string $requested): string
+    private static function reserve(string $requested, ?string $excludedEmployeeId = null): string
     {
         $number = self::normalize($requested);
         if ($requested !== '' && $number === null) {
             throw ValidationException::withMessages(['employeeNo'=>'أدخل رقم موظف صحيحاً من 1 إلى 12 خانة.']);
         }
 
-        // Employee creation is serialized by the enclosing business transaction.
+        // Employee number writes are serialized by the enclosing business transaction.
         // Previous numbers and device mappings keep their original stored values.
         $maximum = 0;
         $used = [];
         foreach (Employee::query()->select(['id', 'data'])->cursor() as $employee) {
+            if ((string) $employee->id === $excludedEmployeeId) continue;
             $current = self::normalize($employee->data['employeeNo'] ?? '');
             if ($current !== null) {
                 $maximum = max($maximum, (int) $current);
@@ -76,7 +101,9 @@ final class EmployeeNumbers
             $enrollment = self::normalize($employee->data['zktecoEnrollmentNumber'] ?? '');
             if ($enrollment !== null) $used[$enrollment] = true;
         }
-        foreach (ZktecoEmployeeMapping::query()->distinct()->pluck('enrollment_number') as $enrollment) {
+        $mappings = ZktecoEmployeeMapping::query();
+        if ($excludedEmployeeId !== null) $mappings->where('employee_id', '!=', $excludedEmployeeId);
+        foreach ($mappings->distinct()->pluck('enrollment_number') as $enrollment) {
             $existing = self::normalize($enrollment);
             if ($existing !== null) $used[$existing] = true;
         }

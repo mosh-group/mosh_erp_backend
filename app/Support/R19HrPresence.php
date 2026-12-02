@@ -51,13 +51,15 @@ final class R19HrPresence
             $workedMinutes = $work['total'] ?? null;
         }
 
+        $canClock = HrWorkflow::canSelfClock($employee);
         return [
             'inTime' => $row['inTime'],
             'outTime' => $row['outTime'],
             'delayMinutes' => $row['delayMinutes'],
             'workedMinutes' => $workedMinutes,
             'status' => $row['status'],
-            'canClock' => HrWorkflow::canSelfClock($employee),
+            'canClock' => $canClock,
+            'fieldClockLocation' => $canClock && Rules::fieldWork($employee->data),
         ];
     }
 
@@ -86,7 +88,7 @@ final class R19HrPresence
                 : self::recordedDelay($attendance['firstToday'], $attendance['firstRecord'], $day);
 
             // Use company office hours for recorded arrivals without an individual schedule.
-            $fieldWork = in_array(trim((string) ($data['workMode'] ?? '')), ['ميداني', 'مختلط'], true);
+            $fieldWork = Rules::fieldWork($data);
             if ($delay === null && $todaySchedule === null && !$fieldWork) {
                 $officeArrival = self::allowedArrival($day->setTime(9, 30), $approvedHours);
                 if ($officeArrival < $day->setTime(17, 30)) {
