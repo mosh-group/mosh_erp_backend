@@ -73,6 +73,28 @@ class ResourceController extends Controller
             return $this->ok($tasks->summary($tasks->visibleTo($r->user(), $filters)))->header('Cache-Control', 'private, no-store');
         });
     }
+    public function companyTasks(Request $request)
+    {
+        $filters = $request->validate([
+            'q' => 'nullable|string|max:200',
+            'page' => 'sometimes|integer|min:1',
+            'perPage' => 'sometimes|integer|between:1,100',
+        ]);
+        return Setting::readOnlySnapshot(function () use ($request, $filters) {
+            $user = $request->user();
+            $tasks = TaskReadQuery::forDatabase();
+            $page = $tasks->companyTracking($user, $filters)
+                ->paginate($filters['perPage'] ?? 25, ['*'], 'page', $filters['page'] ?? 1);
+
+            return $this->ok($tasks->companyTrackingDocuments($page->items()), 200, [
+                'page' => $page->currentPage(),
+                'perPage' => $page->perPage(),
+                'total' => $page->total(),
+                'lastPage' => $page->lastPage(),
+            ])->header('Cache-Control', 'private, no-store');
+        });
+    }
+
     public function ownTasks(Request $r) {
         return Setting::readOnlySnapshot(fn() => $this->ok(TaskReadQuery::forDatabase()->mine($r->user()))
             ->header('Cache-Control', 'private, no-store'));

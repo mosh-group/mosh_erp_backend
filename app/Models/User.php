@@ -83,6 +83,23 @@ class User extends LaravelUser implements Authenticatable
         return $this->allows('sales', 'create') || $this->allows('marketing', 'create');
     }
 
+    public function canTrackCompanyTasks(): bool
+    {
+        if (!$this->active || $this->root() || $this->must_change || !$this->employee_id
+            || data_get($this->data, 'globalOverrides.viewAllTasks') === false
+            || data_get($this->data, 'moduleOverrides.tasks.view') === false
+            || data_get($this->data, 'moduleOverrides.tasks.list') === false) {
+            return false;
+        }
+
+        $departmentManager = $this->role_id === 'role_manager'
+            || in_array((string) $this->employee_id, \App\Support\DepartmentManagers::effective(), true);
+        $employee = $departmentManager ? $this->employee : null;
+
+        return $employee && empty($employee->data['archivedAt'])
+            && \App\Support\R19HrAccess::activeEmployee($employee);
+    }
+
     public function taskScope(): string
     {
         if ($this->root()) return 'all';
@@ -122,6 +139,7 @@ class User extends LaravelUser implements Authenticatable
         return array_merge($this->data??[], ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
+            'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'canCorrectAttendance'=>\App\Support\R19HrAccess::canCorrectAttendance($this),
             'manageLeavePolicy'=>\App\Support\HrLeavePolicy::canManage($this),
             'zktecoReadPermissions'=>array_combine(self::ZKTECO_HR_READ_PERMISSIONS,

@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\{Setting, Task, User};
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Arr;
 
 final class TaskReadQuery
 {
@@ -159,6 +160,55 @@ final class TaskReadQuery
             $query->orderByRaw($this->binary($sort)." $order");
         }
         return $query->orderBy('created_at')->orderBy('id');
+    }
+
+    public function companyTracking(User $user, array $filters): Builder
+    {
+        abort_unless($user->canTrackCompanyTasks(), 403);
+
+        $query = $this->undeleted();
+        if (data_get($user->data, 'globalOverrides.viewArchive') === false) {
+            $status = $this->scalar('status');
+            $query->whereRaw("COALESCE($status, '') NOT IN (?, ?, ?)", ['archived', 'archived_invoiced', 'archived_no_invoice']);
+        }
+
+        $overrides = $user->data['moduleOverrides'] ?? [];
+        $blockedModules = array_filter($overrides, static fn ($actions) =>
+            ($actions['view'] ?? null) === false || ($actions['list'] ?? null) === false);
+        if ($blockedModules) {
+            $department = $this->scalar('department');
+            $departments = (clone $query)->distinct()->toBase()
+                ->selectRaw($this->binary($department).' AS access_department')->pluck('access_department');
+            $visible = $departments->reject(fn ($name) => isset($blockedModules[User::departmentApp($name ?? 'tasks')]))->all();
+            if (!$visible) return $query->whereRaw('1 = 0');
+            $query->where(fn (Builder $rows) => $this->whereDepartments($rows, $department, $visible));
+        }
+
+        if (!empty($filters['q'])) {
+            $find = $this->mysql ? 'LOCATE(?, LOWER(%s) COLLATE utf8mb4_bin)' : 'INSTR(LOWER(%s), ?)';
+            $term = mb_strtolower($filters['q']);
+            $query->where(function (Builder $search) use ($find, $term) {
+                foreach (['title', 'department', 'assignee', 'customer', 'taskNo', 'number'] as $field) {
+                    $search->orWhereRaw(sprintf($find, $this->scalar($field)).' > 0', [$term]);
+                }
+            });
+        }
+
+        return $this->ordered($query);
+    }
+
+    public function companyTrackingDocuments(iterable $rows): array
+    {
+        $documents = [];
+        foreach ($rows as $row) {
+            $task = $row->document();
+            $documents[] = Arr::only($task, [
+                'id', 'title', 'customer', 'department', 'assignee', 'status', 'employeeState', 'taskNo',
+                'number', 'assignmentMode', 'returnedForRevision', 'managerApprovalStatus',
+                'parentTaskId', 'sharedDistributionRoot', 'sharedReady',
+            ]);
+        }
+        return $documents;
     }
 
     public function mine(User $user): array
