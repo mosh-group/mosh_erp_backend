@@ -4,6 +4,7 @@ use App\Support\{Records,RecordAccess,TaskReadQuery};
 use App\Models\Setting;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\DB;
 
 class ResourceController extends Controller
 {
@@ -95,6 +96,9 @@ class ResourceController extends Controller
         $result=TransactionController::commit($r,[$op],false);
         $change=$result['changes'][0]??[];
         $data=$change['data']??null;
+        if ($action === 'create' && $op['resource'] === 'tasks' && $data === null) {
+            $data = $this->taskCreationConfirmation($r, $result['transactionId']);
+        }
         if ($action === 'create' && $op['resource'] === 'hr-requests' && $data === null && isset($op['data']['id'])) {
             // A retry can replay an earlier receipt that omitted the employee's request.
             $saved = Records::find('hr-requests', (string) $op['data']['id'])->document();
@@ -105,6 +109,20 @@ class ResourceController extends Controller
         if (($change['outcome']??'')==='follow_up') $data=['id'=>$change['id'],'outcome'=>'follow_up'];
         return $this->ok($action==='delete'?null:$data,$action==='create'?201:200);
     }
+
+    private function taskCreationConfirmation(Request $request, string $transactionId): ?array
+    {
+        // The successful write can be confirmed without returning the task's restricted details.
+        $stored = DB::table('transactions')->where('id', $transactionId)
+            ->where('actor_id', $request->user()->id)->value('changes');
+        $created = json_decode((string) $stored, true)[0] ?? [];
+        if (($created['resource'] ?? null) !== 'tasks' || ($created['before'] ?? null) !== null
+            || empty($created['after']) || !isset($created['id'])) {
+            return null;
+        }
+        return ['id' => (string) $created['id'], 'outcome' => 'task_created'];
+    }
+
     public function setting(Request $r) {
         $key=$r->route('setting'); $spec=config('mosh.spec.settings.'.$key); abort_unless($spec,404);
         if ($r->isMethod('PUT')) {
