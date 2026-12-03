@@ -59,6 +59,7 @@ Route::prefix('api')->group(function () {
         Route::get('reports/{report}',[ReportController::class,'report']);
         Route::post('task-views/reserve', \App\Http\Controllers\TaskIdReservationController::class);
         Route::get('task-views/summary', [ResourceController::class, 'taskSummary']);
+        Route::get('task-views/company', [ResourceController::class, 'companyTasks']);
         Route::get('task-views/mine', [ResourceController::class, 'ownTasks']);
         Route::get('task-views/family/{id}', [ResourceController::class, 'taskFamily'])->where('id', '.*');
         foreach (config('mosh.spec.resources') as $resource=>$spec) {
