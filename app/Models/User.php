@@ -8,6 +8,9 @@ use Illuminate\Notifications\Notifiable;
 class User extends LaravelUser implements Authenticatable
 {
     use Notifiable;
+
+    private const ZKTECO_HR_READ_PERMISSIONS = ['zktecoStatus', 'zktecoMappings', 'zktecoUnmapped'];
+
     public $incrementing = false;
     protected $keyType = 'string';
     protected $guarded = [];
@@ -32,7 +35,12 @@ class User extends LaravelUser implements Authenticatable
         if (!$this->active) return false;
         if ($this->root()) return true;
         if ($key==='appearanceSettings' && $this->globalPermission('systemCustomization')) return true;
-        return (bool) data_get($this->data, 'globalOverrides.'.$key, data_get($this->role?->data, 'globals.'.$key, false));
+        return (bool) data_get($this->data, 'globalOverrides.'.$key, function () use ($key) {
+            if (data_get($this->role?->data, 'globals.'.$key, false)) return true;
+            // Reuse the designated HR manager account for attendance integration monitoring.
+            return in_array($key, self::ZKTECO_HR_READ_PERMISSIONS, true)
+                && \App\Support\HrLeavePolicy::canManage($this);
+        });
     }
     public function allows(string $module, string $action='view'): bool
     {
@@ -116,6 +124,8 @@ class User extends LaravelUser implements Authenticatable
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
             'canCorrectAttendance'=>\App\Support\R19HrAccess::canCorrectAttendance($this),
             'manageLeavePolicy'=>\App\Support\HrLeavePolicy::canManage($this),
+            'zktecoReadPermissions'=>array_combine(self::ZKTECO_HR_READ_PERMISSIONS,
+                array_map(fn ($permission) => $this->globalPermission($permission), self::ZKTECO_HR_READ_PERMISSIONS)),
             'manageExternalContacts'=>\App\Support\ExternalContactDirectory::canManage($this),
             'lastLogin'=>$this->last_login?->toIso8601String()??'','createdAt'=>$this->created_at?->toIso8601String(),
             '_version'=>$this->version]);
