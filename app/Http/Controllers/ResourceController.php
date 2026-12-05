@@ -86,7 +86,7 @@ class ResourceController extends Controller
             $page = $tasks->companyTracking($user, $filters)
                 ->paginate($filters['perPage'] ?? 25, ['*'], 'page', $filters['page'] ?? 1);
 
-            return $this->ok($tasks->companyTrackingDocuments($page->items()), 200, [
+            return $this->ok($tasks->companyTrackingDocuments($page->items(), $user->completedPackageTasksOnly()), 200, [
                 'page' => $page->currentPage(),
                 'perPage' => $page->perPage(),
                 'total' => $page->total(),

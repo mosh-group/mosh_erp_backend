@@ -138,6 +138,7 @@ final class R19HrPresence
             [$approvedDay, $approvedHours] = self::leaves($data, $day, true);
             // An overnight shift belongs to its recorded work date in the calendar.
             $attendance = self::attendance(['attendanceRecords' => $recordsByDate[$date] ?? []], $settings, $day, $now, $schedule, null);
+            $weeklyRest = $schedule === null && $day->format('N') === '5';
             $clockIn = $attendance['in'];
             $clockOut = $attendance['out'];
             $coversShift = $schedule !== null && isset($schedule['start'])
@@ -148,7 +149,7 @@ final class R19HrPresence
                 $clockIn !== null => 'present',
                 $approvedDay === 'مرضية' => 'sick',
                 $approvedDay !== null || $coversShift => 'leave',
-                isset($holidays[$date]) || ($schedule['off'] ?? false) => 'off',
+                isset($holidays[$date]) || ($schedule['off'] ?? false) || $weeklyRest => 'off',
                 $date > $today => 'future',
                 $schedule === null || self::beforeEmployment($hireDate, $settings['servicePeriods'] ?? [], $date) => 'unscheduled',
                 $now >= $schedule['end'] => 'absent',

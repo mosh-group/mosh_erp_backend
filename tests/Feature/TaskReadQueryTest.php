@@ -165,6 +165,51 @@ final class TaskReadQueryTest extends TestCase
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', 'owned-legacy')->assertJsonCount(1, 'data');
     }
 
+    public function test_account_can_track_only_completed_package_services_without_opening_other_departments(): void
+    {
+        $this->seed();
+        $manager = $this->account('package-manager', 'department', [
+            'globalOverrides' => ['completedPackageTasksOnly' => true, 'viewArchive' => false],
+            'moduleOverrides' => ['design' => ['view' => false, 'list' => false, 'details' => false]],
+        ]);
+        $otherManager = $this->account('regular-manager', 'department');
+        Setting::findOrFail('department-managers')->update([
+            'value' => ['التسويق' => $manager->employee_id, 'المبيعات' => $otherManager->employee_id],
+        ]);
+
+        $this->task('package');
+        $service = [
+            'parentTaskId' => 'package', 'parentTaskNo' => 'P-42', 'parentTaskTitle' => 'باقة الحملة',
+            'department' => 'التصميم', 'description' => 'private project notes',
+        ];
+        $this->task('approved-service', ['status' => 'completed'] + $service, ['parent_id' => 'package']);
+        $this->task('legacy-service', ['status' => 'invoiced'] + $service);
+        $this->task('pending-service', ['employeeState' => 'submitted'] + $service, ['parent_id' => 'package']);
+        $this->task('cancelled-service', ['status' => 'cancelled'] + $service);
+        $this->task('archived-service', ['status' => 'archived_invoiced'] + $service);
+        $this->task('deleted-service', ['status' => 'completed', 'deletedAt' => '2026-10-02'] + $service);
+        $this->task('normal-task', ['status' => 'completed']);
+        $this->task('single-parent');
+        $this->task('single-child', ['parentTaskId' => 'single-parent', 'status' => 'completed']);
+        $this->task('nested-service', ['parentTaskId' => 'approved-service', 'status' => 'completed']);
+        $this->task('nested-sibling', ['parentTaskId' => 'approved-service']);
+
+        $this->authenticate($manager);
+        $list = $this->getJson('/api/task-views/company')->assertOk()->assertJsonPath('meta.total', 2)
+            ->assertJsonMissingPath('data.0.description')->assertJsonMissingPath('data.1.description');
+        $this->assertEqualsCanonicalizing(['approved-service', 'legacy-service'], array_column($list->json('data'), 'id'));
+        $this->getJson('/api/task-views/company?perPage=1&q=P-42')->assertOk()
+            ->assertJsonPath('data.0.parentTaskTitle', 'باقة الحملة')
+            ->assertJsonPath('meta.total', 2)->assertJsonPath('meta.lastPage', 2);
+        $this->getJson('/api/tasks/approved-service')->assertNotFound();
+        $this->getJson('/api/task-views/family/approved-service')->assertNotFound();
+        $this->getJson('/api/tasks/normal-task')->assertOk();
+
+        $this->authenticate($otherManager);
+        $this->getJson('/api/task-views/company?q=normal-task')->assertOk()
+            ->assertJsonPath('data.0.id', 'normal-task');
+    }
+
     public function test_bootstrap_omits_task_queries_and_task_family_keeps_permission_boundaries(): void
     {
         $this->seed();
