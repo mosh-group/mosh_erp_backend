@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\{Setting, Task, User};
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Arr;
 
 final class TaskReadQuery
@@ -172,7 +173,13 @@ final class TaskReadQuery
             $query->whereRaw("COALESCE($status, '') NOT IN (?, ?, ?)", ['archived', 'archived_invoiced', 'archived_no_invoice']);
         }
 
-        $overrides = $user->data['moduleOverrides'] ?? [];
+        $completedPackagesOnly = $user->completedPackageTasksOnly();
+        if ($completedPackagesOnly) {
+            $this->completedPackageServices($query);
+        }
+
+        // The account opt-in grants a limited company summary for completed package services.
+        $overrides = $completedPackagesOnly ? [] : ($user->data['moduleOverrides'] ?? []);
         $blockedModules = array_filter($overrides, static fn ($actions) =>
             ($actions['view'] ?? null) === false || ($actions['list'] ?? null) === false);
         if ($blockedModules) {
@@ -187,8 +194,12 @@ final class TaskReadQuery
         if (!empty($filters['q'])) {
             $find = $this->mysql ? 'LOCATE(?, LOWER(%s) COLLATE utf8mb4_bin)' : 'INSTR(LOWER(%s), ?)';
             $term = mb_strtolower($filters['q']);
-            $query->where(function (Builder $search) use ($find, $term) {
-                foreach (['title', 'department', 'assignee', 'customer', 'taskNo', 'number'] as $field) {
+            $searchFields = ['title', 'department', 'assignee', 'customer', 'taskNo', 'number'];
+            if ($completedPackagesOnly) {
+                array_push($searchFields, 'parentTaskNo', 'parentTaskTitle');
+            }
+            $query->where(function (Builder $search) use ($find, $term, $searchFields) {
+                foreach ($searchFields as $field) {
                     $search->orWhereRaw(sprintf($find, $this->scalar($field)).' > 0', [$term]);
                 }
             });
@@ -197,16 +208,52 @@ final class TaskReadQuery
         return $this->ordered($query);
     }
 
-    public function companyTrackingDocuments(iterable $rows): array
+    private function completedPackageServices(Builder $query): void
     {
+        $status = $this->scalar('status');
+        $parentId = $this->parentReference('tasks');
+        $packageParentId = $this->parentReference('packages');
+        $packageDeleted = $this->scalar('deletedAt', 'packages.data');
+        $packageStatus = $this->scalar('status', 'packages.data');
+        $siblingParentId = $this->parentReference('siblings');
+        $siblingDeleted = $this->scalar('deletedAt', 'siblings.data');
+
+        $query->whereRaw("$status IN (?, ?, ?, ?, ?)", [
+            'completed', 'awaiting_invoice', 'invoiced', 'archived_invoiced', 'archived_no_invoice',
+        ])->whereExists(function (QueryBuilder $packages) use ($parentId, $packageParentId, $packageDeleted, $packageStatus, $siblingParentId, $siblingDeleted) {
+            $packages->selectRaw('1')->from('tasks as packages')
+                ->whereRaw($this->binary('packages.id').' = '.$this->binary($parentId))
+                ->whereRaw("COALESCE($packageParentId, '') IN ('', '0')")
+                ->whereRaw("COALESCE($packageDeleted, '') IN ('', '0')")
+                ->whereRaw("COALESCE($packageStatus, '') NOT IN (?, ?)", ['cancelled', 'canceled'])
+                ->whereExists(function (QueryBuilder $siblings) use ($siblingParentId, $siblingDeleted) {
+                    $siblings->selectRaw('1')->from('tasks as siblings')
+                        ->whereColumn('siblings.id', '<>', 'tasks.id')
+                        ->whereRaw($this->binary($siblingParentId).' = '.$this->binary('packages.id'))
+                        ->whereRaw("COALESCE($siblingDeleted, '') IN ('', '0')");
+                });
+        });
+    }
+
+    private function parentReference(string $table): string
+    {
+        return "COALESCE($table.parent_id, ".$this->scalar('parentTaskId', "$table.data").')';
+    }
+
+    public function companyTrackingDocuments(iterable $rows, bool $completedPackagesOnly = false): array
+    {
+        $fields = [
+            'id', 'title', 'customer', 'department', 'assignee', 'status', 'employeeState', 'taskNo',
+            'number', 'assignmentMode', 'returnedForRevision', 'managerApprovalStatus',
+            'parentTaskId', 'sharedDistributionRoot', 'sharedReady',
+        ];
+        if ($completedPackagesOnly) {
+            array_push($fields, 'parentTaskNo', 'parentTaskTitle');
+        }
+
         $documents = [];
         foreach ($rows as $row) {
-            $task = $row->document();
-            $documents[] = Arr::only($task, [
-                'id', 'title', 'customer', 'department', 'assignee', 'status', 'employeeState', 'taskNo',
-                'number', 'assignmentMode', 'returnedForRevision', 'managerApprovalStatus',
-                'parentTaskId', 'sharedDistributionRoot', 'sharedReady',
-            ]);
+            $documents[] = Arr::only($row->document(), $fields);
         }
         return $documents;
     }
@@ -303,14 +350,14 @@ final class TaskReadQuery
         return $field === 'id' ? 'COALESCE('.$this->scalar($field).', id)' : $this->scalar($field);
     }
 
-    private function scalar(string $field): string
+    private function scalar(string $field, string $column = 'data'): string
     {
-        $json = "JSON_EXTRACT(data, '$.\"$field\"')";
+        $json = "JSON_EXTRACT($column, '$.\"$field\"')";
         if ($this->mysql) {
             return "CASE JSON_TYPE($json) WHEN 'NULL' THEN NULL WHEN 'BOOLEAN' THEN
                 CASE JSON_UNQUOTE($json) WHEN 'true' THEN '1' ELSE '' END ELSE JSON_UNQUOTE($json) END";
         }
-        return "CASE JSON_TYPE(data, '$.\"$field\"') WHEN 'false' THEN '' ELSE CAST($json AS TEXT) END";
+        return "CASE JSON_TYPE($column, '$.\"$field\"') WHEN 'false' THEN '' ELSE CAST($json AS TEXT) END";
     }
 
     private function exists(string $field): string
