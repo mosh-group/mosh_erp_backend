@@ -19,6 +19,9 @@ class RecordAccess
     }
     public static function readable(User $u,string $resource,array $d,string $action='list'): bool {
         if (!$u->active) return false;
+        if ($resource === 'hr-requests' && ProfilePhotoChange::isRequest($d)) {
+            return ProfilePhotoChange::canReadRequest($u, $d);
+        }
         if ($u->root()) return true;
         // All active accounts need the staff directory for assignments/managers.
         // document() still removes private HR fields from other employees.
@@ -122,6 +125,15 @@ class RecordAccess
         return $d;
     }
     public static function taskDocuments(User $u, array $documents): array {
+        if (!$u->allows('sales','view') || !$u->allows('sales','details')) {
+            foreach ($documents as &$document) {
+                if (isset($document['taskServices'])) {
+                    $document['taskServices'] = array_map(fn (array $line) => Arr::except($line, ['unitPrice', 'currency', 'total']),
+                        $document['taskServices']);
+                }
+            }
+            unset($document);
+        }
         $parents = [];
         foreach ($documents as $index => $task) {
             if (!empty($task['sharedDistributionChild']) && ($task['sharedNodeType'] ?? '') === 'department'
@@ -142,7 +154,17 @@ class RecordAccess
         return $documents;
     }
     public static function write(User $u,string $resource,string $action,?array $old,array $new): void {
+        if ($resource === 'invoices' && $action === 'create'
+            && ($new['finance21']['status'] ?? '') === 'draft'
+            && \App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $new['id'])) return;
         if ($resource==='stock-movements'&&\App\Services\R34\CommandContext::permits('damage',(string)($new['id']??''))) return;
+        if ($resource === 'hr-requests' && (ProfilePhotoChange::isRequest($old ?? []) || ProfilePhotoChange::isRequest($new))) {
+            ProfilePhotoChange::authorizeRequestWrite($u, $action, $old, $new);
+            return;
+        }
+        if ($resource === 'employees' && $action === 'edit') {
+            ProfilePhotoChange::guardOwnProfileWrite($u, $old, $new);
+        }
         if ($u->root()) return;
         if ($resource==='employment-contracts') { abort_unless(\App\Services\R29\HrWorkflow::hr($u,$action),403,'العقود للموارد البشرية فقط.'); return; }
         if ($resource==='announcements') {
@@ -189,6 +211,9 @@ class RecordAccess
             abort_unless($action==='edit' && (string)$u->employee_id===(string)($d['id']??'') && !array_diff($changed,['hrNoticeArchive']),403); return;
         }
         if ($resource==='tasks') {
+            if ($action === 'edit' && $u->active && !$u->must_change
+                && (\App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
+                    || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id']))) return;
             if ($action==='create') { abort_unless($u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }
             abort_unless(self::readable($u,$resource,$d),403);
             if ($action==='delete') { abort_unless($u->globalPermission('deleteTasks') && $u->allows($module,'delete'),403); return; }

@@ -220,13 +220,18 @@ class BusinessRules
         if (!empty($d['parentTaskId'])) {
             self::need((string)$d['id']!==(string)$d['parentTaskId'],'المهمة لا تكون فرعاً من نفسها.');
             $parent=Task::find($d['parentTaskId']); $seen=[(string)$d['id']];
+            if ($parent && ($old['parentTaskId'] ?? null) !== $d['parentTaskId']) {
+                abort_if(\App\Services\R34\Cancellation::cancelled($parent->document()), 409, 'استعد المهمة الأم قبل ربط مهمة فرعية بها.');
+            }
             while ($parent) { self::need(!in_array((string)$parent->id,$seen,true),'دورة غير صالحة في المهام.'); $seen[]=(string)$parent->id; $parent=empty($parent->data['parentTaskId'])?null:Task::find($parent->data['parentTaskId']); }
         }
         if (!empty($old['sharedDistributionChild'])) self::unchanged($old,$d,['sharedDistributionChild','sharedRootTaskId','sharedNodeType']);
         $state=$d['employeeState']??'new';$prior=$old['employeeState']??'new';
         self::need(in_array($state,['new','received','working','paused','submitted','finished'],true),'حالة الموظف غير صالحة.');
         if (!$old) self::need($state==='new','المهمة الجديدة تبدأ قبل الاستلام.');
-        if ($old&&$state!==$prior) {
+        $cancellationCommand = \App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
+            || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id']);
+        if ($old&&$state!==$prior&&!$cancellationCommand) {
             $reassigned=($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
             if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign'),403);
@@ -349,6 +354,10 @@ class BusinessRules
             $d['route']=$routes[$d['type']]; $d['stageIndex']=0; $d['status']='pending'; $d['employeeName']=$p->data['name']; $d['department']=$p->data['department'];
             $d['createdDate']=now()->toDateString();
             $d+=['managerDecision'=>'','managerDecisionBy'=>'','managerDecisionAt'=>'','managerNote'=>''];
+            if (ProfilePhotoChange::isRequest($d)) {
+                $d['manager'] = '';
+                ProfilePhotoChange::prepare($a, $p, $d);
+            }
             if (in_array($d['type'], ['annual_leave','hourly_leave','sick_leave'], true)
                 && in_array((string)$p->id, array_map('strval', DepartmentManagers::normalize(Setting::valueOf('department-managers'))), true)) {
                 $d['route'] = ['الموارد البشرية'];
@@ -599,6 +608,10 @@ class BusinessRules
         }
     }
     private static function applyHr(User $a,array $r,array &$changes,string $tx): void {
+        if (ProfilePhotoChange::isRequest($r)) {
+            $changes[] = ProfilePhotoChange::apply($a, $r, $tx);
+            return;
+        }
         $p=Employee::find($r['employeeId']);if (!$p) return;$d=$p->document();$id=$r['id'];$type=$r['type'];
         if (in_array($type,['annual_leave','sick_leave'],true)) $d['leaveRecords'][]=['id'=>$id,'type'=>$type==='annual_leave'?'سنوية':'مرضية','startDate'=>$r['data']['startDate'],'endDate'=>$r['data']['endDate'],'status'=>'approved','reason'=>$r['reason'],'createdAt'=>$r['createdAt']];
         if ($type==='hourly_leave') {

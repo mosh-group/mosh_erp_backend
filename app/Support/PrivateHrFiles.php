@@ -11,12 +11,15 @@ final class PrivateHrFiles
 
     public static function isPrivate(?string $kind): bool
     {
-        return in_array($kind, [R19HrCompensation::FILE_KIND, ExternalContactDirectory::FILE_KIND, self::MEDICAL_REPORT], true);
+        return in_array($kind, [R19HrCompensation::FILE_KIND, ExternalContactDirectory::FILE_KIND, self::MEDICAL_REPORT, ProfilePhotoChange::FILE_KIND], true);
     }
 
     public static function authorizeUpload(User $actor, ?string $kind, ?int $size = null): void
     {
         R19HrCompensation::authorizeUpload($actor, $kind);
+        if ($kind === ProfilePhotoChange::FILE_KIND) {
+            ProfilePhotoChange::authorizeUpload($actor, $size);
+        }
         if ($kind === self::MEDICAL_REPORT) {
             abort_unless($actor->employee_id || $actor->allows('hr', 'create'), 403);
         }
@@ -33,6 +36,7 @@ final class PrivateHrFiles
             R19HrCompensation::FILE_KIND => R19HrCompensation::canReadFile($actor, $file),
             ExternalContactDirectory::FILE_KIND => ExternalContactDirectory::canReadPhoto($actor, $file),
             self::MEDICAL_REPORT => self::canReadMedicalReport($actor, $file),
+            ProfilePhotoChange::FILE_KIND => ProfilePhotoChange::canReadFile($actor, $file),
             default => false,
         };
     }

@@ -2,6 +2,7 @@
 namespace App\Http\Controllers;
 use App\Support\{Records,RecordAccess,TaskReadQuery};
 use App\Models\Setting;
+use App\Services\R34\TaskServices;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -86,7 +87,16 @@ class ResourceController extends Controller
             $page = $tasks->companyTracking($user, $filters)
                 ->paginate($filters['perPage'] ?? 25, ['*'], 'page', $filters['page'] ?? 1);
 
-            return $this->ok($tasks->companyTrackingDocuments($page->items(), $user->completedPackageTasksOnly()), 200, [
+            $rows = $page->items();
+            $manageableIds = TaskServices::manageableCompanyIds($user, $rows);
+            $documents = $tasks->companyTrackingDocuments($rows, $user->completedPackageTasksOnly());
+            foreach ($documents as &$document) {
+                if (isset($manageableIds[(string) $document['id']])) {
+                    $document['canManageTaskServices'] = true;
+                }
+            }
+            unset($document);
+            return $this->ok($documents, 200, [
                 'page' => $page->currentPage(),
                 'perPage' => $page->perPage(),
                 'total' => $page->total(),

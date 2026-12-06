@@ -2,6 +2,8 @@
 namespace App\Support;
 
 use App\Models\{Employee, User};
+use DateTimeImmutable;
+use DateTimeZone;
 
 /** Attendance is company attendance, not the employee's task stopwatch.
  * ZKTeco writes its reconciled records into employee.attendanceRecords; using
@@ -19,8 +21,9 @@ final class R19Attendance
         $data = $employee->data ?? [];
         $person = ['id' => (string)$employee->id, 'name' => (string)($data['name'] ?? ''),
             'department' => (string)($data['department'] ?? ''), 'directManagerId' => R19HrAccess::directManagerId($employee)];
-        return self::calculate($person, $date, $data['attendanceRecords'] ?? [], $approval,
-            now()->getTimestampMs(), (string)config('app.timezone', 'Asia/Damascus'));
+        $zone = (string) config('app.timezone', 'Asia/Damascus');
+        $row = self::calculate($person, $date, $data['attendanceRecords'] ?? [], $approval, now()->getTimestampMs(), $zone);
+        return $row === null ? null : R19HrPresence::applyReportSchedule($employee, $row, new DateTimeImmutable($date, new DateTimeZone($zone)));
     }
 
     /** Pure calculation for real source records; dates belong to the recorded

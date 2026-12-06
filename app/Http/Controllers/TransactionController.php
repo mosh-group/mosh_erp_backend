@@ -1,6 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,Setting};
+use App\Services\R34\TaskPolicy;
 use App\Support\{Records,BusinessRules,RecordAccess};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
@@ -36,6 +37,7 @@ class TransactionController extends Controller
             if ($undoOf) abort_if(DB::table('transactions')->where('undo_of',$undoOf)->exists(),409,'تم التراجع عن هذه العملية.');
             $tx=(string)Str::ulid(); $changes=[];
             foreach ($ops as $op) $changes[]=Records::change($r->user(),$op,$tx);
+            TaskPolicy::guardCreatedDepartments($r->user(), $changes);
             BusinessRules::afterTransaction($r->user(),$changes,$tx);
             // Reload after derived totals, journals and workflow effects are committed.
             $public=[];

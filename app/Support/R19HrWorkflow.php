@@ -2,6 +2,8 @@
 namespace App\Support;
 
 use App\Models\{Employee, FileLink, Setting, StoredFile, User};
+use DateTimeImmutable;
+use DateTimeZone;
 use Illuminate\Support\Facades\{DB, Validator};
 use Illuminate\Support\Str;
 
@@ -25,8 +27,13 @@ final class R19HrWorkflow
             $byId = array_column($decisions, null, 'id'); $visibleIds = [];
             $today = now()->timezone(config('app.timezone', 'Asia/Damascus'))->format('Y-m-d');
             $zone = (string)config('app.timezone', 'Asia/Damascus'); $asOf = now()->getTimestampMs();
-            foreach (Employee::orderBy('id')->get() as $employee) {
-                if (!R19HrAccess::attendance($actor, $employee)) continue;
+            $employees = Employee::orderBy('id')->get()->filter(fn (Employee $employee) => R19HrAccess::attendance($actor, $employee));
+            $reportDay = new DateTimeImmutable($date, new DateTimeZone($zone));
+            $saturday = R19HrPresence::usesSaturdaySchedule($reportDay);
+            $schedules = $saturday ? Setting::whereIn('id', $employees->map(fn (Employee $employee) => 'r29:hr:'.$employee->id)->all())
+                ->pluck('value', 'id')->all() : [];
+            $holiday = $saturday && HrLeavePolicy::holidayOn($date) !== null;
+            foreach ($employees as $employee) {
                 $d = $employee->data ?? []; $eid = (string)$employee->id; $visibleIds[] = $eid;
                 $person = ['id' => $eid, 'name' => (string)($d['name'] ?? ''), 'department' => (string)($d['department'] ?? ''),
                     'directManagerId' => R19HrAccess::directManagerId($employee)];
@@ -34,7 +41,10 @@ final class R19HrWorkflow
                     'active' => R19HrAccess::activeEmployee($employee), 'canRequest' => R19HrAccess::request($actor, $employee), 'canView' => true]);
                 $records = is_array($d['attendanceRecords'] ?? null) ? $d['attendanceRecords'] : [];
                 $calculate = fn($day) => R19Attendance::calculate($person, $day, $records, $byId[R19Attendance::id($eid, $day)] ?? null, $asOf, $zone);
-                if ($row = $calculate($date)) $attendance[] = R19Attendance::contextual($actor, $employee, $row);
+                if ($row = $calculate($date)) {
+                    $row = R19HrPresence::applyReportSchedule($employee, $row, $reportDay, $schedules['r29:hr:'.$eid] ?? [], $holiday);
+                    $attendance[] = R19Attendance::contextual($actor, $employee, $row);
+                }
                 $dates = [];
                 foreach ($records as $record) {
                     if (!is_array($record)) continue;

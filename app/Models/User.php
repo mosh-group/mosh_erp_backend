@@ -106,6 +106,18 @@ class User extends LaravelUser implements Authenticatable
         $own=$this->data['taskScope']??'inherit';
         return in_array($own,['mine','department','all'],true)?$own:($this->role?->data['taskScope']??'mine');
     }
+    public function taskCreationDepartments(): ?array
+    {
+        if ($this->root() || self::departmentApp((string) $this->department) !== 'sales') {
+            return null;
+        }
+        // Scope the delegated Sales task creator by the linked employee or canonical login.
+        if ($this->employee_id !== 'EMP/00496' && $this->username !== 'احمد_ديب') {
+            return null;
+        }
+        return ['التصميم', 'المشتريات', 'التسويق'];
+    }
+
     public function completedPackageTasksOnly(): bool
     {
         return data_get($this->data, 'globalOverrides.completedPackageTasksOnly') === true;
@@ -145,6 +157,7 @@ class User extends LaravelUser implements Authenticatable
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
+            'taskCreationDepartments'=>$this->taskCreationDepartments(),
             'completedPackageTasksOnly'=>$this->completedPackageTasksOnly(),
             'canCorrectAttendance'=>\App\Support\R19HrAccess::canCorrectAttendance($this),
             'manageLeavePolicy'=>\App\Support\HrLeavePolicy::canManage($this),

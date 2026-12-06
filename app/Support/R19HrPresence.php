@@ -10,6 +10,8 @@ use Illuminate\Support\Facades\DB;
 
 final class R19HrPresence
 {
+    private const SATURDAY_SCHEDULE_EFFECTIVE_FROM = '2026-12-05';
+
     public static function today(User $actor): array
     {
         abort_unless(R19HrAccess::hr($actor, 'reports') || R19HrAccess::hr($actor, 'details'), 403);
@@ -112,6 +114,7 @@ final class R19HrPresence
                 'status' => 'approved',
                 'startDate' => $start,
                 'endDate' => $details['endDate'] ?? $start,
+                'days' => $details['days'] ?? $request->data['days'] ?? null,
                 'fromTime' => $details['fromTime'] ?? null,
                 'toTime' => $details['toTime'] ?? null,
             ];
@@ -132,36 +135,52 @@ final class R19HrPresence
 
         $today = $now->format('Y-m-d');
         $hireDate = $data['hireDate'] ?? null;
+        $person = ['id' => (string) ($data['id'] ?? ''), 'name' => (string) ($data['name'] ?? ''),
+            'department' => (string) ($data['department'] ?? '')];
         $days = [];
         foreach ($dates as $date => $day) {
             $schedule = self::schedule($settings, $day);
-            [$approvedDay, $approvedHours] = self::leaves($data, $day, true);
+            [$approvedDay, $approvedHours, $approvedPeriod] = self::leaves($data, $day, true);
             // An overnight shift belongs to its recorded work date in the calendar.
-            $attendance = self::attendance(['attendanceRecords' => $recordsByDate[$date] ?? []], $settings, $day, $now, $schedule, null);
+            $attendance = self::attendance(['attendanceRecords' => $recordsByDate[$date] ?? []], $settings, $day, $now, $schedule, null, true);
             $weeklyRest = $schedule === null && $day->format('N') === '5';
+            $off = isset($holidays[$date]) || ($schedule['off'] ?? false) || $weeklyRest;
             $clockIn = $attendance['in'];
             $clockOut = $attendance['out'];
+            $work = $clockOut && !$attendance['open'] && !$attendance['unresolved']
+                ? R19Attendance::calculate($person, $date, $attendance['intervals'], null,
+                    $now->getTimestamp() * 1000, $now->getTimezone()->getName())
+                : null;
             $coversShift = $schedule !== null && isset($schedule['start'])
                 && self::allowedArrival($schedule['start'], $approvedHours) >= $schedule['end'];
+            $needsReview = $attendance['unresolved'] || ($clockIn !== null && $approvedDay !== null)
+                || ($work !== null && !$work['complete']);
 
             $status = match (true) {
-                $date <= $today && ($attendance['unresolved'] || ($clockIn !== null && $approvedDay !== null)) => 'review',
+                $date <= $today && $needsReview => 'review',
                 $clockIn !== null => 'present',
                 $approvedDay === 'مرضية' => 'sick',
                 $approvedDay !== null || $coversShift => 'leave',
-                isset($holidays[$date]) || ($schedule['off'] ?? false) || $weeklyRest => 'off',
+                $off => 'off',
                 $date > $today => 'future',
                 $schedule === null || self::beforeEmployment($hireDate, $settings['servicePeriods'] ?? [], $date) => 'unscheduled',
                 $now >= $schedule['end'] => 'absent',
                 default => 'waiting',
             };
 
-            $cell = ['status' => $status];
-            if ($clockIn !== null) {
-                $cell['inTime'] = $clockIn->format('H:i');
-            }
-            if ($clockOut !== null) {
-                $cell['outTime'] = $clockOut->format('H:i');
+            $cell = [
+                'status' => $status,
+                'attendanceState' => $clockIn && (!$clockOut || $attendance['open']) ? 'checked_in' : ($clockOut ? 'checked_out' : null),
+                'inTime' => $clockIn?->format('H:i'),
+                'inDate' => $clockIn?->format('Y-m-d'),
+                'outTime' => $clockOut?->format('H:i'),
+                'outDate' => $clockOut?->format('Y-m-d'),
+                'source' => $attendance['source'],
+                'workedMinutes' => ($work['complete'] ?? false) ? $work['total'] : null,
+                'delayMinutes' => self::arrivalDelay($data, $attendance, $day, $schedule, $approvedHours, $off || $approvedDay !== null),
+            ] + self::scheduleFields($schedule, $off);
+            if ($approvedPeriod !== null) {
+                $cell += $approvedPeriod;
             }
             $days[] = $cell;
         }
@@ -196,10 +215,15 @@ final class R19HrPresence
 
         $canClock = HrWorkflow::canSelfClock($employee);
         return [
+            'inDate' => $row['inDate'],
+            'outDate' => $row['outDate'],
             'inTime' => $row['inTime'],
             'outTime' => $row['outTime'],
             'delayMinutes' => $row['delayMinutes'],
             'workedMinutes' => $workedMinutes,
+            'scheduledStart' => $row['scheduledStart'],
+            'scheduledEnd' => $row['scheduledEnd'],
+            'scheduledMinutes' => $row['scheduledMinutes'],
             'status' => $row['status'],
             'canClock' => $canClock,
             'fieldClockLocation' => $canClock && Rules::fieldWork($employee->data),
@@ -224,21 +248,8 @@ final class R19HrPresence
         }
         $leaveType = $approvedDay ?? ($hourlyLeaveNow || ($end && $expected >= $end) ? 'ساعية' : null);
 
-        $delay = null;
-        if ($attendance['firstToday'] && !$holiday && !$approvedDay && !($todaySchedule['off'] ?? false)
-            && (!$start || $expected < $end)) {
-            $delay = $expected ? self::delay($expected, $attendance['firstToday'], $approvedHours)
-                : self::recordedDelay($attendance['firstToday'], $attendance['firstRecord'], $day);
-
-            // Use company office hours for recorded arrivals without an individual schedule.
-            $fieldWork = Rules::fieldWork($data);
-            if ($delay === null && $todaySchedule === null && !$fieldWork) {
-                $officeArrival = self::allowedArrival($day->setTime(9, 30), $approvedHours);
-                if ($officeArrival < $day->setTime(17, 30)) {
-                    $delay = self::delay($officeArrival, $attendance['firstToday'], $approvedHours);
-                }
-            }
-        }
+        $delay = self::arrivalDelay($data, $attendance, $day, $todaySchedule, $approvedHours,
+            $holiday !== null || $approvedDay !== null || ($todaySchedule['off'] ?? false));
 
         [$status, $reason] = match (true) {
             $attendance['open'] && !$attendance['unresolved'] => ['present', 'تم تسجيل الدخول ولم يُسجّل الخروج بعد.'],
@@ -257,9 +268,44 @@ final class R19HrPresence
             'department' => (string) ($data['department'] ?? ''), 'status' => $status,
             'inDate' => $attendance['in']?->format('Y-m-d'), 'outDate' => $attendance['out']?->format('Y-m-d'),
             'inTime' => $attendance['in']?->format('H:i'), 'outTime' => $attendance['out']?->format('H:i'),
-            'scheduledStart' => $start?->format('H:i'), 'scheduledEnd' => $end?->format('H:i'),
             'delayMinutes' => $delay, 'leaveType' => $leaveType, 'reason' => $reason,
-            'source' => $attendance['source']];
+            'source' => $attendance['source']]
+            + self::scheduleFields($todaySchedule, $holiday !== null || ($todaySchedule['off'] ?? false));
+    }
+
+    public static function usesSaturdaySchedule(DateTimeImmutable $day): bool
+    {
+        return $day->format('N') === '6' && $day->format('Y-m-d') >= self::SATURDAY_SCHEDULE_EFFECTIVE_FROM;
+    }
+
+    private static function scheduleFields(?array $schedule, bool $off): array
+    {
+        $start = $off ? null : ($schedule['start'] ?? null);
+        $end = $off ? null : ($schedule['end'] ?? null);
+        return ['scheduledStart' => $start?->format('H:i'), 'scheduledEnd' => $end?->format('H:i'),
+            'scheduledMinutes' => $off ? 0 : ($start && $end ? intdiv($end->getTimestamp() - $start->getTimestamp(), 60) : null)];
+    }
+
+    public static function applyReportSchedule(Employee $employee, array $row, DateTimeImmutable $day,
+        ?array $settings = null, ?bool $holiday = null): array
+    {
+        if (!self::usesSaturdaySchedule($day)) {
+            return $row;
+        }
+
+        $date = $day->format('Y-m-d');
+        $settings ??= Setting::valueOf('r29:hr:'.$employee->id);
+        $holiday ??= HrLeavePolicy::holidayOn($date) !== null;
+        $schedule = self::schedule($settings, $day);
+        $off = $holiday || ($schedule['off'] ?? false);
+        [$approvedDay, $approvedHours] = self::leaves($employee->data ?? [], $day);
+        $expected = self::allowedArrival($schedule['start'] ?? null, $approvedHours);
+        $arrival = self::clock($day, $row['inTime'] ?? null);
+        $delay = !$off && !$approvedDay && $arrival && $expected && $expected < $schedule['end']
+            ? self::delay($expected, $arrival, $approvedHours)
+            : null;
+
+        return array_replace($row, self::scheduleFields($schedule, $off), ['delay' => $delay, 'delayKnown' => $delay !== null]);
     }
 
     private static function schedule(array $settings, DateTimeImmutable $day): ?array
@@ -299,21 +345,22 @@ final class R19HrPresence
         }
         $start = self::clock($day, $match['start'] ?? null);
         $end = self::clock($day, $match['end'] ?? null);
-        if (!$start || !$end || $start == $end) {
-            return null;
+        if ($start && $end && $start != $end) {
+            return ['start' => $start, 'end' => $end < $start ? $end->modify('+1 day') : $end];
         }
 
-        return ['start' => $start, 'end' => $end < $start ? $end->modify('+1 day') : $end];
+        return self::usesSaturdaySchedule($day) ? ['start' => $day->setTime(12, 0), 'end' => $day->setTime(17, 0)] : null;
     }
 
     private static function attendance(array $data, array $settings, DateTimeImmutable $day, DateTimeImmutable $now,
-        ?array $todaySchedule, ?array $overnightSchedule): array
+        ?array $todaySchedule, ?array $overnightSchedule, bool $includeIntervals = false): array
     {
         $today = $day->format('Y-m-d');
         $yesterday = $day->modify('-1 day');
         $previousDay = $yesterday->format('Y-m-d');
         $first = $firstToday = $lastIn = $lastOut = $source = null;
         $firstRecord = [];
+        $intervals = [];
         $unresolved = $open = $staleOpen = false;
 
         foreach ($data['attendanceRecords'] ?? [] as $record) {
@@ -355,6 +402,14 @@ final class R19HrPresence
                 continue;
             }
 
+            if ($includeIntervals && $isToday) {
+                $intervals[] = [
+                    'date' => $date, 'source' => $recordSource,
+                    'inTime' => $in->format('H:i:s'), 'outTime' => $out?->format('H:i:s'),
+                    'startAt' => $in->format(DATE_ATOM), 'endAt' => $out?->format(DATE_ATOM),
+                    'breakMinutes' => $record['breakMinutes'] ?? 0, 'needsHrReview' => !empty($record['needsHrReview']),
+                ];
+            }
             if ($isToday && (!$firstToday || $in < $firstToday)) {
                 $firstToday = $in;
                 $firstRecord = $record;
@@ -376,13 +431,14 @@ final class R19HrPresence
 
         $open = $open && (!$lastOut || $lastIn > $lastOut);
         return ['firstToday' => $firstToday, 'firstRecord' => $firstRecord, 'in' => $first, 'out' => $lastOut,
-            'open' => $open, 'unresolved' => $unresolved || ($open && $staleOpen), 'source' => $source];
+            'open' => $open, 'unresolved' => $unresolved || ($open && $staleOpen), 'source' => $source, 'intervals' => $intervals];
     }
 
     private static function leaves(array $data, DateTimeImmutable $day, bool $preferSick = false): array
     {
         $date = $day->format('Y-m-d');
         $fullDay = null;
+        $fullPeriod = null;
         $hours = [];
         foreach ($data['leaveRecords'] ?? [] as $leave) {
             if (!is_array($leave) || ($leave['status'] ?? '') !== 'approved') {
@@ -403,6 +459,12 @@ final class R19HrPresence
                     'sick', 'sick_leave' => 'مرضية',
                     default => $type !== '' ? $type : 'إجازة',
                 };
+                if ($preferSick) {
+                    $storedDays = $leave['days'] ?? null;
+                    $fullPeriod = ['leaveType' => $fullDay, 'leaveStart' => $from, 'leaveEnd' => $to,
+                        'leaveDays' => is_numeric($storedDays) && (float) $storedDays > 0
+                            ? (float) $storedDays : Rules::days($from, $to)];
+                }
                 continue;
             }
 
@@ -414,7 +476,27 @@ final class R19HrPresence
         }
         usort($hours, fn (array $a, array $b) => $a[0] <=> $b[0]);
 
-        return [$fullDay, $hours];
+        return [$fullDay, $hours, $fullPeriod];
+    }
+
+    private static function arrivalDelay(array $data, array $attendance, DateTimeImmutable $day, ?array $schedule,
+        array $approvedHours, bool $off): ?int
+    {
+        $arrival = $attendance['firstToday'];
+        if (!$arrival || $off) {
+            return null;
+        }
+        $expected = self::allowedArrival($schedule['start'] ?? null, $approvedHours);
+        if ($expected) {
+            return $expected < $schedule['end'] ? self::delay($expected, $arrival, $approvedHours) : null;
+        }
+        $recorded = self::recordedDelay($arrival, $attendance['firstRecord'], $day);
+        if ($recorded !== null || $schedule !== null || Rules::fieldWork($data)) {
+            return $recorded;
+        }
+        // Use the office shift for a recorded arrival without an individual schedule.
+        $officeArrival = self::allowedArrival($day->setTime(9, 30), $approvedHours);
+        return $officeArrival < $day->setTime(17, 30) ? self::delay($officeArrival, $arrival, $approvedHours) : null;
     }
 
     private static function allowedArrival(?DateTimeImmutable $start, array $leaveHours): ?DateTimeImmutable

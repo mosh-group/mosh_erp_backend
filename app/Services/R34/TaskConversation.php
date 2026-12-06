@@ -45,7 +45,7 @@ final class TaskConversation
             CommandContext::run('chat',$id,fn()=>Records::change($a,['resource'=>'tasks','action'=>'update','id'=>$id,'version'=>$t->version,'data'=>['workChat'=>$messages,'attachments'=>$attachments]],$tx));
             return ['id'=>$id];
         });
-        return self::task($a,$id,false)->document();
+        return RecordAccess::document($a, 'tasks', self::task($a,$id,false)->document());
     }
     public static function change(User $a,string $id,array $in): array
     {
@@ -73,6 +73,6 @@ final class TaskConversation
             CommandContext::run('chat',$id,fn()=>Records::change($a,['resource'=>'tasks','action'=>'update','id'=>$id,'version'=>$t->version,'data'=>['workChat'=>$messages,'attachments'=>$attachments]],$tx));
             return ['id'=>$id];
         });
-        return self::task($a,$id,false)->document();
+        return RecordAccess::document($a, 'tasks', self::task($a,$id,false)->document());
     }
 }

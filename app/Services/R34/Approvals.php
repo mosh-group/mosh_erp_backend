@@ -1,7 +1,7 @@
 <?php
 namespace App\Services\R34;
 use App\Models\{User,HrRequest,HrApproval,StockItem,StockMovement,Warehouse,Setting};
-use App\Support\{R19Store,RecordAccess,Records,BusinessRules,StockRules,Audit};
+use App\Support\{R19Store,RecordAccess,Records,BusinessRules,StockRules,Audit,ProfilePhotoChange};
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 final class Approvals
@@ -35,6 +35,9 @@ final class Approvals
 
     private static function canDecideHrStage(User $actor,string $resource,array $data): bool
     {
+        if ($resource === 'hr-requests' && ProfilePhotoChange::isRequest($data)) {
+            return ProfilePhotoChange::canDecide($actor, $data);
+        }
         if (RecordAccess::own($actor,$data)) return false;
         if (self::isHrDepartmentStage($resource,$data) && !Hierarchy::currentHrApprover($data)) {
             return $actor->allows('hr','approve');
@@ -93,7 +96,12 @@ final class Approvals
             }
             $changes=[Records::change($a,['resource'=>$resource,'action'=>'update','id'=>$id,'version'=>$r->version,'data'=>$data],$tx)];
             BusinessRules::afterTransaction($a,$changes,$tx);return ['id'=>$id];
-        });return Records::find($resource,$id)->document();
+        });
+        $saved = Records::find($resource, $id)->document();
+        if ($resource === 'hr-requests' && ProfilePhotoChange::isRequest($saved)) {
+            abort_unless(ProfilePhotoChange::canReadRequest($a, $saved), 403);
+        }
+        return $saved;
     }
     public static function requestDamage(User $a,array $in): array
     {

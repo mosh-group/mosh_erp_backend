@@ -12,7 +12,7 @@ class Records
         $spec=config('mosh.spec.resources.'.$resource); abort_unless($spec,404); return $spec;
     }
     public static function scalarFields(string $resource): array {
-        $structured=['dueRule','cancellation','r34Approval','archiveHistory','leaveUsedBeforeSystemByYear','lines','optional','quoteBuilder','followupNotes','chatter','secondaryContacts','marketingProfile','members','history','workTiming','workChat','attachments','sharedDistribution','sharedMembers','sharedDepartments','documents','statusHistory','resignationHistory','leaveRecords','attendanceRecords','delayRecords','disciplinaryRecords','rewardRecords','evaluationRecords','payrollRecords','assets','issuedAssets','auditTrail','performanceWeights','hrNoticeArchive','offboarding','data','route','levels','payload','recipientIds','recipientSnapshots','readBy','readAtBy','clauses','signatures','commonClauses','typeClauses','customClauses','dutyClauses','conditionClauses','activities','statuses','operation18','finance21','calculation','payroll23','columns','blocks','candidates'];
+        $structured=['dueRule','cancellation','taskServices','r34Approval','archiveHistory','leaveUsedBeforeSystemByYear','lines','optional','quoteBuilder','followupNotes','chatter','secondaryContacts','marketingProfile','members','history','workTiming','workChat','attachments','sharedDistribution','sharedMembers','sharedDepartments','documents','statusHistory','resignationHistory','leaveRecords','attendanceRecords','delayRecords','disciplinaryRecords','rewardRecords','evaluationRecords','payrollRecords','assets','issuedAssets','auditTrail','performanceWeights','hrNoticeArchive','offboarding','data','route','levels','payload','recipientIds','recipientSnapshots','readBy','readAtBy','clauses','signatures','commonClauses','typeClauses','customClauses','dutyClauses','conditionClauses','activities','statuses','operation18','finance21','calculation','payroll23','columns','blocks','candidates'];
         if (in_array($resource,['journal-entries','payroll-hours'],true)) $structured[]='source';
         $spec=self::spec($resource);
         foreach ($spec['example']??[] as $key=>$value) if (is_array($value)) $structured[]=$key;
@@ -50,12 +50,24 @@ class Records
             return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>null];
         }
         $input=$op['data']??[];
-        if ($resource==='tasks') unset($input['participatingDepartments']);
+        if ($resource==='tasks') unset($input['participatingDepartments'],$input['creatorId']);
         $allowed=array_merge($spec['fields'],['id','_version','createdAt','createdBy','updatedAt','updatedBy']);
         $unknown=array_diff(array_keys($input),$allowed);
         if ($unknown) throw ValidationException::withMessages(['data'=>'حقول غير معروفة: '.implode(', ',$unknown)]);
         unset($input['_version']);
         $new=array_merge($old??[],$input,['id'=>$old['id']??$id]); unset($new['_version']);
+        $retainedInvoiceCustomer = $resource === 'invoices' && $row?->customer_id
+            && ($old['customer'] ?? '') === ($new['customer'] ?? '')
+            && (string) ($old['finance21']['partyId'] ?? '') === (string) $row->customer_id
+            ? (string) $row->customer_id : null;
+        if ($retainedInvoiceCustomer && is_array($new['finance21'] ?? null)) {
+            $new['finance21']['partyId'] = $retainedInvoiceCustomer;
+        }
+        if ($resource === 'tasks' && $old === null) $new['creatorId'] = (string) $actor->id;
+        if ($resource === 'services') \App\Services\R34\TaskServices::normalizeCatalogPricing($new);
+        if (!$old && $resource === 'hr-requests' && ProfilePhotoChange::isRequest($new) && blank($new['reason'] ?? null)) {
+            $new['reason'] = 'تغيير صورة الحساب الشخصي';
+        }
         $rules=[]; foreach ($spec['required'] as $field) { if($resource==='employees'&&$field==='department'&&($new['employmentStatus']??'')==='draft') continue; $rules[$field]='required'; }
         foreach (['name','nameAr','nameEn','title','customer','employeeName','department','label','reference'] as $field) if (isset($new[$field])) $rules[$field]=($rules[$field]??'nullable').'|string|max:500';
         foreach (['active','enabled','isDefault'] as $field) if (isset($new[$field])) $rules[$field]='boolean';
@@ -89,8 +101,19 @@ class Records
                 'task_id'=>['taskId'],'item_id'=>['itemId'],'from_warehouse_id'=>['from'],'to_warehouse_id'=>['to'],'warehouse_id'=>['warehouseId'],'request_id'=>['purchaseId','logisticsId']];
             if($resource==='tasks'&&$column==='employee_id')$keys[$column]=['assigneeId'];
             $value=null; foreach ($keys[$column]??[] as $key) if (!empty($new[$key])) { $value=(string)$new[$key]; break; }
+            if ($resource === 'invoices' && $column === 'customer_id') {
+                if (\App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $id)) {
+                    $value = $new['finance21']['partyId'];
+                } elseif ($retainedInvoiceCustomer) {
+                    $value = $retainedInvoiceCustomer;
+                }
+            }
             if (!$value&&$column==='customer_id'&&!empty($new['customer'])) $value=\App\Models\Customer::where('data->name',$new['customer'])->value('id');
-            if ($column==='customer_id'&&in_array($resource,['quotations','tasks','service-contracts'],true)) abort_unless($value,422,'حدد عميلاً موجوداً.');
+            if ($column === 'customer_id') {
+                $requiresCustomer = in_array($resource, ['quotations', 'service-contracts'], true)
+                    || ($resource === 'tasks' && (filled($new['customer'] ?? null) || filled($new['salesOrderId'] ?? null)));
+                abort_if($requiresCustomer && $value === null, 422, 'حدد عميلاً موجوداً.');
+            }
             if ($value) { $rc=self::model($related); abort_unless($rc::whereKey($value)->exists(),422,'السجل المرتبط غير موجود: '.$related); }
             $attrs[$column]=$value;
         }
@@ -98,7 +121,7 @@ class Records
         $row->fill($attrs)->save();
         if($resource==='payroll-hours') \App\Services\R29\PayrollAdjustments::afterHours($row->document(),$old);
         if ($resource==='employees' && config('zkteco.enabled')) app(\App\Services\ZKTeco\ZktecoService::class)->syncPrimaryMapping($row,$old);
-        self::links($actor,$resource,(string)$id,$new);
+        self::links($actor,$resource,(string)$id,$new,$old);
         $after = $row->document();
         Audit::record($actor,$spec['module'],$resource,(string)$id,$action,$old,$after,$tx);
         WorkdayHistory::observe($resource, $old, $after);
@@ -117,9 +140,9 @@ class Records
             if ($d['assigneeId']??'') { $p=Employee::find($d['assigneeId']); abort_unless($p,422); $d['assignee']=$p->data['name']; }
         }
     }
-    private static function links(User $actor,string $resource,string $id,array $d): void {
-        $photoKey=$resource==='employees'?($d['photoKey']??''):'';
-        $keys=$photoKey!==''?[$photoKey]:[];
+    private static function attachmentKeys(array $data): array
+    {
+        $keys=[];
         $scan=function($v,bool $attachment=false) use(&$scan,&$keys) {
             if (!is_array($v)) return;
             foreach ($v as $k=>$x) {
@@ -127,8 +150,40 @@ class Records
                 if (is_array($x)) $scan($x,$attachment||in_array($k,['attachments','documents','files','workChat'],true));
             }
         };
-        $scan($d); $keys=array_values(array_unique($keys));$files=StoredFile::whereIn('logical_key',$keys)->get();
+        $scan($data);
+        return array_values(array_unique($keys));
+    }
+
+    public static function replaceEmployeePhotoLink(Employee $employee, StoredFile $photo): void
+    {
+        $linked = ['resource' => 'employees', 'record_id' => (string) $employee->id];
+        FileLink::firstOrCreate($linked + ['file_id' => $photo->id]);
+
+        $previousKey = $employee->data['photoKey'] ?? '';
+        if ($previousKey !== '' && $previousKey !== $photo->logical_key
+            && !in_array($previousKey, self::attachmentKeys($employee->data), true)) {
+            $previous = StoredFile::includingPrivateHrAttachments()->where('logical_key', $previousKey)->value('id');
+            if ($previous !== null) {
+                FileLink::where($linked + ['file_id' => $previous])->delete();
+            }
+        }
+    }
+
+    private static function links(User $actor,string $resource,string $id,array $d,?array $old): void {
+        $photoKey=$resource==='employees'?($d['photoKey']??''):'';
+        $keys=self::attachmentKeys($d);
+        if ($photoKey!=='') $keys=array_values(array_unique([...$keys,$photoKey]));
+        $files=StoredFile::whereIn('logical_key',$keys)->get();
+        if ($photoKey!=='' && $photoKey===($old['photoKey']??null) && !$files->contains('logical_key',$photoKey)) {
+            $photo=StoredFile::includingPrivateHrAttachments()->where('kind',ProfilePhotoChange::FILE_KIND)
+                ->where('logical_key',$photoKey)
+                ->whereHas('links',fn($link)=>$link->where('resource','employees')->where('record_id',$id))->first();
+            if ($photo) $files->push($photo);
+        }
         abort_unless(count($keys)===$files->count(),422,'أحد المرفقات غير موجود. ارفع الملف أولاً.');
+        if ($resource==='hr-requests' && ProfilePhotoChange::isRequest($d)) {
+            $files->push(ProfilePhotoChange::fileForRequest($d));
+        }
         $reportKey = $resource === 'hr-requests' && ($d['type'] ?? null) === 'sick_leave' ? ($d['data']['medicalReportKey'] ?? null) : null;
         if ($reportKey !== null) {
             $report = StoredFile::includingPrivateHrAttachments()->where('kind', PrivateHrFiles::MEDICAL_REPORT)

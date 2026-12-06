@@ -265,6 +265,37 @@ final class R19Notifications
             fn ($id, $department) => $id === (string)$user->employee_id && $user->manages($department), ARRAY_FILTER_USE_BOTH));
     }
 
+    private static function canSeeDeadlineReminder(User $user, array $task, ?array $managed = null): bool
+    {
+        if ($user->must_change || !self::routineTaskVisible($task)
+            || !in_array($task['status'] ?? 'new', ['new', 'in_progress'], true)
+            || ($task['employeeState'] ?? '') === 'finished') {
+            return false;
+        }
+
+        $responsible = self::assignee($task) !== ''
+            ? RecordAccess::taskOwn($user, $task)
+            : in_array($task['department'] ?? '', $managed ?? self::managedDepartments($user), true);
+
+        return $responsible && RecordAccess::readable($user, 'tasks', $task, 'details');
+    }
+
+    private static function deadlineReminder(User $user, array $task, string $dueDate, string $remindAt): array
+    {
+        $taskId = (string) $task['id'];
+        $id = self::id('task:'.$taskId.':'.self::owner($user).':deadline:'.$dueDate);
+        $title = (string) (($task['title'] ?? '') ?: ($task['service'] ?? 'مهمة'));
+
+        return [
+            'id' => $id, 'type' => 'task', 'taskEvent' => 'deadline', 'taskId' => $taskId,
+            'title' => 'تذكير بموعد التسليم: '.$title,
+            'body' => 'موعد تسليم المهمة: '.$dueDate,
+            'recipientIds' => [self::owner($user)],
+            'source' => (string) ($task['department'] ?? ''), 'sourceId' => '',
+            'details' => ['dueDate' => $dueDate], 'urgent' => false, 'createdAt' => $remindAt,
+        ];
+    }
+
     private static function reviewNoticeId(User $user, array $task): string
     {
         $cycle = $task['workTiming']['finishedAt'] ?? '';
@@ -281,8 +312,17 @@ final class R19Notifications
     {
         $result = [];
         $recipient = self::owner($user);
+        // A date-only deadline lasts through the selected day. Midnight at
+        // its start is 24 hours before the next midnight in Damascus.
+        $remindAt = now('Asia/Damascus')->startOfDay();
+        $dueToday = $remindAt->toDateString();
+        $remindAtIso = $remindAt->toIso8601String();
         if ($user->employee_id) foreach (Task::where('employee_id', $user->employee_id)->get() as $task) {
             $d = $task->document();
+            if (($d['dueDate'] ?? '') === $dueToday && self::canSeeDeadlineReminder($user, $d)) {
+                $notice = self::deadlineReminder($user, $d, $dueToday, $remindAtIso);
+                $result[$notice['id']] = $notice;
+            }
             if (!self::canSeeTask($user, $d) || !empty($d['sharedTeamContainer']) || ($d['sharedNodeType'] ?? '') === 'team') continue;
             // Existing delivered notices stay available after closure. Do not
             // manufacture an upgrade backlog for old completed work.
@@ -325,6 +365,16 @@ final class R19Notifications
             }
         }
         $managed = self::managedDepartments($user);
+        if ($managed) {
+            $unassignedDue = Task::whereIn('department', $managed)->whereNull('employee_id')
+                ->whereIn('status', ['new', 'in_progress'])->where('data->dueDate', $dueToday)->get();
+            foreach ($unassignedDue as $task) {
+                $d = $task->document();
+                if (self::assignee($d) !== '' || !self::canSeeDeadlineReminder($user, $d, $managed)) continue;
+                $notice = self::deadlineReminder($user, $d, $dueToday, $remindAtIso);
+                $result[$notice['id']] = $notice;
+            }
+        }
         if ($managed) foreach (Task::whereIn('department', $managed)->where('status', 'in_progress')->where('data->employeeState', 'submitted')->get() as $task) {
             $d = $task->document();
             if (!self::canReviewTask($user, $d, $managed)) continue;
@@ -433,6 +483,13 @@ final class R19Notifications
                 $d = $task->document();
                 return self::canReviewTask($user, $d, self::managedDepartments($user))
                     && ($notice['id'] ?? '') === self::reviewNoticeId($user, $d);
+            }
+            if (($notice['taskEvent'] ?? '') === 'deadline') {
+                if (!$task) return false;
+                $d = $task->document();
+                return ($d['dueDate'] ?? '') === ($notice['details']['dueDate'] ?? null)
+                    && in_array(self::owner($user), $notice['recipientIds'] ?? [], true)
+                    && self::canSeeDeadlineReminder($user, $d);
             }
             if (in_array($notice['taskEvent'] ?? '', ['assignment', 'update'], true)) {
                 return ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE

@@ -68,7 +68,7 @@ class ApiTest extends TestCase
             ->assertCreated()->json('data.key');
         $profile = $this->postJson('/api/employees', [
             'id'=>'PHOTO-EMP','name'=>'Photo Fixture','department'=>'التصميم','jobTitle'=>'Designer',
-            'hireDate'=>'2026-01-01','attendanceMode'=>'daily',
+            'hireDate'=>'2026-01-01','attendanceMode'=>'field','workdayHours'=>8,
         ])->assertCreated()->json('data');
         $profile = $this->patchJson('/api/employees/PHOTO-EMP', [
             '_version'=>$profile['_version'], 'photoKey'=>$key, 'photoName'=>'employee.png',

@@ -28,7 +28,7 @@ final class TaskReadQuery
             $parent = $this->scalar('parentTaskId');
             $query->whereNull('parent_id')
                 ->whereRaw("COALESCE($parent, '') IN ('', '0')")
-                ->whereRaw("COALESCE($status, '') NOT IN (?, ?)", ['archived_invoiced', 'archived_no_invoice']);
+                ->whereRaw("COALESCE($status, '') NOT IN (?, ?, ?, ?)", ['archived_invoiced', 'archived_no_invoice', 'cancelled', 'canceled']);
         }
 
         if (($filters['scope'] ?? null) === 'mine') {
@@ -167,9 +167,9 @@ final class TaskReadQuery
     {
         abort_unless($user->canTrackCompanyTasks(), 403);
 
-        $query = $this->undeleted();
+        $status = $this->scalar('status');
+        $query = $this->undeleted()->whereRaw("COALESCE($status, '') NOT IN (?, ?)", ['cancelled', 'canceled']);
         if (data_get($user->data, 'globalOverrides.viewArchive') === false) {
-            $status = $this->scalar('status');
             $query->whereRaw("COALESCE($status, '') NOT IN (?, ?, ?)", ['archived', 'archived_invoiced', 'archived_no_invoice']);
         }
 

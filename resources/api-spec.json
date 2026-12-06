@@ -64,7 +64,9 @@
         "category",
         "serviceDescription",
         "active",
-        "serviceCode"
+        "serviceCode",
+        "defaultUnitPrice",
+        "defaultCurrency"
       ],
       "required": [
         "name"
@@ -350,6 +352,8 @@
         "finance21Reason",
         "serviceCode",
         "serviceDescription",
+        "taskServices",
+        "creatorId",
         "isUrgent",
         "urgent",
         "priority",
@@ -362,7 +366,6 @@
       ],
       "required": [
         "title",
-        "customer",
         "department"
       ],
       "example": {

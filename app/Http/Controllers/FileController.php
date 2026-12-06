@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{StoredFile,FileLink,User};
-use App\Support\{RecordAccess,Records,Audit,ExternalContactDirectory,PrivateHrFiles};
+use App\Support\{RecordAccess,Records,Audit,ExternalContactDirectory,PrivateHrFiles,ProfilePhotoChange};
 use Illuminate\Http\{Request,UploadedFile};
 use Illuminate\Support\Facades\{DB,Storage};
 use Illuminate\Support\Str;
@@ -99,6 +99,17 @@ class FileController extends Controller
             $image = @getimagesize($file->getPathname());
             abort_unless(in_array($mime, ExternalContactDirectory::PHOTO_TYPES, true)
                 && ($image['mime'] ?? null) === $mime, 422, 'ارفع صورة صالحة بصيغة JPEG أو PNG أو WebP أو GIF.');
+        }
+        if ($kind === ProfilePhotoChange::FILE_KIND) {
+            $image = @getimagesize($file->getPathname());
+            $expectedMime = match ($extension) {
+                'jpg', 'jpeg' => 'image/jpeg',
+                'png' => 'image/png',
+                'webp' => 'image/webp',
+                default => null,
+            };
+            abort_unless($expectedMime === $mime && ($image['mime'] ?? null) === $mime,
+                422, 'ارفع صورة صالحة بصيغة JPG أو PNG أو WebP.');
         }
         if ($kind === PrivateHrFiles::MEDICAL_REPORT) {
             abort_unless(in_array($mime, PrivateHrFiles::MEDICAL_REPORT_TYPES, true), 422, 'ارفع تقريراً طبياً بصيغة PDF أو صورة JPG أو PNG أو WebP.');

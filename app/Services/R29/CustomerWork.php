@@ -48,6 +48,7 @@ final class CustomerWork
             // Only authenticated administration staff with admin running scope reach this endpoint.
             if($unassigned || (in_array($assignedId,$ids,true) && RecordAccess::readable($a,'tasks',$d,'details')))$out[]=$d;
         }
-        usort($out,fn($a,$b)=>(int)\App\Support\R19TaskPriority::urgent($b)<=>(int)\App\Support\R19TaskPriority::urgent($a));return ['tasks'=>$out];
+        usort($out,fn($a,$b)=>(int)\App\Support\R19TaskPriority::urgent($b)<=>(int)\App\Support\R19TaskPriority::urgent($a));
+        return ['tasks' => RecordAccess::taskDocuments($a, $out)];
     }
 }
