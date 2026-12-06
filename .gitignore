@@ -1,2 +1,7 @@
-/.env
-/.env.testing
+.env
+.env.*
+!/.env.example
+!/.env.testing.example
+*.env.bak
+*.credential.xml
+/storage/app/backups/
