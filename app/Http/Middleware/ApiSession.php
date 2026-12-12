@@ -1,6 +1,6 @@
 <?php
 namespace App\Http\Middleware;
-use App\Models\Setting;
+use App\Models\{Setting,WebPushSubscription};
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -30,7 +30,21 @@ class ApiSession
             }
             abort(401,'يلزم تسجيل الدخول.');
         }
-        $request->session()->put('last_activity',time());
+        $expectedAccount = $request->header('X-Mosh-Account');
+        if ($expectedAccount !== null && rawurldecode($expectedAccount) !== (string) $user->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'تغيّر الحساب المسجّل دخوله في هذا المتصفح.',
+                'reason' => 'account_changed',
+                'errors' => (object) [],
+            ], 409)->header('Cache-Control', 'private, no-store');
+        }
+        $backgroundNotificationRead = $request->isMethod('GET') && $request->query('background') === '1'
+            && $request->is('api/r19/notifications', 'api/communication/counts');
+        if (!$backgroundNotificationRead) {
+            $request->session()->put('last_activity',time());
+            if (!$user->must_change) WebPushSubscription::extendFromSession($request->session(), $user);
+        }
         if ($user->must_change && !in_array($request->path(),['api/auth/me','api/auth/password','api/auth/welcome','api/auth/logout','api/bootstrap'])) {
             abort(403,'يجب تغيير كلمة السر قبل متابعة استخدام التطبيق.');
         }

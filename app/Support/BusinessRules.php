@@ -221,6 +221,7 @@ class BusinessRules
             self::need((string)$d['id']!==(string)$d['parentTaskId'],'المهمة لا تكون فرعاً من نفسها.');
             $parent=Task::find($d['parentTaskId']); $seen=[(string)$d['id']];
             if ($parent && ($old['parentTaskId'] ?? null) !== $d['parentTaskId']) {
+                abort_if(PersonalTask::matches($parent->data ?? []), 403, 'لا تُربط مهام فرعية بالمهمة الشخصية.');
                 abort_if(\App\Services\R34\Cancellation::cancelled($parent->document()), 409, 'استعد المهمة الأم قبل ربط مهمة فرعية بها.');
             }
             while ($parent) { self::need(!in_array((string)$parent->id,$seen,true),'دورة غير صالحة في المهام.'); $seen[]=(string)$parent->id; $parent=empty($parent->data['parentTaskId'])?null:Task::find($parent->data['parentTaskId']); }
@@ -234,46 +235,55 @@ class BusinessRules
         if ($old&&$state!==$prior&&!$cancellationCommand) {
             $reassigned=($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
-            if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign'),403);
+            if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign')
+                || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']),403);
             elseif ($prior==='submitted'&&$state==='paused'&&!empty($d['returnedForRevision'])) {abort_unless($a->allows(RecordAccess::module('tasks',$old),'approve')||$a->manages($old['department']??''),403);self::need(($d['assigneeId']??'')===($old['assigneeId']??''),'أعد العمل إلى الموظف المكلف نفسه.');}
             elseif ($state==='finished') {
                 abort_unless($a->allows(RecordAccess::module('tasks',$old),'approve')||$a->manages($old['department']??''),403);
                 self::need($prior==='submitted'||!empty($old['sharedDistributionRoot'])||!empty($old['sharedTeamContainer']),'سلّم المهمة للمراجعة أولاً.');
             } else {
-                abort_unless((string)$a->employee_id===(string)($old['assigneeId']??'')&&$a->allows(RecordAccess::module('tasks',$old),'status'),403,'الإجراء للموظف المكلف فقط.');
+                abort_unless((string)$a->employee_id===(string)($old['assigneeId']??'')
+                    && (PersonalTask::ownedBy($a, $old) || $a->allows(RecordAccess::module('tasks',$old),'status')),
+                    403,'الإجراء للموظف المكلف فقط.');
                 self::need(in_array($state,['new'=>['received','working'],'received'=>['working'],'working'=>['paused','submitted'],'paused'=>['working','submitted']][$prior]??[],true),'انتقال حالة الموظف غير صالح.');
             }
         }
         TaskExecutionClock::apply($a,$old,$d);
         $running=!empty($d['workTiming']['activeStartedAt']);
+        $finishedOwnPublication = false;
         if (($d['employeeState']??'')==='submitted') {
             self::need(!$running,'أوقف مؤقت العمل قبل التسليم.');
             $department = $old['department'] ?? '';
             $managerId = (string)(DepartmentManagers::effective()[$d['department']] ?? '');
             $isChild = !empty($old['parentTaskId']);
-            $managerFinishedOwnTask = in_array($prior, ['working', 'paused'], true)
+            $justSubmitted = in_array($prior, ['working', 'paused'], true)
                 && ($old['status'] ?? '') === 'in_progress' && ($d['status'] ?? '') === 'in_progress'
-                && $department === $d['department']
-                && $managerId !== '' && $managerId === (string)$a->employee_id
+                && $department === $d['department'];
+            $finishedOwnPublication = $justSubmitted && ($old['personalTaskKind'] ?? '') === PersonalTask::PUBLISHING
+                && PersonalTask::ownedBy($a, $old) && User::departmentApp($department) === 'social'
+                && PersonalTask::canPublish($a);
+            $managerFinishedOwnTask = $justSubmitted && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')
                 && ($old['parentTaskId'] ?? '') === ($d['parentTaskId'] ?? '')
                 && $a->manages($department)
                 && ($isChild || (empty($old['sharedDistributionRoot']) && empty($old['sharedTeamContainer'])
                     && Task::where('parent_id', (string)$d['id'])->count() < 2));
-            if ($managerFinishedOwnTask) {
+            if ($managerFinishedOwnTask || $finishedOwnPublication) {
                 if (!$isChild) self::requireTaskChildrenFinished($old);
                 $completedAt = now()->toIso8601String();
                 $d['employeeState'] = 'finished';
                 $d['reviewManager'] = '';
                 $d['returnedForRevision'] = false;
                 unset($d['approvalRoute'], $d['approvalIndex'], $d['reviewState'], $d['managerFinalPending']);
-                if ($isChild) {
+                if ($isChild || PersonalTask::matches($old)) {
                     $d['status'] = 'completed';
                     $d['completedAt'] = $completedAt;
                     $d['completedBy'] = $a->name;
                 }
-                $d['history'][] = ['text'=>'أنهى مدير القسم المهمة التي نفّذها بنفسه.', 'time'=>$completedAt, 'by'=>$a->name];
-                if (!$isChild && self::taskNeedsFollowUp($old)) {
+                $d['history'][] = ['text' => $finishedOwnPublication
+                    ? 'تم إكمال مهمة النشر الشخصية تلقائياً عند التسليم.'
+                    : 'أنهى مدير القسم المهمة التي نفّذها بنفسه.', 'time'=>$completedAt, 'by'=>$a->name];
+                if (!$isChild && !PersonalTask::matches($old) && self::taskNeedsFollowUp($old)) {
                     self::moveTaskToFollowUp($a, $old, $d);
                 }
             } else {
@@ -293,7 +303,8 @@ class BusinessRules
         if ($old && ($d['status']??'')!==($old['status']??'')) {
             if ($d['status']==='awaiting_invoice'&&(!empty($old['sharedDistributionRoot'])||Task::where('parent_id',(string)$d['id'])->count() >= 2)) abort_unless($a->allows('accounting','approve'),403);
             if (in_array($d['status'],['awaiting_invoice','completed'],true)) {
-                abort_unless($a->root()||$a->manages($old['department']??'')||$a->allows(RecordAccess::module('tasks',$old),'approve'),403);
+                abort_unless($finishedOwnPublication || $a->root() || $a->manages($old['department'] ?? '')
+                    || $a->allows(RecordAccess::module('tasks', $old), 'approve'), 403);
                 // Child completion is checked after the atomic batch, independent of operation order.
             }
             if ($d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)
@@ -309,6 +320,7 @@ class BusinessRules
                 } else self::need(!empty($d['finance21Reason']),'اكتب سبب عدم الفوترة.');
             }
         }
+        TaskExecutionClock::recordApprovedExecution($old, $d);
     }
     private static function requireTaskChildrenFinished(array $task): void
     {

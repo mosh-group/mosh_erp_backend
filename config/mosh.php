@@ -10,5 +10,26 @@ return [
         'USR-01M895XGKS04D5B4N5Q4GDH582' => 'EMP/00491',
         'USR-01M8B9E701QZZZ15M6DMJTS21K' => 'EMP/00493',
     ],
+    'publishing_calendar_accounts' => [
+        'USR-01M8BET18YJ56TFJRF3YRNXWEP' => 'EMP/00502',
+    ],
+    'personal_publishing_accounts' => [
+        'USR-01M8B9WHB60379K0C989Y39DHP' => 'EMP/00500',
+        'USR-01M8BET18YJ56TFJRF3YRNXWEP' => 'EMP/00502',
+    ],
+    'company_followup_accounts' => [
+        'USR-01M8RZ4W0PZG3NXCCRY5E2GV98' => 'EMP/00541',
+    ],
+    'key_account_task_accounts' => [
+        'USR-01M8B9XPBAZBK6Q4KPP2RGHP0E' => 'EMP/00498',
+        'USR-01M8B9V2264MGBHGNW2KMYE61D' => 'EMP/00499',
+        'USR-01M8BEQF6ZYKZZDEJR7PZZX6JK' => 'EMP/00501',
+        'USR-01M8B9RSQYAF7Y13V9THM9PDD3' => 'EMP/00497',
+    ],
+    'key_account_task_destinations' => [
+        'design' => ['department' => 'التصميم', 'employeeId' => 'EMP/00492', 'label' => 'وليد حداد — التصميم'],
+        'photo' => ['department' => 'التصوير', 'label' => 'قسم التصوير'],
+        'publishing' => ['department' => 'السوشال ميديا', 'employeeId' => 'EMP/00502', 'label' => 'فراس — النشر'],
+    ],
     'frontend_origins' => array_filter(array_map('trim', explode(',', env('FRONTEND_ORIGINS', 'http://localhost:8080,http://127.0.0.1:8080')))),
 ];

@@ -3,6 +3,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\R34WorkflowController as W;
 use App\Http\Controllers\TaskServicesController;
 use App\Http\Controllers\SalesTaskBillingController;
+use App\Http\Controllers\KeyAccountTaskController;
 Route::prefix('r34')->group(function(){
     Route::get('hierarchy',[W::class,'hierarchy']);Route::put('hierarchy',[W::class,'saveHierarchy']);
     Route::get('approvals',[W::class,'inbox']);Route::post('approvals/hr',[W::class,'hrDecision']);
@@ -23,4 +24,6 @@ Route::prefix('r34')->group(function(){
     Route::post('task-services/create-task', [TaskServicesController::class, 'createTask']);
     Route::get('sales-task-billing', [SalesTaskBillingController::class, 'index']);
     Route::post('sales-task-billing/{task}/draft', [SalesTaskBillingController::class, 'draft'])->where('task', '.+');
+    Route::get('key-account/tasks', [KeyAccountTaskController::class, 'index']);
+    Route::post('key-account/tasks/{task}', [KeyAccountTaskController::class, 'perform'])->where('task', '.+');
 });

@@ -10,6 +10,7 @@ class User extends LaravelUser implements Authenticatable
     use Notifiable;
 
     private const ZKTECO_HR_READ_PERMISSIONS = ['zktecoStatus', 'zktecoMappings', 'zktecoUnmapped'];
+    private const PERSONAL_TASK_PERMISSIONS = ['personalTaskCreate', 'personalTaskCompleted'];
 
     public $incrementing = false;
     protected $keyType = 'string';
@@ -33,10 +34,13 @@ class User extends LaravelUser implements Authenticatable
     public function globalPermission(string $key): bool
     {
         if (!$this->active) return false;
+        $personalTaskPermission = in_array($key, self::PERSONAL_TASK_PERMISSIONS, true);
+        if ($personalTaskPermission && ($this->must_change || !$this->employee_id)) return false;
         if ($this->root()) return true;
         if ($key==='appearanceSettings' && $this->globalPermission('systemCustomization')) return true;
-        return (bool) data_get($this->data, 'globalOverrides.'.$key, function () use ($key) {
+        return (bool) data_get($this->data, 'globalOverrides.'.$key, function () use ($key, $personalTaskPermission) {
             if (data_get($this->role?->data, 'globals.'.$key, false)) return true;
+            if ($personalTaskPermission) return \App\Support\PersonalTask::publishingEmployee($this) !== null;
             // Reuse the designated HR manager account for attendance integration monitoring.
             return in_array($key, self::ZKTECO_HR_READ_PERMISSIONS, true)
                 && \App\Support\HrLeavePolicy::canManage($this);
@@ -148,6 +152,7 @@ class User extends LaravelUser implements Authenticatable
         $modules=['it','dashboard','tasks','admin','hr','sales','marketing','social','design','photo','editing','promotion','logistics','purchases','accounting','warehouses','platform','archive','instructions'];
         $actions=['view','dashboard','running','approvals','list','details','create','edit','status','assign','delete','approve','attachments','reports','print','export'];
         $globals=['communicationOversight','connectFacebook','publishFacebookDirect','scheduleFacebookDirect','approveFacebookPosts','viewFacebookInsights','viewITSecrets','manageITAccounts','connectInstagram','scheduleInstagramDirect','publishInstagramDirect','approveInstagramPosts','viewInstagramInsights','systemCustomization','appearanceSettings','manageUsers','managePermissions','viewPasswords','auditLog','publishAdministrativeCirculars','createTasks','createCustomers','editCustomers','notifications','viewAllTasks','editCoreTaskData','deleteTasks','viewArchive','zktecoStatus','zktecoSyncActivity','zktecoUnmapped','zktecoRetry','zktecoReconciliation','zktecoErrors','zktecoDeviceDetails','zktecoRawAudit','zktecoMappings','zktecoMappingActions','manageOfficialStationery','approveOfficialSeal'];
+        $globals = array_merge($globals, self::PERSONAL_TASK_PERMISSIONS);
         $permissions=[];foreach ($modules as $module) foreach ($actions as $action) $permissions[$module][$action]=$this->allows($module,$action);
         return ['role'=>$this->role?->document(),'effectivePermissions'=>['modules'=>$permissions,'globals'=>array_combine($globals,array_map(fn($key)=>$key==='createCustomers'?$this->customerPermission('create'):($key==='editCustomers'?$this->customerPermission('edit'):$this->globalPermission($key)),$globals))],'effectiveTaskScope'=>$this->taskScope()];
     }
@@ -158,12 +163,19 @@ class User extends LaravelUser implements Authenticatable
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'taskCreationDepartments'=>$this->taskCreationDepartments(),
+            'canViewCompanyAccountDirectory'=>\App\Support\AccountAccess::canViewCompanyDirectory($this),
             'completedPackageTasksOnly'=>$this->completedPackageTasksOnly(),
             'canCorrectAttendance'=>\App\Support\R19HrAccess::canCorrectAttendance($this),
             'manageLeavePolicy'=>\App\Support\HrLeavePolicy::canManage($this),
             'zktecoReadPermissions'=>array_combine(self::ZKTECO_HR_READ_PERMISSIONS,
                 array_map(fn ($permission) => $this->globalPermission($permission), self::ZKTECO_HR_READ_PERMISSIONS)),
             'manageExternalContacts'=>\App\Support\ExternalContactDirectory::canManage($this),
+            'canAccessPublishingCalendar'=>\App\Support\PublishingCalendar::canAccess($this),
+            'canAccessCompanyFollowup'=>\App\Support\CompanyFollowup::canAccess($this),
+            'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
+            'personalTaskCreate'=>$this->globalPermission('personalTaskCreate'),
+            'personalTaskCompleted'=>$this->globalPermission('personalTaskCompleted'),
+            'canPublishPersonalTask'=>\App\Support\PersonalTask::canPublish($this),
             'lastLogin'=>$this->last_login?->toIso8601String()??'','createdAt'=>$this->created_at?->toIso8601String(),
             '_version'=>$this->version]);
     }

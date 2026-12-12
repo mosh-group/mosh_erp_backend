@@ -3,7 +3,7 @@
 namespace App\Services\R34;
 
 use App\Models\{AuditEvent, Customer, Invoice, Quotation, Setting, Task, User};
-use App\Support\{BusinessRules, Money, RecordAccess, Records};
+use App\Support\{BusinessRules, Money, PersonalTask, RecordAccess, Records};
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -115,7 +115,7 @@ final class SalesTaskBilling
     private static function ready(Task $task): bool
     {
         $data = $task->data;
-        if (!empty($data['deletedAt']) || !empty($data['parentTaskId']) || !empty($data['sharedDistributionChild'])
+        if (PersonalTask::matches($data) || !empty($data['deletedAt']) || !empty($data['parentTaskId']) || !empty($data['sharedDistributionChild'])
             || !in_array($data['status'] ?? '', [...self::COMPLETED, 'in_progress'], true)) {
             return false;
         }

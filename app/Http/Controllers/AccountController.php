@@ -15,10 +15,12 @@ class AccountController extends Controller
     private function resource(Request $r): string { return $r->route('accounts'); }
     public function index(Request $r) {
         $kind=$this->resource($r); $this->guard($r,$kind);
-        $q=$kind==='roles'?Role::query():AccountAccess::visibleUsers($r->user());
+        $actor=$r->user();
+        $q=$kind==='roles'?Role::query():AccountAccess::directoryUsers($actor);
         if ($s=trim((string)$r->input('q',''))) $q->where('name','like','%'.$s.'%');
-        $p=$q->orderBy('name')->paginate(min(100,max(1,(int)$r->input('perPage',50))));
-        return $this->ok(array_map(fn($x)=>$x->document(),$p->items()),200,['page'=>$p->currentPage(),'perPage'=>$p->perPage(),'total'=>$p->total(),'lastPage'=>$p->lastPage()]);
+        $p=$q->orderBy('name')->orderBy('id')->paginate(min(100,max(1,(int)$r->input('perPage',50))));
+        $documents=array_map(fn($item)=>$item instanceof User?AccountAccess::directoryDocument($actor,$item):$item->document(),$p->items());
+        return $this->ok($documents,200,['page'=>$p->currentPage(),'perPage'=>$p->perPage(),'total'=>$p->total(),'lastPage'=>$p->lastPage()]);
     }
     public function show(Request $r, string $id) {
         $kind=$this->resource($r); $this->guard($r,$kind);
@@ -110,11 +112,7 @@ class AccountController extends Controller
         return $this->ok($out,$id?200:201);
     }
     private function permissionCeiling(User $actor, array $data): void {
-        if ($actor->root()) return;
-        if (($data['scope']??'')==='all') abort_unless(($actor->role?->data['scope']??'')==='all',403);
-        foreach ($data['scopeActions']??[] as $action=>$yes) if ($yes) abort_unless($actor->allows(User::departmentApp($actor->department),$action),403);
-        foreach ($data['globals']??[] as $key=>$yes) if ($yes) abort_unless($actor->globalPermission($key),403);
-        foreach ($data['modules']??[] as $module=>$actions) foreach ($actions as $action=>$yes) if ($yes) abort_unless($actor->allows($module,$action),403);
+        abort_unless(AccountAccess::withinPermissionCeiling($actor,$data),403);
     }
     private function authorizeTarget(User $actor, User $target): void
     {
@@ -123,12 +121,7 @@ class AccountController extends Controller
         }
         abort_if($target->root(),403);
         abort_unless(AccountAccess::coversDepartment($actor,AccountAccess::department($target)),403,'إدارة الحسابات خارج قسمك غير متاحة.');
-        abort_unless($target->taskScope()!=='all'||$actor->taskScope()==='all',403);
-
-        $role=$target->role?->data??[];
-        $role['globals']=array_replace($role['globals']??[],$target->data['globalOverrides']??[]);
-        $role['modules']=array_replace_recursive($role['modules']??[],$target->data['moduleOverrides']??[]);
-        $this->permissionCeiling($actor,$role);
+        abort_unless(AccountAccess::canManageTarget($actor,$target),403);
     }
 
     public function destroy(Request $r,string $id) {

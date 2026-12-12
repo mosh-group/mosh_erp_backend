@@ -80,8 +80,7 @@ final class TaskReadQuery
         if ($user->root()) return;
 
         $scope = $user->taskScope();
-        $owner = $this->binary('CASE WHEN '.$this->exists('assigneeId').' THEN '.$this->scalar('assigneeId')
-            .' ELSE '.$this->scalar('employeeId').' END');
+        $owner = $this->taskOwner();
         $employee = (string)$user->employee_id;
 
         if ($scope === 'mine') {
@@ -260,7 +259,88 @@ final class TaskReadQuery
 
     public function mine(User $user): array
     {
-        return $this->documents($user, $this->ordered($this->visibleTo($user, ['scope' => 'mine']))->get());
+        $employeeId = (string) $user->employee_id;
+        if (!$user->active || $employeeId === '') return [];
+
+        $rows = $this->ordered($this->undeleted()->whereRaw($this->taskOwner().' = ?', [$employeeId]))
+            ->get()->filter(fn (Task $task) => RecordAccess::readable($user, 'tasks', $task->document(), 'details'));
+        return $this->documents($user, $rows);
+    }
+
+    public function completedMine(User $user): array
+    {
+        $employeeId = (string) $user->employee_id;
+        if (!$user->active || $employeeId === '') return [];
+
+        $candidates = $this->undeleted()->where(function (Builder $owners) use ($employeeId) {
+            $owners->whereRaw($this->taskOwner().' = ?', [$employeeId])
+                ->orWhere('data->workTiming->confirmedExecution->employeeId', $employeeId);
+            $this->orWhereExecution($owners, 'approvedExecutions', ['employeeId' => $employeeId]);
+            $this->orWhereExecution($owners, 'sessions', ['workerId' => $employeeId, 'reason' => 'submitted']);
+        })->lazyById();
+
+        $completed = [];
+        foreach ($candidates as $candidate) {
+            $task = $candidate->document();
+            $task['status'] ??= $candidate->status;
+            if (in_array($task['status'], ['cancelled', 'canceled'], true)) continue;
+            $result = self::employeeCompletion($task, $employeeId);
+            if ($result === null) continue;
+
+            [$execution, $reviewStatus] = $result;
+            $department = (string) ($execution['department'] ?? '');
+            if (!PersonalTask::ownedBy($user, $task)
+                && RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'none') continue;
+
+            $when = TaskExecutionClock::epoch($execution['completedAt'] ?? null);
+            $completed[] = [
+                'id' => (string) $candidate->id,
+                'title' => (string) ($execution['title'] ?? $task['title'] ?? ''),
+                'customer' => (string) ($execution['customer'] ?? $task['customer'] ?? ''),
+                'department' => $department,
+                'employeeName' => (string) (($execution['employeeName'] ?? '') ?: $user->name),
+                'taskNo' => (string) ($execution['taskNo'] ?? $task['taskNo'] ?? $task['number'] ?? ''),
+                'completedAt' => $when === null ? '' : gmdate('Y-m-d\TH:i:s\Z', intdiv($when, 1000)),
+                'reviewStatus' => $reviewStatus,
+            ];
+        }
+
+        usort($completed, fn (array $a, array $b) =>
+            strcmp($b['completedAt'], $a['completedAt']) ?: strcmp($a['id'], $b['id']));
+        return $completed;
+    }
+
+    private function orWhereExecution(Builder $query, string $collection, array $fields): void
+    {
+        if ($this->mysql) {
+            $query->orWhereJsonContains('data->workTiming->'.$collection, $fields);
+            return;
+        }
+
+        $object = "CASE WHEN entry.type = 'object' THEN entry.value ELSE '{}' END";
+        $matches = array_map(fn (string $field) => "json_extract($object, '$.$field') = ?", array_keys($fields));
+        $query->orWhereRaw("EXISTS (SELECT 1 FROM json_each(data, '$.workTiming.$collection') AS entry WHERE "
+            .implode(' AND ', $matches).')', array_values($fields));
+    }
+
+    private static function employeeCompletion(array $task, string $employeeId): ?array
+    {
+        $submitted = empty($task['returnedForRevision']) && $task['status'] === 'in_progress'
+            && ($task['employeeState'] ?? '') === 'submitted';
+        if ($submitted || TaskExecutionClock::approvedExecution($task)) {
+            $current = TaskExecutionClock::completedSnapshot($task);
+            if (($current['employeeId'] ?? null) === $employeeId) {
+                return [$current, $submitted ? 'submitted' : 'approved'];
+            }
+        }
+
+        $history = $task['workTiming']['approvedExecutions'] ?? null;
+        if (is_array($history) && ($task['workTiming']['clockVersion'] ?? null) === 'server-r7') {
+            foreach ($history as $snapshot) {
+                if (($snapshot['employeeId'] ?? null) === $employeeId) return [$snapshot, 'approved'];
+            }
+        }
+        return null;
     }
 
     public function summary(Builder $query): array
@@ -364,6 +444,12 @@ final class TaskReadQuery
     {
         $path = "'$.\"$field\"'";
         return $this->mysql ? "JSON_CONTAINS_PATH(data, 'one', $path)" : "JSON_TYPE(data, $path) IS NOT NULL";
+    }
+
+    private function taskOwner(): string
+    {
+        return $this->binary('CASE WHEN '.$this->exists('assigneeId').' THEN '.$this->scalar('assigneeId')
+            .' ELSE '.$this->scalar('employeeId').' END');
     }
 
     private function binary(string $expression): string

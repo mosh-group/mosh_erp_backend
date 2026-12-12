@@ -6,13 +6,33 @@ use Illuminate\Support\Facades\{Validator,Storage};
 use Illuminate\Support\Str;
 final class TaskConversation
 {
+    private const FROZEN_STATUSES = ['cancelled', 'invoiced', 'archived_invoiced', 'archived_no_invoice'];
+
+    public static function canPost(User $actor, array $task): bool
+    {
+        if (in_array($task['status'] ?? '', self::FROZEN_STATUSES, true)) return false;
+        if ($actor->root()) return true;
+        if (RecordAccess::taskOwn($actor, $task)) {
+            return !in_array($task['status'] ?? '', ['awaiting_invoice', 'no_invoice'], true);
+        }
+
+        return $actor->manages($task['department'] ?? '')
+            || $actor->allows(RecordAccess::module('tasks', $task), 'edit');
+    }
+
+    public static function canAttach(User $actor, array $task): bool
+    {
+        return RecordAccess::taskOwn($actor, $task)
+            || $actor->allows(RecordAccess::module('tasks', $task), 'attachments');
+    }
+
     public static function task(User $actor,string $id,bool $write=true): Task
     {
-        $t=Task::findOrFail($id);$d=$t->document();$m=RecordAccess::module('tasks',$d);
+        $t=Task::findOrFail($id);$d=$t->document();
         abort_unless($actor->active && !$actor->must_change && RecordAccess::readable($actor,'tasks',$d,'details'),403);
         if ($write) {
-            abort_if(in_array($d['status']??'',['cancelled','invoiced','archived_invoiced','archived_no_invoice'],true),409,'المهمة مؤرشفة أو ملغاة؛ المحادثة للقراءة فقط.');
-            abort_unless(RecordAccess::own($actor,$d)||$actor->manages($d['department']??'')||$actor->allows($m,'edit'),403,'المحادثة في هذه النافذة للاطلاع فقط.');
+            abort_if(in_array($d['status']??'',self::FROZEN_STATUSES,true),409,'المهمة مؤرشفة أو ملغاة؛ المحادثة للقراءة فقط.');
+            abort_unless(self::canPost($actor,$d),403,'المحادثة في هذه النافذة للاطلاع فقط.');
         }
         return $t;
     }
@@ -26,14 +46,21 @@ final class TaskConversation
     }
     public static function send(User $a,string $id,array $in): array
     {
-        Validator::make($in,['text'=>'nullable|string|max:20000','files'=>'array|max:100','files.*'=>'required|string|max:190'])->validate();
+        Validator::make($in,[
+            'text'=>'nullable|string|max:20000','files'=>'array|max:100','files.*'=>'required|string|max:190',
+            'links'=>'array|max:20','links.*'=>'required|string|max:2048|url:http,https',
+        ])->validate();
         $text=trim((string)($in['text']??''));$keys=array_values(array_unique($in['files']??[]));
-        abort_if($text===''&&!$keys,422,'اكتب رسالة أو اختر مرفقاً للإرسال.');
-        R19Store::commit($a,'r34:chat:send:'.$id,$in,function($tx)use($a,$id,$text,$keys){
+        $links=array_values(array_unique($in['links']??[]));
+        abort_if($text===''&&!$keys&&!$links,422,'اكتب رسالة أو أضف ملفاً أو رابطاً للإرسال.');
+        R19Store::commit($a,'r34:chat:send:'.$id,$in,function($tx)use($a,$id,$text,$keys,$links){
             $t=self::task($a,$id);$d=$t->document();$messages=$d['workChat']??[];$attachments=$d['attachments']??[];
-            if ($keys) abort_unless($a->allows(RecordAccess::module('tasks',$d),'attachments'),403,'لا تملك صلاحية إرفاق الملفات.');
+            if ($keys) abort_unless(self::canAttach($a,$d),403,'لا تملك صلاحية إرفاق الملفات.');
             $at=now()->toIso8601String();$meta=['byId'=>(string)$a->id,'by'=>$a->name,'time'=>$at,'createdAt'=>$at];
             if($text!=='')$messages[]=$meta+['id'=>'MSG/'.Str::ulid(),'kind'=>'text','text'=>$text];
+            foreach ($links as $url) {
+                $messages[]=$meta+['id'=>'LINK/'.Str::ulid(),'kind'=>'link','url'=>$url];
+            }
             foreach($keys as $key){
                 $file=StoredFile::where('logical_key',$key)->first();
                 abort_unless($file&&(string)$file->owner_id===(string)$a->id&&Storage::disk('local')->exists($file->path),422,'المرفق غير مكتمل أو ليس مرفوعاً بواسطة حسابك.');
@@ -63,7 +90,7 @@ final class TaskConversation
                 $m+=['deletedAt'=>$at,'deletedBy'=>$a->name,'deletedById'=>(string)$a->id,'deletionReason'=>trim((string)($in['reason']??''))];
                 if(!empty($m['attachmentKey']))foreach($attachments as &$att)if(($att['key']??'')===$m['attachmentKey'])foreach(['deletedAt','deletedBy','deletedById','deletionReason']as$k)$att[$k]=$m[$k];unset($att);
             } else {
-                abort_if(!empty($m['attachmentKey'])||($m['kind']??'')==='media',422,'بدّل المرفق الخاطئ بحذف موثق وإرسال المرفق الصحيح.');
+                abort_if(!empty($m['attachmentKey'])||in_array($m['kind']??'',['media','link'],true),422,'بدّل الملف أو الرابط بحذف موثق ثم أرسل بديلاً.');
                 $text=trim((string)($in['text']??''));abort_if($text==='',422,'نص التصحيح مطلوب.');
                 $revs=$m['revisions']??[];abort_if(count($revs)>=50,422,'بلغت الرسالة حد المراجعات؛ أرسل تصحيحاً برسالة جديدة.');
                 $revs[]=['text'=>$m['text']??'','replacedAt'=>$at,'replacedBy'=>$a->name,'replacedById'=>(string)$a->id];

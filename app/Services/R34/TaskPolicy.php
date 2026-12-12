@@ -1,16 +1,19 @@
 <?php
 namespace App\Services\R34;
 use App\Models\User;
+use App\Support\{KeyAccountTaskFlow, PersonalTask};
 /** Guards run on ALL generic task writes, including root and bulk transactions. */
 final class TaskPolicy
 {
     public static function apply(User $actor, ?array $old, array &$new): void
     {
         $id=(string)($new['id']??'');
+        PersonalTask::guard($actor, $old, $new);
+        KeyAccountTaskFlow::guard($old, $new);
         abort_if(($new['taskServices'] ?? []) !== ($old['taskServices'] ?? [])
             && ($old !== null || !CommandContext::permits(TaskServices::CREATE_TASK_CONTEXT, $id)),
             403, 'أضف الخدمات من واجهة خدمات المهمة.');
-        if ($old === null && ($allowed = $actor->taskCreationDepartments()) !== null) {
+        if ($old === null && !PersonalTask::matches($new) && ($allowed = $actor->taskCreationDepartments()) !== null) {
             self::guardCreation($new, $allowed);
         }
         if ($old && $actor->taskScope() === 'mine' && User::departmentApp((string)$actor->department) === 'marketing') {

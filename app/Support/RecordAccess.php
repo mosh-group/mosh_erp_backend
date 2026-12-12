@@ -42,6 +42,7 @@ class RecordAccess
             if (in_array($action,['list','details'],true) && $u->allows('social','view')) return true;
         }
         if ($resource==='tasks') {
+            if ($action === 'details' && PersonalTask::ownedBy($u, $d)) return true;
             $access=self::taskDepartmentAccess($u,$d['department']??null,$action);
             return $access==='all'||($access==='mine'&&self::taskOwn($u,$d));
         }
@@ -92,6 +93,49 @@ class RecordAccess
             return ($department === $u->department || $u->manages($department)) && $u->allows($module,$action) ? 'all' : 'mine';
         }
         return $u->allows($module,$action) || $u->globalPermission('viewAllTasks') ? 'all' : 'mine';
+    }
+
+    public static function canExecuteTaskFromDetails(User $user, array $task): bool
+    {
+        $employeeId = (string) $user->employee_id;
+        return $employeeId !== '' && $employeeId === (string) ($task['assigneeId'] ?? '')
+            && !$user->must_change
+            && self::readable($user, 'tasks', $task, 'details')
+            && (PersonalTask::ownedBy($user, $task) || $user->allows(self::module('tasks', $task), 'status'));
+    }
+
+    private static function isTaskExecutionUpdate(array $before, array $after, array $changed): bool
+    {
+        if (($before['status'] ?? '') !== 'in_progress'
+            || ($before['history'] ?? []) !== ($after['history'] ?? [])
+            || ($before['auditTrail'] ?? []) !== ($after['auditTrail'] ?? [])
+            || array_diff($changed, ['employeeState', 'workChat', 'workTiming', 'returnedForRevision', 'reviewManager'])) {
+            return false;
+        }
+
+        if (in_array('workTiming', $changed, true)) {
+            return ($after['workTiming'] ?? []) === ['_command' => 'repair_missing']
+                && !array_diff($changed, ['workTiming', 'workChat']);
+        }
+        if (in_array('employeeState', $changed, true)) {
+            return match ($after['employeeState'] ?? '') {
+                'received', 'working', 'paused' => !array_diff($changed, ['employeeState', 'workChat']),
+                'submitted' => true,
+                default => false,
+            };
+        }
+
+        // A returned task is acknowledged by appending a receipt for its new cycle.
+        if (array_values($changed) !== ['workChat'] || empty($before['returnedForRevision'])
+            || !in_array($before['employeeState'] ?? '', ['received', 'paused'], true)) {
+            return false;
+        }
+        $previous = $before['workChat'] ?? [];
+        $messages = $after['workChat'] ?? [];
+        $receiptId = $messages[count($previous)]['id'] ?? null;
+        return count($messages) === count($previous) + 1
+            && array_slice($messages, 0, count($previous)) === $previous
+            && is_string($receiptId) && preg_match('~\AMR49/receive/[^/]+/[^/]+\z~', $receiptId) === 1;
     }
     public static function settingsReadable(User $u, string $key): bool {
         return $u->active && ($key === 'department-managers' || self::settings($u, $key));
@@ -213,14 +257,24 @@ class RecordAccess
         if ($resource==='tasks') {
             if ($action === 'edit' && $u->active && !$u->must_change
                 && (\App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
-                    || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id']))) return;
-            if ($action==='create') { abort_unless($u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }
-            abort_unless(self::readable($u,$resource,$d),403);
+                    || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id'])
+                    || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']))) return;
+            if ($action==='create') { abort_unless(PersonalTask::creating($u,$d)||$u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }
+            $chatCommand = $action === 'edit' && \App\Services\R34\CommandContext::permits('chat', (string) $d['id']);
+            if ($action === 'edit' && !$chatCommand && PersonalTask::ownedBy($u, $d)
+                && self::isTaskExecutionUpdate($old, $new, $changed)) return;
+            if (!self::readable($u, $resource, $d, $chatCommand ? 'details' : 'list')) {
+                abort_unless(!$chatCommand && $action === 'edit' && $old !== null
+                    && self::isTaskExecutionUpdate($old, $new, $changed)
+                    && self::canExecuteTaskFromDetails($u, $old), 403);
+            }
             if ($action==='delete') { abort_unless($u->globalPermission('deleteTasks') && $u->allows($module,'delete'),403); return; }
             $worker=['employeeState','status','workTiming','workChat','attachments','notes','completedAt','completedBy','returnedForRevision','reviewManager'];
             if (self::taskOwn($u,$d) && !array_diff($changed,$worker)) {
                 if (array_intersect($changed,['employeeState','status','workTiming','returnedForRevision'])) abort_unless($u->allows($module,'status'),403);
-                if (in_array('attachments',$changed,true)) abort_unless($u->allows($module,'attachments'),403);
+                if (in_array('attachments',$changed,true)) {
+                    abort_unless($chatCommand || $u->allows($module, 'attachments'), 403);
+                }
                 abort_if(in_array($new['status']??'',['awaiting_invoice','invoiced','no_invoice','cancelled'],true),403); return;
             }
             abort_unless($u->allows($module,'edit')||$u->manages($d['department']??''),403);

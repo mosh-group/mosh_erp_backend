@@ -23,10 +23,13 @@ final class R34WorkflowController extends Controller
         foreach ($task['workChat'] ?? [] as $message) {
             $permissions[] = ['id' => $message['id'] ?? '', 'canModify' => TaskConversation::canModerate($actor, $task, $message)];
         }
+        $canPost = TaskConversation::canPost($actor, $task);
         $canCancelDirectly = Cancellation::canCancelDirectly($actor, $task);
         return $this->ok([
             'task' => RecordAccess::document($actor, 'tasks', $task),
             'messagePermissions' => $permissions,
+            'canPost' => $canPost,
+            'canAttach' => $canPost && TaskConversation::canAttach($actor, $task),
             'canCancel' => $canCancelDirectly || (Cancellation::manager($actor, $task) && Cancellation::cancellable($task)),
             'canCancelDirectly' => $canCancelDirectly,
         ]);

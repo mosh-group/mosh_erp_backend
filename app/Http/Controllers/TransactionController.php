@@ -44,7 +44,8 @@ class TransactionController extends Controller
             foreach ($changes as $c) {
                 $data=!empty($c['deleted'])?null:$c['after'];
                 if ($data && !str_starts_with($c['resource'],'settings/')) {
-                    if (!RecordAccess::readable($r->user(),$c['resource'],$data)) {
+                    if (!RecordAccess::readable($r->user(),$c['resource'],$data)
+                        && !self::canReturnExecutionUpdate($r->user(), $c)) {
                         if ($receipt=self::followUpReceipt($r->user(),$c)) $public[]=$receipt;
                         continue;
                     }
@@ -58,13 +59,25 @@ class TransactionController extends Controller
             return $response;
         },3);
     }
+
+    private static function canReturnExecutionUpdate(User $actor, array $change): bool
+    {
+        $before = $change['before'] ?? null;
+        $after = $change['after'] ?? null;
+        return $change['resource'] === 'tasks' && $before && $after
+            && ($before['department'] ?? '') === ($after['department'] ?? '')
+            && RecordAccess::canExecuteTaskFromDetails($actor, $before)
+            && RecordAccess::canExecuteTaskFromDetails($actor, $after);
+    }
+
     private static function followUpReceipt(User $actor,array $change): ?array {
         $before=$change['before']??[];
         $after=$change['after']??[];
         if (($change['resource']??'')!=='tasks'||($after['department']??'')!=='المهمات'
             ||($after['employeeState']??'')!=='finished'||empty($after['followUpFromDepartment'])
             ||($before['department']??'')!==$after['followUpFromDepartment']
-            ||!RecordAccess::readable($actor,'tasks',$before)) return null;
+            ||(!RecordAccess::readable($actor,'tasks',$before)
+                && !RecordAccess::canExecuteTaskFromDetails($actor, $before))) return null;
         return ['resource'=>'tasks','id'=>$change['id'],'data'=>null,'outcome'=>'follow_up'];
     }
     public function undo(Request $r,string $id) {

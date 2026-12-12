@@ -42,3 +42,26 @@ Artisan::command('mosh:social-work {--once}', function () {
     catch (\Throwable $e) { $this->error('Social cycle failed; check configuration/database. Credentials are never printed.'); if($this->option('once'))return 1; }
     if($this->option('once'))break; sleep(30); } while(true); return 0;
 })->purpose('Keep Instagram + Facebook scheduling running.');
+
+Artisan::command('mosh:push-work {--once}', function () {
+    if (!\App\Models\WebPushSubscription::configured() || !class_exists(\Minishlink\WebPush\WebPush::class)) {
+        $this->error('Web Push dependencies or VAPID settings are unavailable.');
+        return 1;
+    }
+
+    $worker = app(\App\Services\WebPushWorker::class);
+    do {
+        try {
+            $sent = $worker->tick();
+            if ($sent) $this->info("Delivered {$sent} Web Push notification(s).");
+        } catch (\Throwable $e) {
+            // Exceptions from push providers can include private endpoint URLs and credentials.
+            $this->error('Web Push cycle failed. Check the database, migrations and worker configuration.');
+            if ($this->option('once')) return 1;
+        }
+        if ($this->option('once')) break;
+        sleep(5);
+    } while (true);
+
+    return 0;
+})->purpose('Deliver pending Web Push notifications for authorized browser subscriptions.');

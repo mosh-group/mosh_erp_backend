@@ -11,6 +11,9 @@ use App\Models\{Task,User};
 final class TaskExecutionClock
 {
     public const MAX_SESSION_MS = 86400000;
+    public const APPROVED_STATUSES = [
+        'completed', 'awaiting_invoice', 'invoiced', 'archived_invoiced', 'archived_no_invoice',
+    ];
 
     public static function epoch(mixed $value): ?int
     {
@@ -95,7 +98,8 @@ final class TaskExecutionClock
         if ($repair) {
             abort_unless($old&&trim((string)$actor->employee_id)!==''&&
                 (string)$actor->employee_id===(string)($old['assigneeId']??'')&&
-                $actor->allows(RecordAccess::module('tasks',$old),'status'),403,'إصلاح الجلسة للموظف المكلف بصلاحية التنفيذ فقط.');
+                (PersonalTask::ownedBy($actor, $old) || $actor->allows(RecordAccess::module('tasks',$old),'status')),
+                403,'إصلاح الجلسة للموظف المكلف بصلاحية التنفيذ فقط.');
             BusinessRules::need($prior==='working'&&$running&&!$assigned,'إصلاح التوقيت متاح للمهمة الجاري تنفيذها فقط.');
             abort_if($validStart&&$total!==null,409,'توقيت المهمة سليم بالفعل؛ حدّث البيانات دون إعادة تشغيله.');
         }
@@ -110,7 +114,8 @@ final class TaskExecutionClock
         // Preserve business metadata; all clock values below are server-owned.
         $protected=['_command','sessions','totalMs','total_ms','totalSeconds','total_seconds',
             'activeStartedAt','active_started_at','activeSession','active_session','activeWorker','activeWorkerId',
-            'receivedAt','lastReceivedAt','finishedAt','receiptEvents','historyIncomplete','unmeasuredSessions','clockVersion'];
+            'receivedAt','lastReceivedAt','finishedAt','receiptEvents','historyIncomplete','unmeasuredSessions',
+            'clockVersion','confirmedExecution','approvedExecutions'];
         $w=array_merge($before,array_diff_key($candidate,array_flip($protected)));
         unset($w['_command']);
         $w['sessions']=is_array($before['sessions']??null)?$before['sessions']:[];
@@ -167,9 +172,87 @@ final class TaskExecutionClock
             $w['receiptEvents']=is_array($before['receiptEvents']??null)?$before['receiptEvents']:[];
             $w['receiptEvents'][]=['id'=>$receiptId??'received-'.$d['id'].'-'.$ms,'at'=>$ms,'workerId'=>(string)($d['assigneeId']??'')];
         }
-        if ($state==='submitted'&&$prior!=='submitted') $w['finishedAt']=$ms;
+        if ($assigned && !in_array($state, ['submitted', 'finished'], true)) {
+            unset($w['confirmedExecution']);
+        }
+        if ($state === 'submitted' && $prior !== 'submitted') {
+            $w['finishedAt'] = $ms;
+            $w['confirmedExecution'] = self::executionSnapshot($old, $ms);
+        } elseif ($state === 'finished' && $prior === 'submitted' && empty($w['confirmedExecution'])) {
+            // Older submitted tasks can still change department when approved.
+            $w['confirmedExecution'] = self::executionSnapshot($old, self::epoch($before['finishedAt'] ?? null));
+        }
         // Drop competing aliases after canonicalization; the audit log retains the original row.
         foreach (['active_started_at','activeSession','active_session','total_ms','totalSeconds','total_seconds'] as $key) unset($w[$key]);
         $w['clockVersion']='server-r7';$d['workTiming']=$w;
+    }
+
+    private static function executionSnapshot(array $task, ?int $completedAt): array
+    {
+        return [
+            'employeeId' => (string) ($task['assigneeId'] ?? ''),
+            'employeeName' => (string) ($task['assignee'] ?? ''),
+            'department' => (string) ($task['department'] ?? ''),
+            'title' => (string) ($task['title'] ?? ''),
+            'customer' => (string) ($task['customer'] ?? ''),
+            'taskNo' => (string) (($task['taskNo'] ?? '') ?: ($task['number'] ?? '')),
+            'completedAt' => $completedAt,
+        ];
+    }
+
+    public static function approvedExecution(array $task): bool
+    {
+        if (!empty($task['returnedForRevision'])) return false;
+        $status = $task['status'] ?? '';
+        $state = $task['employeeState'] ?? '';
+
+        return ($status === 'in_progress' && $state === 'finished')
+            || (in_array($status, self::APPROVED_STATUSES, true) && in_array($state, ['', 'finished'], true));
+    }
+
+    public static function recordApprovedExecution(?array $before, array &$after): void
+    {
+        if (!$before) return;
+        $wasApproved = self::approvedExecution($before);
+        $isApproved = self::approvedExecution($after);
+        if (!$wasApproved && !$isApproved) return;
+
+        // A legacy approved phase is still available in the previous record when
+        // the next assignment resets the current execution fields.
+        $snapshot = self::completedSnapshot($wasApproved ? $before : $after);
+        $employeeId = $snapshot['employeeId'] ?? '';
+        if ($employeeId === '') return;
+        $records = $after['workTiming']['approvedExecutions'] ?? [];
+        if (!is_array($records)) $records = [];
+        if ($wasApproved && in_array($employeeId, array_column($records, 'employeeId'), true)) return;
+
+        $records = array_values(array_filter($records, fn ($row) => !empty($row['employeeId']) && $row['employeeId'] !== $employeeId));
+        $records[] = $snapshot;
+        $after['workTiming']['approvedExecutions'] = $records;
+    }
+
+    public static function completedSnapshot(array $task): array
+    {
+        $timing = is_array($task['workTiming'] ?? null) ? $task['workTiming'] : [];
+        $snapshot = $timing['confirmedExecution'] ?? null;
+        if (is_array($snapshot) && ($timing['clockVersion'] ?? '') === 'server-r7') return $snapshot;
+
+        $finishedAt = self::epoch($timing['finishedAt'] ?? null);
+        $snapshot = self::executionSnapshot($task, $finishedAt ?? self::epoch($task['completedAt'] ?? $task['closedAt'] ?? null));
+        $snapshot['employeeId'] = (string) (array_key_exists('assigneeId', $task) ? $task['assigneeId'] : ($task['employeeId'] ?? ''));
+        $snapshot['department'] = ($task['followUpFromDepartment'] ?? '') ?: (($task['closedFromDepartment'] ?? '') ?: $snapshot['department']);
+
+        if ($finishedAt !== null && ($timing['clockVersion'] ?? '') === 'server-r7' && is_array($timing['sessions'] ?? null)) {
+            foreach ($timing['sessions'] as $session) {
+                if (is_array($session) && ($session['reason'] ?? '') === 'submitted' && !empty($session['workerId'])
+                    && self::epoch($session['endAt'] ?? null) === $finishedAt) {
+                    $snapshot['employeeId'] = (string) $session['workerId'];
+                    $snapshot['employeeName'] = (string) ($session['worker'] ?? '');
+                    break;
+                }
+            }
+        }
+
+        return $snapshot;
     }
 }

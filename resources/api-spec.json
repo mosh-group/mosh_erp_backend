@@ -293,6 +293,8 @@
         "salesOrderId",
         "salesOrderNo",
         "origin",
+        "personalTaskKind",
+        "keyAccountFlow",
         "customer",
         "customerId",
         "title",

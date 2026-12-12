@@ -1,6 +1,6 @@
 <?php
 namespace App\Http\Controllers;
-use App\Support\{Records,RecordAccess,TaskReadQuery};
+use App\Support\{PersonalTask,Records,RecordAccess,TaskReadQuery};
 use App\Models\Setting;
 use App\Services\R34\TaskServices;
 use Illuminate\Http\Request;
@@ -107,6 +107,21 @@ class ResourceController extends Controller
 
     public function ownTasks(Request $r) {
         return Setting::readOnlySnapshot(fn() => $this->ok(TaskReadQuery::forDatabase()->mine($r->user()))
+            ->header('Cache-Control', 'private, no-store'));
+    }
+    public function createOwnTask(Request $r) {
+        $input = $r->validate([
+            'title' => 'required|string|max:500',
+            'description' => 'nullable|string|max:20000',
+            'dueDate' => 'nullable|date_format:Y-m-d',
+            'personalTaskKind' => 'sometimes|required|in:general,'.PersonalTask::PUBLISHING,
+            'requestId' => 'required|string',
+        ]);
+        return $this->ok(PersonalTask::create($r->user(), $input), 201)->header('Cache-Control', 'private, no-store');
+    }
+    public function completedOwnTasks(Request $r) {
+        abort_unless($r->user()->globalPermission('personalTaskCompleted'), 403, 'لا تملك صلاحية عرض مهامك المنجزة.');
+        return Setting::readOnlySnapshot(fn() => $this->ok(TaskReadQuery::forDatabase()->completedMine($r->user()))
             ->header('Cache-Control', 'private, no-store'));
     }
     public function taskFamily(Request $r, string $id) {

@@ -1,7 +1,7 @@
 <?php
 namespace App\Support;
 
-use App\Models\{Announcement, AdminDecision, Setting, SupportRequest, Task, User};
+use App\Models\{Announcement, AdminDecision, Customer, Setting, SupportRequest, Task, User};
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\{DB, Validator};
 use Illuminate\Support\Str;
@@ -13,6 +13,7 @@ final class R19Notifications
 {
     private const CIRCULAR_PREFIX = 'r19-administrative-circular:';
     private const ROUTINE_TASK_NOTICE_SOURCE = 'task-transaction-v1';
+    public const CLIENT_APPROVAL_REMINDER = 'key-account-client-approval';
 
     public static function publishCircular(User $actor, array $input): array
     {
@@ -475,6 +476,9 @@ final class R19Notifications
     private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null): bool
     {
         if (!$user->active) return false;
+        if (($notice['type'] ?? '') === self::CLIENT_APPROVAL_REMINDER) {
+            return self::addressed($user, $notice) && KeyAccountTaskFlow::employee($user) !== null;
+        }
         if (($notice['type'] ?? '') === 'task') {
             $taskId = (string) ($notice['taskId'] ?? '');
             $task = $taskSnapshots === null ? Task::find($taskId) : $taskSnapshots->get($taskId);
@@ -546,7 +550,36 @@ final class R19Notifications
             $items[$id] = array_merge($existing, $notice);
             if (!empty($existing['readAt'])) $items[$id]['readAt'] = $existing['readAt'];
         }
-        return ['items' => $items];
+        return ['items' => self::withClientApprovalReminder($user, $items)];
+    }
+
+    private static function withClientApprovalReminder(User $user, array $items): array
+    {
+        $previous = null;
+        foreach ($items as $id => $notice) {
+            if (($notice['type'] ?? '') !== self::CLIENT_APPROVAL_REMINDER) continue;
+            unset($items[$id]);
+            if ($previous === null || ($notice['createdAt'] ?? '') > $previous['createdAt']) $previous = $notice;
+        }
+
+        $pending = KeyAccountTaskFlow::pending($user);
+        $now = now();
+        $hour = 3600000;
+        if (!$pending['count'] || $now->getTimestampMs() - $pending['oldest'] < $hour) return $items;
+
+        $previousAt = TaskExecutionClock::epoch($previous['createdAt'] ?? null);
+        $notice = $previousAt !== null && $now->getTimestampMs() - $previousAt < $hour ? $previous : [
+            'id' => self::id(self::CLIENT_APPROVAL_REMINDER.':'.$user->id.':'.$now->getTimestamp()),
+            'type' => self::CLIENT_APPROVAL_REMINDER,
+            'title' => 'مهام بانتظار موافقة العميل',
+            'recipientIds' => [(string) $user->id],
+            'source' => 'متابعة موافقات العملاء', 'sourceId' => '', 'taskId' => '',
+            'createdAt' => $now->toIso8601String(),
+        ];
+        $notice['details'] = ['pendingCount' => $pending['count']];
+        $notice['body'] = 'عدد المهام بانتظار موافقة العميل '.$pending['count'].'.';
+        $items[$notice['id']] = $notice;
+        return $items;
     }
 
     private static function project(User $user, array $box): array
@@ -560,13 +593,28 @@ final class R19Notifications
         }
         $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots));
         $items = array_values($stored + self::activeCirculars($user));
-        foreach ($items as &$item) {
+        $unnamed = [];
+        foreach ($items as $index => &$item) {
+            if ($item['type'] === 'task' && ($task = $taskSnapshots->get($item['taskId']))) {
+                $data = $task->data;
+                $item['customerId'] = (string) ($task->customer_id ?: ($data['customerId'] ?? ''));
+                $item['customer'] = trim((string) ($data['customer'] ?? ''));
+                $item['taskNumber'] = (string) (($data['taskNo'] ?? '') ?: (($data['number'] ?? '') ?: $task->id));
+                if ($item['customer'] === '' && $item['customerId'] !== '') $unnamed[$index] = $item['customerId'];
+            }
             if ($item['type'] === 'administrative-circular') {
                 $item['recipientIds'] = [self::owner($user)];
                 $item += ['displaySeconds' => null, 'repeatOnRefresh' => false];
             }
         }
         unset($item);
+        $customerNames = [];
+        foreach (array_chunk(array_values(array_unique($unnamed)), 400) as $batch) {
+            foreach (Customer::whereKey($batch)->get(['id', 'data']) as $customer) {
+                $customerNames[$customer->id] = trim((string) ($customer->data['name'] ?? ''));
+            }
+        }
+        foreach ($unnamed as $index => $customerId) $items[$index]['customer'] = $customerNames[$customerId] ?? '';
         usort($items, fn($a, $b) => strcmp($b['createdAt'] ?? '', $a['createdAt'] ?? '') ?: strcmp($b['id'], $a['id']));
         return ['items' => $items, '_version' => $box['_version'] ?? 0,
             'unread' => count(array_filter($items, fn($item) => empty($item['readAt']))),

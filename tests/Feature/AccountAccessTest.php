@@ -55,6 +55,44 @@ final class AccountAccessTest extends TestCase
         ]);
     }
 
+    public function test_personal_task_permissions_default_for_publishers_and_can_be_changed_independently(): void
+    {
+        $firas = $this->createAccount('FIRAS', 'السوشال ميديا');
+        $sharif = $this->createAccount('SHARIF', 'السوشال ميديا');
+        $other = $this->createAccount('SOCIAL', 'السوشال ميديا');
+        $root = $this->createAccount('ROOT', 'الإدارة', 'app_programmer', ['is_root' => true]);
+        config([
+            'mosh.publishing_calendar_accounts' => [$firas->id => $firas->employee_id],
+            'mosh.personal_publishing_accounts' => [$firas->id => $firas->employee_id, $sharif->id => $sharif->employee_id],
+        ]);
+
+        foreach ([$firas, $sharif, $other] as $account) {
+            $this->signInAs($account);
+            $publisher = $account->id !== $other->id;
+            $this->getJson('/api/auth/me')->assertOk()
+                ->assertJsonPath('data.canAccessPublishingCalendar', $account->id === $firas->id)
+                ->assertJsonPath('data.personalTaskCreate', $publisher)
+                ->assertJsonPath('data.personalTaskCompleted', $publisher)
+                ->assertJsonPath('data.canPublishPersonalTask', $publisher)
+                ->assertJsonPath('data.effectivePermissions.globals.personalTaskCreate', $publisher)
+                ->assertJsonPath('data.effectivePermissions.globals.personalTaskCompleted', $publisher);
+        }
+
+        $this->signInAs($root);
+        foreach ([[$firas, false, true], [$other, true, false]] as [$account, $create, $completed]) {
+            $this->putJson('/api/users/'.$account->id.'/permissions', [
+                '_version' => $account->version,
+                'globalOverrides' => ['personalTaskCreate' => $create, 'personalTaskCompleted' => $completed],
+                'moduleOverrides' => [],
+            ])->assertOk()->assertJsonPath('data.personalTaskCreate', $create)
+                ->assertJsonPath('data.personalTaskCompleted', $completed);
+        }
+
+        $this->signInAs($other);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.personalTaskCreate', true)
+            ->assertJsonPath('data.personalTaskCompleted', false)->assertJsonPath('data.canPublishPersonalTask', false);
+    }
+
     public function test_account_manager_only_lists_accounts_in_own_department_including_bootstrap(): void
     {
         $manager = $this->createAccount('SCOPED', 'التصميم', 'role_manager', [
@@ -112,6 +150,59 @@ final class AccountAccessTest extends TestCase
             ->assertOk()->assertJsonPath('data.mustChange', true);
         $this->assertTrue(Hash::check($changePassword['password'], $local->fresh()->password));
         $this->assertSame(2, $local->fresh()->auth_version);
+    }
+
+    public function test_hr_directory_lists_company_accounts_without_widening_edit_access(): void
+    {
+        $hr = $this->createAccount('HR_DIRECTORY', 'الموارد البشرية', 'role_manager', [
+            'data' => ['globalOverrides' => ['manageUsers' => true]],
+        ]);
+        config([
+            'hr_leave.manager_user_id' => $hr->id,
+            'hr_leave.manager_employee_id' => $hr->employee_id,
+        ]);
+        $otherHr = $this->createAccount('OTHER_HR', 'الموارد البشرية', 'role_manager', [
+            'data' => ['globalOverrides' => ['manageUsers' => true]],
+        ]);
+        $local = $this->createAccount('HR_LOCAL', 'الموارد البشرية');
+        $outside = $this->createAccount('DIRECTORY_SALES', 'المبيعات', attributes: [
+            'active' => false,
+            'data' => ['globalOverrides' => ['viewArchive' => true], 'moduleOverrides' => ['sales' => ['view' => true]]],
+        ]);
+        $root = $this->createAccount('DIRECTORY_PRIMARY', 'الإدارة', 'app_programmer', ['is_root' => true]);
+
+        $this->signInAs($hr);
+        $first = $this->getJson('/api/users?perPage=3')->assertOk()->assertJsonPath('meta.lastPage', 2);
+        $second = $this->getJson('/api/users?perPage=3&page=2')->assertOk();
+        $listed = array_column([...$first->json('data'), ...$second->json('data')], null, 'id');
+        $this->assertEqualsCanonicalizing([$hr->id, $otherHr->id, $local->id, $outside->id, $root->id], array_keys($listed));
+        $this->assertSame([
+            'edit' => true, 'permissions' => false, 'toggle' => true, 'delete' => true,
+        ], $listed[$local->id]['accountActions']);
+        foreach ([$outside, $root] as $account) {
+            $row = $listed[$account->id];
+            $this->assertFalse($row['accountActions']['edit']);
+            $this->assertFalse($row['accountActions']['permissions']);
+            $this->assertFalse($row['accountActions']['toggle']);
+            $this->assertFalse($row['accountActions']['delete']);
+            foreach (['password', '_version', 'globalOverrides', 'moduleOverrides'] as $private) {
+                $this->assertArrayNotHasKey($private, $row);
+            }
+            $this->getJson('/api/users/'.$account->id)->assertNotFound();
+            $this->patchJson('/api/users/'.$account->id, ['_version' => 1, 'name' => 'Changed'])->assertForbidden();
+        }
+        $this->assertFalse($listed[$outside->id]['active']);
+        $this->assertTrue($listed[$root->id]['isRoot']);
+        $bootstrap = $this->getJson('/api/bootstrap?section=dashboard&tasks=omit')->assertOk()
+            ->assertJsonPath('data.user.canViewCompanyAccountDirectory', true)->json('data.users');
+        $departmentIds = [$hr->id, $otherHr->id, $local->id];
+        $this->assertEqualsCanonicalizing($departmentIds, array_column($bootstrap, 'id'));
+
+        $this->signInAs($otherHr);
+        $scoped = $this->getJson('/api/users')->assertOk()->json('data');
+        $this->assertEqualsCanonicalizing($departmentIds, array_column($scoped, 'id'));
+        $this->getJson('/api/bootstrap?section=dashboard&tasks=omit')->assertOk()
+            ->assertJsonPath('data.user.canViewCompanyAccountDirectory', false);
     }
 
     public function test_company_wide_account_manager_keeps_cross_department_access_and_root_stays_protected(): void

@@ -1,6 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,Employee,Role,Setting,AuditEvent};
+use App\Models\WebPushSubscription;
 use App\Support\Audit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{Auth,DB,Hash,Validator};
@@ -14,7 +15,7 @@ class AuthController extends Controller
         $account = $authenticated ? $r->user() : null;
 
         return $this->ok(['setupRequired'=>!User::exists(),'setupAllowed'=>(bool)config('mosh.allow_setup'),
-            'authenticated'=>$authenticated,'csrfToken'=>csrf_token(),
+            'authenticated'=>$authenticated,'accountId'=>$account?->id,'csrfToken'=>csrf_token(),
             'welcomeAccountId'=>$account && empty($account->data['welcomeAcknowledgedAt']) ? $account->id : null,
         ])->header('Cache-Control', 'private, no-store');
     }
@@ -67,11 +68,13 @@ class AuthController extends Controller
         return $this->ok(['user'=>$u->document(),'csrfToken'=>csrf_token()]);
     }
     private function session(Request $r, User $u): void {
+        WebPushSubscription::revokeSession($r->session());
         Auth::login($u); $r->session()->regenerate();
         $r->session()->put(['auth_version'=>$u->auth_version,'last_activity'=>time()]);
     }
     public function logout(Request $r) {
         Audit::record($r->user(),'security','users',$r->user()->id,'logout');
+        WebPushSubscription::revokeSession($r->session());
         Auth::logout(); $r->session()->invalidate(); $r->session()->regenerateToken();
         return $this->ok(['csrfToken'=>csrf_token()]);
     }
