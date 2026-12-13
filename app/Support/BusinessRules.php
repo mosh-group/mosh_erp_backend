@@ -211,6 +211,19 @@ class BusinessRules
         if ($administrativeTakeover) {
             unset($d['approvalRoute'], $d['approvalIndex'], $d['reviewState'], $d['managerFinalPending']);
         }
+        $executiveReview = $old && PurchaseExecutiveReview::isPending($old);
+        if ($executiveReview && PurchaseExecutiveReview::isApproval($old, $d)) {
+            $d['reviewManager'] = '';
+            $d['returnedForRevision'] = false;
+            if ($d['status'] === 'awaiting_invoice') {
+                $d['closedFromDepartment'] = $old['department'];
+                $d['closedAt'] = now()->toIso8601String();
+                $d['closedBy'] = $a->name;
+            } else {
+                $d['completedAt'] = now()->toIso8601String();
+                $d['completedBy'] = $a->name;
+            }
+        }
         if ($id=$d['assigneeId']??'') {
             $p=Employee::find($id); self::need((bool)$p,'الموظف غير موجود.');
             if (!$old||($old['assigneeId']??'')!==$id) self::need(($p->data['active']??true)!==false&&($p->data['employmentStatus']??'active')==='active','الموظف غير متاح للتكليف.');
@@ -232,14 +245,17 @@ class BusinessRules
         if (!$old) self::need($state==='new','المهمة الجديدة تبدأ قبل الاستلام.');
         $cancellationCommand = \App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
             || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id']);
+        $reviewAuthorized = fn () => $executiveReview
+            ? PurchaseExecutiveReview::canReview($a, $old)
+            : ($a->allows(RecordAccess::module('tasks', $old), 'approve') || $a->manages($old['department'] ?? ''));
         if ($old&&$state!==$prior&&!$cancellationCommand) {
             $reassigned=($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
             if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign')
                 || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']),403);
-            elseif ($prior==='submitted'&&$state==='paused'&&!empty($d['returnedForRevision'])) {abort_unless($a->allows(RecordAccess::module('tasks',$old),'approve')||$a->manages($old['department']??''),403);self::need(($d['assigneeId']??'')===($old['assigneeId']??''),'أعد العمل إلى الموظف المكلف نفسه.');}
+            elseif ($prior==='submitted'&&$state==='paused'&&!empty($d['returnedForRevision'])) {abort_unless($reviewAuthorized(),403);self::need(($d['assigneeId']??'')===($old['assigneeId']??''),'أعد العمل إلى الموظف المكلف نفسه.');}
             elseif ($state==='finished') {
-                abort_unless($a->allows(RecordAccess::module('tasks',$old),'approve')||$a->manages($old['department']??''),403);
+                abort_unless($reviewAuthorized(),403);
                 self::need($prior==='submitted'||!empty($old['sharedDistributionRoot'])||!empty($old['sharedTeamContainer']),'سلّم المهمة للمراجعة أولاً.');
             } else {
                 abort_unless((string)$a->employee_id===(string)($old['assigneeId']??'')
@@ -262,7 +278,8 @@ class BusinessRules
             $finishedOwnPublication = $justSubmitted && ($old['personalTaskKind'] ?? '') === PersonalTask::PUBLISHING
                 && PersonalTask::ownedBy($a, $old) && User::departmentApp($department) === 'social'
                 && PersonalTask::canPublish($a);
-            $managerFinishedOwnTask = $justSubmitted && $managerId !== '' && $managerId === (string)$a->employee_id
+            $managerFinishedOwnTask = $justSubmitted && !PurchaseExecutiveReview::isRouted($d)
+                && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')
                 && ($old['parentTaskId'] ?? '') === ($d['parentTaskId'] ?? '')
                 && $a->manages($department)
@@ -286,6 +303,8 @@ class BusinessRules
                 if (!$isChild && !PersonalTask::matches($old) && self::taskNeedsFollowUp($old)) {
                     self::moveTaskToFollowUp($a, $old, $d);
                 }
+            } elseif (PurchaseExecutiveReview::isRouted($d)) {
+                $d['reviewManager'] = PurchaseExecutiveReview::name();
             } else {
                 $p=Employee::find($d['assigneeId']??'');$manager=Employee::find($managerId);
                 $d['reviewManager']=$manager?->data['name']??(($p?->data['department']??'')===($d['department']??'')?($p?->data['directManager']??''):'');
@@ -303,8 +322,7 @@ class BusinessRules
         if ($old && ($d['status']??'')!==($old['status']??'')) {
             if ($d['status']==='awaiting_invoice'&&(!empty($old['sharedDistributionRoot'])||Task::where('parent_id',(string)$d['id'])->count() >= 2)) abort_unless($a->allows('accounting','approve'),403);
             if (in_array($d['status'],['awaiting_invoice','completed'],true)) {
-                abort_unless($finishedOwnPublication || $a->root() || $a->manages($old['department'] ?? '')
-                    || $a->allows(RecordAccess::module('tasks', $old), 'approve'), 403);
+                abort_unless($finishedOwnPublication || $a->root() || $reviewAuthorized(), 403);
                 // Child completion is checked after the atomic batch, independent of operation order.
             }
             if ($d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)

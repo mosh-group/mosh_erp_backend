@@ -66,8 +66,11 @@ class TransactionController extends Controller
         $after = $change['after'] ?? null;
         return $change['resource'] === 'tasks' && $before && $after
             && ($before['department'] ?? '') === ($after['department'] ?? '')
-            && RecordAccess::canExecuteTaskFromDetails($actor, $before)
-            && RecordAccess::canExecuteTaskFromDetails($actor, $after);
+            && ((RecordAccess::canExecuteTaskFromDetails($actor, $before)
+                && RecordAccess::canExecuteTaskFromDetails($actor, $after))
+                || (\App\Support\PurchaseExecutiveReview::canReview($actor, $before)
+                    && (\App\Support\PurchaseExecutiveReview::isReturn($after)
+                        || \App\Support\PurchaseExecutiveReview::isApproval($before, $after))));
     }
 
     private static function followUpReceipt(User $actor,array $change): ?array {

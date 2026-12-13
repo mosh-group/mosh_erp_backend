@@ -42,6 +42,7 @@ class RecordAccess
             if (in_array($action,['list','details'],true) && $u->allows('social','view')) return true;
         }
         if ($resource==='tasks') {
+            if (in_array($action, ['list', 'details'], true) && PurchaseExecutiveReview::canReview($u, $d)) return true;
             if ($action === 'details' && PersonalTask::ownedBy($u, $d)) return true;
             $access=self::taskDepartmentAccess($u,$d['department']??null,$action);
             return $access==='all'||($access==='mine'&&self::taskOwn($u,$d));
@@ -169,6 +170,15 @@ class RecordAccess
         return $d;
     }
     public static function taskDocuments(User $u, array $documents): array {
+        $executive = null;
+        foreach ($documents as &$document) {
+            if (!PurchaseExecutiveReview::isPending($document)) continue;
+            $executive ??= PurchaseExecutiveReview::name();
+            $document['purchaseExecutiveReview'] = true;
+            $document['reviewExecutive'] = $document['reviewManager'] = $executive;
+            $document['canReviewPurchaseTask'] = PurchaseExecutiveReview::canReview($u, $document);
+        }
+        unset($document);
         if (!$u->allows('sales','view') || !$u->allows('sales','details')) {
             foreach ($documents as &$document) {
                 if (isset($document['taskServices'])) {
@@ -260,7 +270,15 @@ class RecordAccess
                     || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']))) return;
             if ($action==='create') { abort_unless(PersonalTask::creating($u,$d)||$u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }
+            if ($old && PurchaseExecutiveReview::isPending($old) &&
+                ($action === 'delete' || PurchaseExecutiveReview::changesReview($old, $new))) {
+                abort_unless($action === 'edit' && PurchaseExecutiveReview::canWriteDecision($u, $old, $new, $changed), 403,
+                    'قرار مراجعة هذه المهمة من اختصاص المدير التنفيذي.');
+                return;
+            }
             $chatCommand = $action === 'edit' && \App\Services\R34\CommandContext::permits('chat', (string) $d['id']);
+            if ($old && PurchaseExecutiveReview::canReview($u, $old) && !$chatCommand
+                && self::taskDepartmentAccess($u, $d['department'] ?? null) !== 'all') abort(403);
             if ($action === 'edit' && !$chatCommand && PersonalTask::ownedBy($u, $d)
                 && self::isTaskExecutionUpdate($old, $new, $changed)) return;
             if (!self::readable($u, $resource, $d, $chatCommand ? 'details' : 'list')) {

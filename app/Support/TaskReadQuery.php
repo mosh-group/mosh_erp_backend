@@ -48,7 +48,21 @@ final class TaskReadQuery
         if (!empty($filters['to'])) $query->whereRaw("$date <= ?", [$filters['to']]);
 
         if (!$user->active) return $query->whereRaw('1 = 0');
-        $this->restrictAccess($query, $user, $department);
+        if (PurchaseExecutiveReview::isReviewer($user)) {
+            $ordinary = clone $query;
+            $this->restrictAccess($ordinary, $user, $department);
+            $query->where(function (Builder $allowed) use ($ordinary, $department, $status) {
+                $allowed->whereIn('tasks.id', $ordinary->select('tasks.id'))
+                    ->orWhere(function (Builder $pending) use ($department, $status) {
+                        $pending->whereRaw($this->binary($department).' = ?', [PurchaseExecutiveReview::DEPARTMENT])
+                            ->whereRaw($this->binary($this->scalar('assigneeId')).' = ?', [PurchaseExecutiveReview::ASSIGNEE_ID])
+                            ->whereRaw("$status = ?", ['in_progress'])
+                            ->whereRaw($this->scalar('employeeState').' = ?', ['submitted']);
+                    });
+            });
+        } else {
+            $this->restrictAccess($query, $user, $department);
+        }
 
         if (!empty($filters['q'])) {
             $text = $this->mysql ? 'CAST(data AS CHAR CHARACTER SET utf8mb4)' : 'CAST(data AS TEXT)';

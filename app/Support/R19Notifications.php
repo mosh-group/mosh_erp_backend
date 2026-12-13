@@ -251,6 +251,9 @@ final class R19Notifications
     }
     private static function canReviewTask(User $user, array $task, array $managed): bool
     {
+        if (PurchaseExecutiveReview::isRouted($task)) {
+            return PurchaseExecutiveReview::isPending($task) && PurchaseExecutiveReview::isReviewer($user);
+        }
         $module = RecordAccess::module('tasks', $task);
         return empty($task['deletedAt']) && ($task['status'] ?? '') === 'in_progress'
             && ($task['employeeState'] ?? '') === 'submitted'
@@ -376,7 +379,15 @@ final class R19Notifications
                 $result[$notice['id']] = $notice;
             }
         }
-        if ($managed) foreach (Task::whereIn('department', $managed)->where('status', 'in_progress')->where('data->employeeState', 'submitted')->get() as $task) {
+        $executiveReview = PurchaseExecutiveReview::isReviewer($user);
+        $reviewTasks = Task::where('status', 'in_progress')->where('data->employeeState', 'submitted')
+            ->where(function ($query) use ($managed, $executiveReview) {
+                $query->whereIn('department', $managed);
+                if ($executiveReview) $query->orWhere(fn ($pending) =>
+                    $pending->where('department', PurchaseExecutiveReview::DEPARTMENT)
+                        ->where('data->assigneeId', PurchaseExecutiveReview::ASSIGNEE_ID));
+            });
+        if ($managed || $executiveReview) foreach ($reviewTasks->get() as $task) {
             $d = $task->document();
             if (!self::canReviewTask($user, $d, $managed)) continue;
             $id = self::reviewNoticeId($user, $d);

@@ -19,10 +19,10 @@ final class R19HrWorkflow
             ['dailyHours' => 8, 'makeUpDeficitFirst' => true]);
     }
 
-    public static function snapshot(User $actor, string $date, string $month): array
+    public static function snapshot(User $actor, string $date, string $month, ?array $period = null): array
     {
-        return DB::transaction(function () use ($actor, $date, $month) {
-            $policy = self::policy(); $people = []; $attendance = []; $monthly = [];
+        return DB::transaction(function () use ($actor, $date, $month, $period) {
+            $policy = self::policy(); $people = []; $attendance = []; $monthly = []; $periodRows = [];
             $decisions = R19Store::prefixed(self::OVERTIME_PREFIX);
             $byId = array_column($decisions, null, 'id'); $visibleIds = [];
             $today = now()->timezone(config('app.timezone', 'Asia/Damascus'))->format('Y-m-d');
@@ -56,6 +56,16 @@ final class R19HrWorkflow
                 ksort($dates); $days = [];
                 foreach (array_keys($dates) as $day) if ($row = $calculate($day)) $days[] = $row;
                 $monthly[] = R19Attendance::monthly($person, $month, $days, $policy, $today);
+                if ($period !== null) {
+                    $recorded = array_filter($days, fn($row) => $row['attendanceSources'] &&
+                        $row['date'] >= $period['from'] && $row['date'] <= $period['to']);
+                    if ($recorded) {
+                        $sum = fn($key) => array_sum(array_column($recorded, $key));
+                        $periodRows[] = ['employeeId' => $eid, 'name' => $person['name'], 'department' => $person['department'],
+                            'recordDays' => count($recorded), 'basic' => $sum('basic'), 'raw' => $sum('extra'),
+                            'managerApproved' => $sum('managerApproved'), 'finalApproved' => $sum('finalApproved')];
+                    }
+                }
             }
             $disciplinary = [];
             foreach (R19Store::prefixed(self::DISCIPLINARY_PREFIX) as $row) if (R19HrAccess::discipline($actor, $row)) $disciplinary[] = self::projectDisciplinary($actor, $row);
@@ -64,7 +74,8 @@ final class R19HrWorkflow
                 'employees' => $people, 'disciplinary' => $disciplinary, 'attendance' => $attendance,
                 'overtime' => array_values(array_filter($decisions, fn($r) => in_array($r['employeeId'] ?? '', $visibleIds, true))),
                 'monthly' => $monthly, 'policy' => $policy, 'date' => $date, 'month' => $month,
-                'timeZone' => $zone, 'asOf' => $asOf, 'revision' => DB::table('app_locks')->where('id', 'business')->value('revision')];
+                'timeZone' => $zone, 'asOf' => $asOf, 'revision' => DB::table('app_locks')->where('id', 'business')->value('revision')]
+                + ($period === null ? [] : ['attendancePeriod' => $period + ['rows' => $periodRows]]);
         });
     }
 

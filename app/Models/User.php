@@ -154,7 +154,8 @@ class User extends LaravelUser implements Authenticatable
         $globals=['communicationOversight','connectFacebook','publishFacebookDirect','scheduleFacebookDirect','approveFacebookPosts','viewFacebookInsights','viewITSecrets','manageITAccounts','connectInstagram','scheduleInstagramDirect','publishInstagramDirect','approveInstagramPosts','viewInstagramInsights','systemCustomization','appearanceSettings','manageUsers','managePermissions','viewPasswords','auditLog','publishAdministrativeCirculars','createTasks','createCustomers','editCustomers','notifications','viewAllTasks','editCoreTaskData','deleteTasks','viewArchive','zktecoStatus','zktecoSyncActivity','zktecoUnmapped','zktecoRetry','zktecoReconciliation','zktecoErrors','zktecoDeviceDetails','zktecoRawAudit','zktecoMappings','zktecoMappingActions','manageOfficialStationery','approveOfficialSeal'];
         $globals = array_merge($globals, self::PERSONAL_TASK_PERMISSIONS);
         $permissions=[];foreach ($modules as $module) foreach ($actions as $action) $permissions[$module][$action]=$this->allows($module,$action);
-        return ['role'=>$this->role?->document(),'effectivePermissions'=>['modules'=>$permissions,'globals'=>array_combine($globals,array_map(fn($key)=>$key==='createCustomers'?$this->customerPermission('create'):($key==='editCustomers'?$this->customerPermission('edit'):$this->globalPermission($key)),$globals))],'effectiveTaskScope'=>$this->taskScope()];
+        return ['role'=>$this->role?->document(),'effectivePermissions'=>['modules'=>$permissions,'globals'=>array_combine($globals,array_map(fn($key)=>$key==='createCustomers'?$this->customerPermission('create'):($key==='editCustomers'?$this->customerPermission('edit'):$this->globalPermission($key)),$globals))],'effectiveTaskScope'=>$this->taskScope()]
+            + \App\Support\PurchaseExecutiveReview::permissions($this);
     }
     public function document(): array
     {
@@ -177,6 +178,6 @@ class User extends LaravelUser implements Authenticatable
             'personalTaskCompleted'=>$this->globalPermission('personalTaskCompleted'),
             'canPublishPersonalTask'=>\App\Support\PersonalTask::canPublish($this),
             'lastLogin'=>$this->last_login?->toIso8601String()??'','createdAt'=>$this->created_at?->toIso8601String(),
-            '_version'=>$this->version]);
+            '_version'=>$this->version], \App\Support\PurchaseExecutiveReview::permissions($this));
     }
 }
