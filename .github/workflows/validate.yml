@@ -1,0 +1,61 @@
+name: Source checks
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-source:
+    name: Backend syntax and Composer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, fileinfo, mbstring, pdo_sqlite, sqlite3, dom, xml, xmlwriter
+          coverage: none
+          tools: composer:v2
+      - name: Check tracked source without booting Laravel
+        run: python3 scripts/ci/check-backend.py
+
+  backend-smoke:
+    name: Backend session and access smoke tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, fileinfo, mbstring, pdo_sqlite, sqlite3, dom, xml, xmlwriter
+          coverage: none
+          tools: composer:v2
+      - name: Install locked test dependencies in the disposable checkout
+        env:
+          APP_ENV: testing
+        run: |
+          rm -rf vendor
+          composer install --no-interaction --prefer-dist --no-progress --no-scripts --no-plugins
+          mkdir -p bootstrap/cache storage/framework/cache storage/framework/sessions storage/framework/views storage/logs resources/views database/factories
+      - name: Test synthetic access, sessions, push and bridge contracts
+        run: python3 scripts/ci/check-security-smoke.py
+
+# These are source checks, not a complete business/security test suite.
+# The existing application test suite has 18 documented baseline failures.

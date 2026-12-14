@@ -1,0 +1,47 @@
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-backend
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/validate.yml
+  deploy:
+    name: Deploy backend
+    needs: checks
+    if: github.ref == 'refs/heads/main' && vars.VPS_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, curl, dom, fileinfo, mbstring, openssl, pdo_mysql, xml, xmlwriter, zip
+          coverage: none
+          tools: composer:v2
+      - name: Build fresh locked production dependencies
+        run: |
+          rm -rf vendor
+          composer install --no-dev --no-interaction --prefer-dist --no-progress --no-scripts --no-plugins --optimize-autoloader
+      - name: Package the approved main commit
+        run: |
+          python3 scripts/deploy/package-release.py --component backend --source . --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/mosh-release" > "$RUNNER_TEMP/mosh-package.json"
+      - name: Send the release through restricted SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_DEPLOY_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+        run: python3 scripts/deploy/send-release.py --component backend --package "$RUNNER_TEMP/mosh-package.json"
