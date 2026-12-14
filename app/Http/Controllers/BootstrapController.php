@@ -45,6 +45,12 @@ class BootstrapController extends Controller
             'tasks' => ['sometimes', 'required', Rule::in(['omit', 'mine'])],
         ]);
         $section = $filters['section'] ?? null;
+        $settingSpecs = config('mosh.spec.settings');
+        $stored = Setting::whereKey(array_keys($settingSpecs))->get(['id','value','version'])->keyBy('id');
+        // Resource permissions and the response must use the same request-local values.
+        foreach ($settingSpecs as $key => $spec) {
+            Setting::memoizedRead($key, fn() => $stored->get($key)?->value);
+        }
         $loaded = [];
         foreach (config('mosh.spec.resources') as $resource=>$spec) {
             $include = $section === null || in_array($resource, self::SHARED, true)
@@ -61,9 +67,9 @@ class BootstrapController extends Controller
             data_set($state,$spec['statePath'],$rows);
         }
         $settings=[];
-        foreach (config('mosh.spec.settings') as $key=>$spec) {
-            $s=Setting::find($key);
-            $value=(!$u->must_change&&\App\Support\RecordAccess::settingsReadable($u,$key))?($s?->value??[]):[];
+        foreach ($settingSpecs as $key=>$spec) {
+            $s=$stored->get($key);
+            $value=(!$u->must_change&&\App\Support\RecordAccess::settingsReadable($u,$key))?Setting::valueOf($key):[];
             if ($key === 'department-managers') $value = (object)\App\Support\DepartmentManagers::normalize($value);
             data_set($state,$spec['path'],$value); $settings[$key]=['value'=>$value,'_version'=>$s?->version??1];
         }
@@ -77,6 +83,6 @@ class BootstrapController extends Controller
             'users'=>$users->map(fn($x)=>$x->document())->values(),'security'=>$u->root()?Setting::valueOf('security'):Arr::only(Setting::valueOf('security'),['minLength']),
             'revision'=>DB::table('app_locks')->where('id','business')->value('revision'),'csrfToken'=>csrf_token(),
             'resources'=>array_map(fn($s)=>Arr::only($s,['statePath','mode']),config('mosh.spec.resources')),
-            'settingPaths'=>array_map(fn($s)=>$s['path'],config('mosh.spec.settings'))]);
+            'settingPaths'=>array_map(fn($s)=>$s['path'],$settingSpecs)]);
     }
 }

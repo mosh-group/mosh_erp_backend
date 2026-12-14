@@ -16,8 +16,15 @@ class ResourceController extends Controller
                 $tasks->ordered($tasks->visibleTo($r->user()))->get()));
         }
         $class=Records::model($resource);
-        $rows=$class::orderBy('created_at')->get()->filter(fn($x)=>empty($x->data['deletedAt'])&&($resource!=='employees'||empty($x->data['archivedAt'])))->filter(fn($x)=>RecordAccess::readable($r->user(),$resource,$x->document()))
-            ->map(fn($x)=>RecordAccess::document($r->user(),$resource,$x->document()))->values()->all();
+        $user = $r->user();
+        $rows = [];
+        foreach ($class::orderBy('created_at')->get() as $record) {
+            $document = $record->document();
+            if (!empty($document['deletedAt']) || ($resource === 'employees' && !empty($document['archivedAt']))) continue;
+            if (RecordAccess::readable($user, $resource, $document)) {
+                $rows[] = RecordAccess::document($user, $resource, $document);
+            }
+        }
         if ($resource==='wisdom') {
             $order=array_flip(Setting::valueOf('wisdom')['order']??[]);
             usort($rows,fn($a,$b)=>($order[(string)$a['id']]??PHP_INT_MAX)<=>($order[(string)$b['id']]??PHP_INT_MAX));
