@@ -9,8 +9,11 @@ final class Hierarchy
     public const EXECUTIVE_LEAVE_STAGE = 'المدير التنفيذي';
     public static function get(): array
     {
-        return array_replace(['enabled'=>false,'generalManagerId'=>'','executiveId'=>'','reportsTo'=>[],
-            'routes'=>['hr'=>'direct','purchases'=>'direct','damage'=>'chain'],'_version'=>0],R19Store::get(self::KEY)??[]);
+        return Setting::memoizedRead('@reporting-hierarchy', fn() => array_replace(
+            ['enabled'=>false,'generalManagerId'=>'','executiveId'=>'','reportsTo'=>[],
+             'routes'=>['hr'=>'direct','purchases'=>'direct','damage'=>'chain'],'_version'=>0],
+            R19Store::get(self::KEY) ?? []
+        ));
     }
     public static function configure(User $a): bool
     {

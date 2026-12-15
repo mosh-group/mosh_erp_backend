@@ -7,5 +7,8 @@ abstract class DataRecord extends Model
     protected $keyType = 'string';
     protected $guarded = [];
     protected function casts(): array { return ['data' => 'array','version' => 'integer']; }
-    public function document(): array { return array_merge($this->data ?? [], ['id' => $this->data['id'] ?? $this->id, '_version' => $this->version]); }
+    public function document(): array {
+        $data = $this->data ?? [];
+        return array_merge($data, ['id' => $data['id'] ?? $this->id, '_version' => $this->version]);
+    }
 }
