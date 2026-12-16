@@ -20,12 +20,9 @@ final class TaskServicesController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
-    public function createTask(Request $request)
+    /** Stale clients must refresh before submitting, so no draft lines are silently lost. */
+    public function createTask(): never
     {
-        $input = $request->all();
-        $input['requestId'] ??= $request->header('Idempotency-Key');
-
-        return $this->ok(TaskServices::createTask($request->user(), $input), 201)
-            ->header('Cache-Control', 'private, no-store');
+        abort(410, 'توقّف إنشاء المهام مع الخدمات. حدّث الصفحة وأنشئ المهمة من النموذج العادي.');
     }
 }
