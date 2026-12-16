@@ -40,7 +40,7 @@ class ApiSession
             ], 409)->header('Cache-Control', 'private, no-store');
         }
         $backgroundNotificationRead = $request->isMethod('GET') && $request->query('background') === '1'
-            && $request->is('api/r19/notifications', 'api/communication/counts');
+            && $request->is('api/r19/notifications', 'api/communication/counts', 'api/personal-reminders');
         if (!$backgroundNotificationRead) {
             $request->session()->put('last_activity',time());
             if (!$user->must_change) WebPushSubscription::extendFromSession($request->session(), $user);

@@ -6,6 +6,8 @@ use App\Http\Controllers\PublishingCalendarController;
 use App\Http\Controllers\PackagePromotionCardController;
 use App\Http\Controllers\CompanyFollowupController;
 use App\Http\Controllers\CustomerPackageController;
+use App\Http\Controllers\HandbookController;
+use App\Http\Controllers\PersonalReminderController;
 Route::prefix('api')->group(function () {
     Route::get('auth/status',[AuthController::class,'status']);
     Route::post('auth/setup',[AuthController::class,'setup'])->middleware('throttle:5,1');
@@ -82,6 +84,10 @@ Route::prefix('api')->group(function () {
         Route::get('hr/account-status/{employeeId}', [\App\Http\Controllers\HrAccountStatusController::class, 'show'])->where('employeeId', '.+');
         Route::put('hr/account-status/{employeeId}', [\App\Http\Controllers\HrAccountStatusController::class, 'update'])->where('employeeId', '.+');
         Route::get('bootstrap',BootstrapController::class);
+        Route::get('personal-reminders', [PersonalReminderController::class, 'show']);
+        Route::post('personal-reminders', [PersonalReminderController::class, 'update']);
+        Route::get('handbook', [HandbookController::class, 'show']);
+        Route::put('handbook', [HandbookController::class, 'update'])->middleware('throttle:30,1,handbook');
         Route::get('customer-packages', [CustomerPackageController::class, 'index']);
         Route::get('customer-packages/{id}', [CustomerPackageController::class, 'show'])->whereUlid('id');
         Route::post('customer-packages', [CustomerPackageController::class, 'store']);

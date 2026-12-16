@@ -81,8 +81,12 @@ class Records
         }
         Validator::make($new,$rules)->validate();
         abort_if(strlen(json_encode($new))>2*1024*1024,413,'حجم السجل كبير جداً.');
-        if ($resource==='tasks'&&array_key_exists('assignee',$input)&&$input['assignee']===''&&!array_key_exists('assigneeId',$input)) $new['assigneeId']='';
-        self::identity($resource,$new,$actor);
+        if ($resource === 'tasks') {
+            if (array_key_exists('assignee', $input) && !array_key_exists('assigneeId', $input)
+                && ($input['assignee'] === '' || $input['assignee'] !== ($old['assignee'] ?? ''))) $new['assigneeId'] = '';
+            if (array_key_exists('assigneeId', $input) && blank($input['assigneeId']) && !array_key_exists('assignee', $input)) $new['assignee'] = '';
+        }
+        self::identity($resource,$new,$old);
         RecordAccess::write($actor,$resource,$action==='create'?'create':'edit',$old,$new);
         BusinessRules::validate($actor,$resource,$old,$new);
         $now=now()->toIso8601String();
@@ -128,7 +132,7 @@ class Records
         if ($resource === 'tasks') R19Notifications::observeTaskChange($actor, $old, $after);
         return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>$after];
     }
-    private static function identity(string $resource,array &$d,User $actor): void {
+    private static function identity(string $resource,array &$d,?array $old): void {
         if (in_array($resource,['work-presence','field-work'],true)) {
             $id=$d['employeeId']??preg_replace('/^id:/','',(string)$d['id']);
             $p=Employee::find((string)$id); abort_unless($p,422,'ملف الموظف غير موجود.');
@@ -136,7 +140,14 @@ class Records
         }
         if ($resource==='tasks') {
             if (empty($d['assignee'])&&empty($d['assigneeId'])) $d['assigneeId']='';
-            elseif (empty($d['assigneeId'])) $d['assigneeId']=Employee::where('data->name',$d['assignee'])->value('id')??'';
+            elseif (empty($d['assigneeId']) && (!empty($old['assigneeId']) || ($old['assignee'] ?? '') !== $d['assignee']
+                || ($old['department'] ?? '') !== ($d['department'] ?? ''))) {
+                // Legacy name-only clients must identify exactly one eligible person in this department.
+                $matches = Employee::where('data->name', $d['assignee'])->get()
+                    ->filter(fn (Employee $person) => BusinessRules::taskEmployeeEligible($person, $d['department'] ?? ''));
+                abort_unless($matches->count() === 1, 422, 'اختر الموظف المنفذ من قائمة قسم المهمة.');
+                $d['assigneeId'] = $matches->first()->id;
+            }
             if ($d['assigneeId']??'') { $p=Employee::find($d['assigneeId']); abort_unless($p,422); $d['assignee']=$p->data['name']; }
         }
     }
