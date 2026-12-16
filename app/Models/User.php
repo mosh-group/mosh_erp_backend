@@ -166,6 +166,7 @@ class User extends LaravelUser implements Authenticatable
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'taskCreationDepartments'=>null, // Standard creation mode, including on older clients.
             'canBillSalesTasks'=>$this->canBillSalesTasks(),
+            'customerPackagePermissions'=>\App\Support\CustomerPackages::permissions($this),
             'canViewCompanyAccountDirectory'=>\App\Support\AccountAccess::canViewCompanyDirectory($this),
             'completedPackageTasksOnly'=>$this->completedPackageTasksOnly(),
             'canCorrectAttendance'=>\App\Support\R19HrAccess::canCorrectAttendance($this),

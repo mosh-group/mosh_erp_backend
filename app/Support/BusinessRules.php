@@ -284,7 +284,7 @@ class BusinessRules
                 && ($old['parentTaskId'] ?? '') === ($d['parentTaskId'] ?? '')
                 && $a->manages($department)
                 && ($isChild || (empty($old['sharedDistributionRoot']) && empty($old['sharedTeamContainer'])
-                    && Task::where('parent_id', (string)$d['id'])->count() < 2));
+                    && !self::legacyAccountingPackage($old)));
             if ($managerFinishedOwnTask || $finishedOwnPublication) {
                 if (!$isChild) self::requireTaskChildrenFinished($old);
                 $completedAt = now()->toIso8601String();
@@ -320,13 +320,13 @@ class BusinessRules
         }
 
         if ($old && ($d['status']??'')!==($old['status']??'')) {
-            if ($d['status']==='awaiting_invoice'&&(!empty($old['sharedDistributionRoot'])||Task::where('parent_id',(string)$d['id'])->count() >= 2)) abort_unless($a->allows('accounting','approve'),403);
+            if ($d['status']==='awaiting_invoice' && self::legacyAccountingPackage($old)) abort_unless($a->allows('accounting','approve'),403);
             if (in_array($d['status'],['awaiting_invoice','completed'],true)) {
                 abort_unless($finishedOwnPublication || $a->root() || $reviewAuthorized(), 403);
                 // Child completion is checked after the atomic batch, independent of operation order.
             }
             if ($d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)
-                && Task::where('parent_id', (string)$old['id'])->count() < 2) {
+                && !self::legacyAccountingPackage($old)) {
                 self::requireTaskChildrenFinished($old);
                 self::moveTaskToFollowUp($a, $old, $d);
             }
@@ -340,6 +340,13 @@ class BusinessRules
         }
         TaskExecutionClock::recordApprovedExecution($old, $d);
     }
+    // Distributing one deliverable does not turn it into another billable package.
+    private static function legacyAccountingPackage(array $task): bool
+    {
+        return empty($task['customerPackageId']) && (!empty($task['sharedDistributionRoot'])
+            || Task::where('parent_id', (string)$task['id'])->count() >= 2);
+    }
+
     private static function requireTaskChildrenFinished(array $task): void
     {
         self::need(!Task::where('parent_id', (string)$task['id'])
@@ -550,6 +557,7 @@ class BusinessRules
         if (($old['currentStatus']??'')!==($d['currentStatus']??'')) $d['statusAt']=now()->toIso8601String();
     }
     public static function deleting(User $a,string $resource,array $d): void {
+        if ($resource==='customers') CustomerPackages::guardCustomerDeletion((string)$d['id']);
         self::need($resource!=='employees','حذف ملف الموظف نهائياً غير مسموح لحماية تاريخه. استخدم إيقاف النشاط أو إنهاء الخدمة؛ لا تُحذف سجلات الموظفين أثناء مزامنة القوائم.');
         if ($resource==='employment-contracts') self::need(empty($d['signatures']),'العقد الموقّع يؤرشف ولا يحذف.');
         if ($resource==='tasks') abort(403,'لا تُحذف المهام نهائياً؛ استخدم إلغاء المهمة بمصادقة التنفيذي للحفاظ على سجلها.');
@@ -627,7 +635,7 @@ class BusinessRules
                 || in_array($change['before']['status']??'', $done, true)) continue;
             $parent = Task::find($parentId)?->document();
             if (!$parent || $parent['status']!=='in_progress' || !empty($parent['parentTaskId'])
-                || !empty($parent['sharedDistributionRoot']) || !empty($parent['packageReady'])
+                || !empty($parent['customerPackageId']) || !empty($parent['sharedDistributionRoot']) || !empty($parent['packageReady'])
                 || Task::where('parent_id',$parentId)->whereNotIn('status',$done)->exists()) continue;
             $next = $parent;
             $next['packageReady'] = true;
@@ -778,7 +786,11 @@ class BusinessRules
         $referenceIds = [];
         foreach ($tasks as $id => $data) {
             if (in_array($data['status'] ?? '', ['completed', 'awaiting_invoice'], true)) {
-                $completedParents[] = (string) ($data['id'] ?? $id);
+                if (!empty($data['customerPackageId']) && !empty($data['sharedDistributionRoot'])) {
+                    CustomerPackages::requireCompletedDistribution((string)$id);
+                } else {
+                    $completedParents[] = (string) ($data['id'] ?? $id);
+                }
             }
             if (!empty($data['sharedRootTaskId'])) {
                 foreach ([$data['parentTaskId'] ?? null, $data['sharedRootTaskId']] as $reference) {

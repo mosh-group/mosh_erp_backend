@@ -5,6 +5,7 @@ use App\Http\Controllers\WebPushSubscriptionController;
 use App\Http\Controllers\PublishingCalendarController;
 use App\Http\Controllers\PackagePromotionCardController;
 use App\Http\Controllers\CompanyFollowupController;
+use App\Http\Controllers\CustomerPackageController;
 Route::prefix('api')->group(function () {
     Route::get('auth/status',[AuthController::class,'status']);
     Route::post('auth/setup',[AuthController::class,'setup'])->middleware('throttle:5,1');
@@ -80,6 +81,9 @@ Route::prefix('api')->group(function () {
         Route::get('hr/account-status/{employeeId}', [\App\Http\Controllers\HrAccountStatusController::class, 'show'])->where('employeeId', '.+');
         Route::put('hr/account-status/{employeeId}', [\App\Http\Controllers\HrAccountStatusController::class, 'update'])->where('employeeId', '.+');
         Route::get('bootstrap',BootstrapController::class);
+        Route::get('customer-packages', [CustomerPackageController::class, 'index']);
+        Route::get('customer-packages/{id}', [CustomerPackageController::class, 'show'])->whereUlid('id');
+        Route::post('customer-packages', [CustomerPackageController::class, 'store']);
         Route::get('marketing/task-tracking', \App\Http\Controllers\MarketingTaskTrackingController::class);
         Route::get('platform/programs', [PlatformProgramController::class, 'index']);
         Route::get('platform/programs/task-options', [PlatformProgramController::class, 'taskOptions']);

@@ -1,7 +1,7 @@
 <?php
 namespace App\Services\R34;
 use App\Models\User;
-use App\Support\{KeyAccountTaskFlow, PersonalTask};
+use App\Support\{CustomerPackages, KeyAccountTaskFlow, PersonalTask};
 /** Guards run on ALL generic task writes, including root and bulk transactions. */
 final class TaskPolicy
 {
@@ -9,6 +9,7 @@ final class TaskPolicy
     {
         $id=(string)($new['id']??'');
         PersonalTask::guard($actor, $old, $new);
+        CustomerPackages::guardTask($actor, $old, $new);
         KeyAccountTaskFlow::guard($old, $new);
         abort_if(($new['taskServices'] ?? []) !== ($old['taskServices'] ?? []),
             403, 'لا يمكن تغيير الخدمات من نموذج المهمة.');
