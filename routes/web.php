@@ -20,6 +20,7 @@ Route::prefix('api')->group(function () {
         require __DIR__.'/r31.php';
         require __DIR__.'/r34.php';
         require __DIR__.'/r34_facebook.php';
+        require __DIR__.'/system_changes.php';
         Route::prefix('company-followup')->controller(CompanyFollowupController::class)->group(function () {
             Route::get('periods', 'periods');
             $period = ['year' => '[0-9]{1,4}', 'month' => '[0-9]{1,2}'];
