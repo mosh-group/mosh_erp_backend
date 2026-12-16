@@ -236,6 +236,7 @@ final class TaskReadQuery
         ])->whereExists(function (QueryBuilder $packages) use ($parentId, $packageParentId, $packageDeleted, $packageStatus, $siblingParentId, $siblingDeleted) {
             $packages->selectRaw('1')->from('tasks as packages')
                 ->whereRaw($this->binary('packages.id').' = '.$this->binary($parentId))
+                ->whereNull('packages.data->customerPackageId')
                 ->whereRaw("COALESCE($packageParentId, '') IN ('', '0')")
                 ->whereRaw("COALESCE($packageDeleted, '') IN ('', '0')")
                 ->whereRaw("COALESCE($packageStatus, '') NOT IN (?, ?)", ['cancelled', 'canceled'])

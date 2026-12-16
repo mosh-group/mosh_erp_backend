@@ -297,6 +297,8 @@
         "keyAccountFlow",
         "customer",
         "customerId",
+        "customerPackageId",
+        "packageItemType",
         "title",
         "description",
         "department",
