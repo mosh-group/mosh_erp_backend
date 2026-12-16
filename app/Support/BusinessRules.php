@@ -202,11 +202,46 @@ class BusinessRules
         $employee['relativeRelationship'] = $relationship;
     }
 
+    public static function taskEmployeeEligible(Employee $employee, string $department): bool
+    {
+        return R19HrAccess::activeEmployee($employee) && empty($employee->data['archivedAt']) && empty($employee->data['deletedAt'])
+            && (($employee->data['department'] ?? '') === $department
+                || (DepartmentManagers::effective()[$department] ?? '') === (string) $employee->id);
+    }
+
+    private static function routeDepartmentTransfer(?array $old, array &$task): void
+    {
+        $open = ['new', 'in_progress'];
+        $destination = $task['department'] ?? '';
+        if (!$old || ($old['department'] ?? '') === $destination
+            || !in_array($old['status'] ?? 'in_progress', $open, true)
+            || !in_array($task['status'] ?? 'in_progress', $open, true)
+            || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $task['id'])) return;
+
+        self::need(empty($old['sharedDistributionChild']), 'لا يمكن تغيير قسم جزء من مهمة مشتركة.');
+        // Administration explicitly requires selecting the receiving executive.
+        if ($destination === 'الإدارة') return;
+        // A completed execution can return from follow-up to its original department.
+        if (($old['department'] ?? '') === 'المهمات' && ($old['employeeState'] ?? '') === 'finished'
+            && ($old['followUpFromDepartment'] ?? '') === $destination && empty($old['assigneeId'])
+            && !empty($task['assigneeId']) && ($task['employeeState'] ?? '') === 'new') return;
+        self::need(empty($task['assigneeId']) && empty($task['assignee']), 'حوّل المهمة إلى مدير القسم المستلم أولاً، ثم وزّعها داخل القسم.');
+        if (!empty($task['sharedDistributionRoot']) && $destination === 'المهمات') return;
+
+        // Keep the queue department-based even when both departments currently share one manager.
+        $task['assignee'] = $task['assigneeId'] = $task['reviewManager'] = '';
+        $task['assignmentMode'] = 'manager';
+        $task['employeeState'] = 'new';
+        $task['returnedForRevision'] = false;
+        unset($task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
+    }
+
     private static function task(User $a,?array $old,array &$d): void {
         \App\Services\R34\TaskPolicy::apply($a,$old,$d);
         R19TaskPriority::apply($a,$old,$d);
         $statuses=['new','in_progress','completed','awaiting_invoice','invoiced','cancelled','archived_invoiced','archived_no_invoice','shared_container'];
         self::need(in_array($d['status']??'in_progress',$statuses,true),'حالة المهمة غير صالحة.');
+        self::routeDepartmentTransfer($old, $d);
         $administrativeTakeover = AdminTaskTakeover::permitsAssignment($a, $old, $d);
         if ($administrativeTakeover) {
             unset($d['approvalRoute'], $d['approvalIndex'], $d['reviewState'], $d['managerFinalPending']);
@@ -226,9 +261,14 @@ class BusinessRules
         }
         if ($id=$d['assigneeId']??'') {
             $p=Employee::find($id); self::need((bool)$p,'الموظف غير موجود.');
-            if (!$old||($old['assigneeId']??'')!==$id) self::need(($p->data['active']??true)!==false&&($p->data['employmentStatus']??'active')==='active','الموظف غير متاح للتكليف.');
-            // Keep the saved executor on an approved billing handoff; all approval gates below still apply.
-            self::need(($p->data['department']??'')===($d['department']??'')||(string)(DepartmentManagers::effective()[$d['department']]??'')===(string)$p->id||($old && ($old['assigneeId']??'')===$id && ($old['department']??'')===($d['department']??''))||TaskBillingHandoff::preservesExecutor($old,$d)||$administrativeTakeover,'الموظف ليس في قسم المهمة.');
+            $unchanged = ($old['assigneeId'] ?? '') === $id && ($old['department'] ?? '') === ($d['department'] ?? '');
+            if (!$unchanged && !TaskBillingHandoff::preservesExecutor($old, $d)) {
+                if ($administrativeTakeover) {
+                    self::need(R19HrAccess::activeEmployee($p) && empty($p->data['archivedAt']), 'الموظف غير متاح للتكليف.');
+                } else {
+                    self::need(self::taskEmployeeEligible($p, $d['department'] ?? ''), 'الموظف غير متاح للتكليف في قسم المهمة.');
+                }
+            }
         }
         if (!empty($d['parentTaskId'])) {
             self::need((string)$d['id']!==(string)$d['parentTaskId'],'المهمة لا تكون فرعاً من نفسها.');
@@ -749,6 +789,9 @@ class BusinessRules
         $affected = [];
         $changedParents = [];
         $changedRoots = [];
+        $convertedRoots = [];
+        $convertedUnits = [];
+        $queued = [];
         foreach ($changes as $change) {
             if ($change['resource'] !== 'tasks') continue;
             $id = (string) $change['id'];
@@ -765,6 +808,18 @@ class BusinessRules
             }
             $wasRoot = !empty($before['sharedDistributionRoot']);
             $isRoot = !empty($after['sharedDistributionRoot']);
+            if ($after && !$wasRoot && $isRoot) {
+                $convertedRoots[$id] = $before['department'] ?? '';
+            }
+            if (!empty($before['sharedDistributionChild']) && empty($before['sharedTeamContainer']) && !empty($after['sharedTeamContainer'])) {
+                $source = $before['department'] ?? '';
+                self::need(($before['sharedDepartment'] ?? $source) === $source && ($after['sharedDepartment'] ?? '') === $source,
+                    'وزّع المهمة على موظفي القسم نفسه.');
+                $convertedUnits[$id] = $source;
+            }
+            if ($after && ($before['department'] ?? '') !== ($after['department'] ?? '')
+                && ($after['assignmentMode'] ?? '') === 'manager' && empty($after['assigneeId'])
+                && ($after['employeeState'] ?? '') === 'new') $queued[$id] = true;
             if ($wasRoot !== $isRoot || ($isRoot && ($before['customer'] ?? '') !== ($after['customer'] ?? ''))) {
                 $changedRoots[$id] = true;
             }
@@ -785,6 +840,9 @@ class BusinessRules
         $completedParents = [];
         $referenceIds = [];
         foreach ($tasks as $id => $data) {
+            if (isset($queued[$id])) {
+                self::need(empty($data['assigneeId']) && empty($data['assignee']), 'احفظ تحويل المهمة قبل توزيعها داخل القسم المستلم.');
+            }
             if (in_array($data['status'] ?? '', ['completed', 'awaiting_invoice'], true)) {
                 if (!empty($data['customerPackageId']) && !empty($data['sharedDistributionRoot'])) {
                     CustomerPackages::requireCompletedDistribution((string)$id);
@@ -816,6 +874,15 @@ class BusinessRules
                 self::need($parent && ($parent['id'] === $root['id']
                     || (string) ($parent['data']['sharedRootTaskId'] ?? '') === $root['id']), 'الأب لا يتبع أصل المهمة المشتركة.');
                 self::need(($data['customer'] ?? '') === ($root['data']['customer'] ?? ''), 'عميل المهمة المشتركة مختلف.');
+                // A fresh multi-team order can name its teams. Splitting an existing task
+                // can only name staff in its own department, or send unassigned department units.
+                $source = $convertedRoots[$root['id']] ?? $convertedUnits[$parent['id']] ?? null;
+                if ($source !== null && (!empty($data['assigneeId']) || !empty($data['assignee']))) {
+                    self::need(($data['department'] ?? '') === $source && ($data['sharedDepartment'] ?? '') === $source
+                        && ($parent['data']['sharedDepartment'] ?? '') === $source
+                        && (!isset($convertedRoots[$root['id']]) || ($root['data']['sharedDistributionMode'] ?? '') === 'team'),
+                        'وزّع المهمة على موظفي القسم نفسه أو حوّلها إلى مدير القسم الآخر.');
+                }
             }
             if (($data['status'] ?? '') === 'shared_container') {
                 self::need(!empty($data['sharedTeamContainer']) && empty($data['assigneeId']), 'الحالة لحاوية فريق غير مسندة فقط.');

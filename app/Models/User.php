@@ -50,6 +50,10 @@ class User extends LaravelUser implements Authenticatable
     {
         if (!$this->active) return false;
         if ($this->root() || $module === 'dashboard') return true;
+        // The handbook is company-wide. Keep individual access restrictions.
+        if ($module === 'instructions' && $action === 'view') {
+            return data_get($this->data, 'moduleOverrides.instructions.view') !== false;
+        }
         $role=$this->role?->data ?? [];
         $base=(bool)data_get($role,'modules.'.$module.'.'.$action,false);
         if ($module==='social' && $this->legacySocialAccess() && $action==='view') $base=true;
@@ -170,6 +174,7 @@ class User extends LaravelUser implements Authenticatable
             'canViewCompanyAccountDirectory'=>\App\Support\AccountAccess::canViewCompanyDirectory($this),
             'completedPackageTasksOnly'=>$this->completedPackageTasksOnly(),
             'canCorrectAttendance'=>\App\Support\R19HrAccess::canCorrectAttendance($this),
+            'canManageHandbook'=>\App\Support\R19HrAccess::canManageHandbook($this),
             'manageLeavePolicy'=>\App\Support\HrLeavePolicy::canManage($this),
             'zktecoReadPermissions'=>array_combine(self::ZKTECO_HR_READ_PERMISSIONS,
                 array_map(fn ($permission) => $this->globalPermission($permission), self::ZKTECO_HR_READ_PERMISSIONS)),

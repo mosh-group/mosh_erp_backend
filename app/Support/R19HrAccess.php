@@ -18,6 +18,12 @@ final class R19HrAccess
             && User::departmentApp((string) $actor->department) === 'hr' && $actor->allows('hr', 'edit');
     }
 
+    public static function canManageHandbook(User $actor): bool
+    {
+        return !$actor->must_change && $actor->allows('instructions', 'view')
+            && self::hr($actor, 'view') && self::hr($actor, 'edit');
+    }
+
     public static function admin(User $actor): bool { return $actor->active && $actor->administration(); }
 
     public static function managedDepartments(User $actor): array
