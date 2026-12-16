@@ -3,13 +3,12 @@
 namespace App\Services\R34;
 
 use App\Models\{AuditEvent, Service, Task, User};
-use App\Support\{Audit, BusinessRules, Money, R19Store, RecordAccess, Records};
+use App\Support\{Audit, Money, R19Store, RecordAccess, Records};
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
 final class TaskServices
 {
-    public const CREATE_TASK_CONTEXT = 'task-create-services';
     private const PRICE_RULE = 'regex:/^\d{1,9}(?:\.\d{1,2})?$/D';
 
     public static function normalizeCatalogPricing(array &$record): void
@@ -66,7 +65,7 @@ final class TaskServices
         if (!self::salesEditor($actor) || !self::activeTask($data)) return false;
         if (self::hasNormalEdit($actor, $data)) return true;
 
-        if ($actor->taskCreationDepartments() === null || !self::scopedTaskAvailable($actor, $data)) return false;
+        if (!$actor->isSalesTaskDelegate() || !self::scopedTaskAvailable($actor, $data)) return false;
         if (isset($data['creatorId'])) return (string) $data['creatorId'] === (string) $actor->id;
 
         return self::legacyCreatedBy($actor)->where('record_id', $task->id)->exists();
@@ -75,7 +74,7 @@ final class TaskServices
     /** @param iterable<Task> $rows */
     public static function manageableCompanyIds(User $actor, iterable $rows): array
     {
-        if ($actor->taskCreationDepartments() === null || !self::salesEditor($actor)) return [];
+        if (!$actor->isSalesTaskDelegate() || !self::salesEditor($actor)) return [];
 
         $owned = [];
         $legacy = [];
@@ -229,127 +228,5 @@ final class TaskServices
         }
 
         return $response;
-    }
-
-    public static function createTask(User $actor, array $input): array
-    {
-        self::authorizeCreation($actor);
-        $idRule = static function (string $attribute, mixed $value, callable $fail): void {
-            if ((!is_string($value) && !is_int($value)) || !preg_match('/^[\pL\pN_.:@\/-]{1,190}$/u', (string) $value)) {
-                $fail('معرّف المهمة غير صالح.');
-            }
-        };
-        $values = Validator::make($input, [
-            'taskId' => ['required', $idRule],
-            'requestId' => 'required|string',
-            'operations' => 'required|array|list|between:1,500',
-            'operations.*' => 'required|array:resource,action,id,data',
-            'operations.*.resource' => 'required|in:tasks',
-            'operations.*.action' => 'required|in:create',
-            'operations.*.id' => ['required', $idRule],
-            'operations.*.data' => 'required|array',
-            'serviceLines' => 'required|array|list|between:1,50',
-            'serviceLines.*' => 'required|array',
-        ])->validate();
-        $taskId = $values['taskId'] = (string) $values['taskId'];
-        foreach ($values['operations'] as &$operation) {
-            $operation['id'] = (string) $operation['id'];
-            unset($operation['data']['id']);
-            abort_if(array_key_exists('taskServices', $operation['data']), 422, 'أرسل الخدمات في الحقل المخصص.');
-        }
-        unset($operation);
-        self::validateCreationGraph($taskId, $values['operations']);
-        $values['serviceLines'] = array_map(self::normalizeLine(...), $values['serviceLines']);
-
-        $result = R19Store::commit($actor, 'r34:create-task-services:'.$taskId, $values,
-            static function (string $tx) use ($actor, $taskId, $values): array {
-                self::authorizeCreation($actor);
-                $items = [];
-                $serviceIds = [];
-                foreach ($values['serviceLines'] as $entry) {
-                    $saved = self::saveLine($actor, $entry, $tx);
-                    $items[] = $saved['line'];
-                    if ($saved['newServiceId'] !== null) $serviceIds[] = $saved['newServiceId'];
-                }
-
-                $changes = [];
-                foreach ($values['operations'] as $operation) {
-                    if ($operation['id'] === $taskId) {
-                        $operation['data']['taskServices'] = $items;
-                        $changes[] = CommandContext::run(self::CREATE_TASK_CONTEXT, $taskId,
-                            fn () => Records::change($actor, $operation, $tx));
-                    } else {
-                        $changes[] = Records::change($actor, $operation, $tx);
-                    }
-                }
-                TaskPolicy::guardCreatedDepartments($actor, $changes);
-                BusinessRules::afterTransaction($actor, $changes, $tx);
-
-                return ['taskIds' => array_column($values['operations'], 'id'), 'serviceIds' => $serviceIds];
-            });
-
-        self::authorizeCreation($actor);
-        return self::creationReceipt($actor, $taskId, $result);
-    }
-
-    private static function authorizeCreation(User $actor): void
-    {
-        abort_unless($actor->taskCreationDepartments() !== null && self::salesEditor($actor),
-            403, 'إنشاء مهمة مع خدماتها غير متاح لهذا الحساب.');
-    }
-
-    private static function validateCreationGraph(string $taskId, array $operations): void
-    {
-        $ids = array_column($operations, 'id');
-        abort_unless(count(array_unique($ids)) === count($ids), 422, 'مُعرّف المهمة مكرر.');
-        $root = $operations[0]['data'];
-        $shared = count($operations) > 1;
-        abort_unless($ids[0] === $taskId && empty($root['parentTaskId']) && empty($root['sharedRootTaskId'])
-            && empty($root['sharedDistributionChild']) && $shared === (($root['sharedDistributionRoot'] ?? false) === true),
-            422, 'حدّد مهمة رئيسية جديدة لإضافة خدماتها.');
-        if (!$shared) return;
-
-        abort_unless(($root['sharedDistributionMode'] ?? '') === 'departments', 422, 'توزيع المهمة يكون حسب الأقسام.');
-        $departments = [];
-        foreach (array_slice($operations, 1) as $operation) {
-            $child = $operation['data'];
-            abort_unless(($child['sharedDistributionChild'] ?? false) === true && ($child['sharedNodeType'] ?? '') === 'department'
-                && self::sameTaskId($child['sharedRootTaskId'] ?? null, $taskId)
-                && self::sameTaskId($child['parentTaskId'] ?? null, $taskId)
-                && is_string($child['department'] ?? null),
-                422, 'كل جزء من التوزيع يجب أن يتبع المهمة الرئيسية الجديدة.');
-            $departments[] = $child['department'];
-        }
-        abort_unless(count($departments) >= 2 && count(array_unique($departments)) === count($departments),
-            422, 'اختر قسمين مختلفين على الأقل.');
-    }
-
-    private static function sameTaskId(mixed $value, string $id): bool
-    {
-        return (is_int($value) || is_string($value)) && (string) $value === $id;
-    }
-
-    private static function creationReceipt(User $actor, string $taskId, array $result): array
-    {
-        $changes = [];
-        foreach (Service::whereIn('id', $result['serviceIds'])->get() as $service) {
-            $document = $service->document();
-            if (self::canReadCatalog($actor, $document)) {
-                $changes[] = ['resource' => 'services', 'id' => (string) $service->id,
-                    'data' => RecordAccess::document($actor, 'services', $document)];
-            }
-        }
-
-        $tasks = Task::whereIn('id', $result['taskIds'])->get()->keyBy('id');
-        foreach ($result['taskIds'] as $id) {
-            $task = $tasks->get($id)?->document() ?? [];
-            $data = ['id' => $id, 'outcome' => 'task_created'];
-            if (($task['creatorId'] ?? null) === (string) $actor->id && empty($task['deletedAt'])
-                && RecordAccess::readable($actor, 'tasks', $task, 'details')) {
-                $data = RecordAccess::document($actor, 'tasks', $task);
-            }
-            $changes[] = ['resource' => 'tasks', 'id' => $id, 'data' => $data];
-        }
-        return ['taskId' => $taskId, 'changes' => $changes];
     }
 }

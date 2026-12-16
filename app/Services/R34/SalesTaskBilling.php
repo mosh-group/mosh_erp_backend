@@ -17,9 +17,7 @@ final class SalesTaskBilling
 
     private static function authorize(User $actor): void
     {
-        abort_unless($actor->active && !$actor->must_change && $actor->taskCreationDepartments() !== null
-            && $actor->allows('sales', 'view') && $actor->allows('sales', 'edit')
-            && $actor->allows('sales', 'create'), 403, 'فوترة مهام المبيعات غير متاحة لهذا الحساب.');
+        abort_unless($actor->canBillSalesTasks(), 403, 'فوترة مهام المبيعات غير متاحة لهذا الحساب.');
     }
 
     private static function ownedTasks(User $actor): Builder
