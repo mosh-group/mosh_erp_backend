@@ -102,6 +102,9 @@ final class R19Notifications
     public static function observeTaskChange(User $actor, ?array $previous, ?array $task): void
     {
         $taskId = (string) ($task['id'] ?? $previous['id'] ?? '');
+        $from = self::waitingDepartment($previous);
+        $to = self::waitingDepartment($task);
+        if ($from !== $to) self::syncDistribution($taskId, $from, $to, $task);
         $before = self::taskRecipients($previous ?? []);
         $after = self::taskRecipients($task ?? []);
         $visible = $task !== null && self::routineTaskVisible($task);
@@ -291,6 +294,71 @@ final class R19Notifications
             fn ($id, $department) => $id === (string)$user->employee_id && $user->manages($department), ARRAY_FILTER_USE_BOTH));
     }
 
+    // The distribution board also accepts tasks assigned directly to its manager.
+    // Those already get their own assignment or urgent notification.
+    private static function waitingDepartment(?array $task): ?string
+    {
+        if (!$task || ($task['status'] ?? '') !== 'in_progress' || !self::routineTaskVisible($task)
+            || self::assignee($task) !== '' || filled($task['assignee'] ?? null)
+            || in_array($task['employeeState'] ?? '', ['submitted', 'finished'], true)
+            || PersonalTask::matches($task)
+            || (isset($task['socialFlow']) && ($task['socialFlow']['stage'] ?? '') !== 'production')) return null;
+
+        $department = $task['department'] ?? '';
+        // These are not standalone assignment boards in PRODUCTIVE_DEPARTMENTS.
+        return in_array($department, BusinessRules::departments(), true)
+            && !in_array($department, ['المهمات', 'الخدمات الإدارية'], true) ? $department : null;
+    }
+
+    private static function distributionDepartments(User $user, array $managed): array
+    {
+        if (!$managed || $user->must_change || !empty($user->employee?->data['archivedAt'])) return [];
+        return array_values(array_filter($managed, function (string $department) use ($user) {
+            $module = User::departmentApp($department);
+            return $user->allows($module, 'view') && $user->allows($module, 'assign')
+                && RecordAccess::taskDepartmentAccess($user, $department, 'list') === 'all'
+                && RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'all';
+        }));
+    }
+
+    private static function distributionNotice(User $user, array $task, ?array $existing = null): array
+    {
+        $department = $task['department'];
+        $recipient = self::owner($user);
+        $title = ($task['title'] ?? '') ?: ($task['service'] ?? 'مهمة');
+        // Keep the entry version and time for the whole wait, even across edits.
+        $id = $existing['id'] ?? self::id('task:'.$task['id'].':'.$recipient.':distribution:'.$department.':'.($task['_version'] ?? 0));
+        return [
+            'id' => $id, 'type' => 'task', 'taskEvent' => 'distribution', 'taskId' => (string) $task['id'],
+            'recipientIds' => [$recipient], 'source' => $department, 'sourceId' => '', 'details' => '',
+            'title' => 'مهمة بانتظار التوزيع: '.$title,
+            'body' => 'القسم: '.$department.' · افتح توزيع المهام لاختيار المنفّذ.',
+            'urgent' => self::isUrgentTask($task),
+            'createdAt' => $existing['createdAt'] ?? self::iso($task['updatedAt'] ?? $task['createdAt'] ?? null, now()),
+        ];
+    }
+
+    // Update the manager's inbox revision inside the task transaction so the
+    // normal notification polling loop sees both arrivals and departures.
+    private static function syncDistribution(string $id, ?string $from, ?string $to, ?array $task): void
+    {
+        $managers = DepartmentManagers::effective();
+        $ids = array_filter([$managers[$from] ?? null, $managers[$to] ?? null]);
+        if (!$ids) return;
+        foreach (User::whereIn('employee_id', $ids)->where('active', true)->get() as $user) {
+            $key = self::key($user);
+            $box = R19Store::get($key) ?? ['items' => [], '_version' => 0];
+            $items = array_filter($box['items'], fn ($notice) =>
+                ($notice['taskEvent'] ?? '') !== 'distribution' || ($notice['taskId'] ?? '') !== $id);
+            if ($to && ($managers[$to] ?? null) === (string) $user->employee_id
+                && Setting::readOnlySnapshot(fn () => $user->manages($to) && self::distributionDepartments($user, [$to]))) {
+                $notice = self::distributionNotice($user, $task);
+                $items[$notice['id']] = $notice;
+            }
+            if ($items !== $box['items']) R19Store::put($key, ['items' => $items], $box['_version']);
+        }
+    }
+
     private static function canSeeDeadlineReminder(User $user, array $task, ?array $managed = null): bool
     {
         if ($user->must_change || !self::routineTaskVisible($task)
@@ -334,7 +402,7 @@ final class R19Notifications
         return self::id('task:'.$task['id'].':'.self::owner($user).':approval:'.$cycle);
     }
 
-    private static function sourceRows(User $user): array
+    private static function sourceRows(User $user, array $waiting): array
     {
         $result = [];
         $recipient = self::owner($user);
@@ -392,11 +460,23 @@ final class R19Notifications
         }
         $managed = self::managedDepartments($user);
         if ($managed) {
-            $unassignedDue = Task::whereIn('department', $managed)->whereNull('employee_id')
-                ->whereIn('status', ['new', 'in_progress'])->where('data->dueDate', $dueToday)->get();
-            foreach ($unassignedDue as $task) {
+            // Reconcile existing work and changes in manager/leave coverage even
+            // when no task write has occurred since the last inbox refresh.
+            $boards = self::distributionDepartments($user, $managed);
+            $unassigned = Task::whereIn('department', $managed)->whereNull('employee_id')
+                ->whereIn('status', ['new', 'in_progress'])
+                ->where(fn ($query) => $query->where('data->dueDate', $dueToday)
+                    ->orWhere(fn ($queue) => $queue->where('status', 'in_progress')->whereIn('department', $boards)));
+            foreach ($unassigned->get() as $task) {
                 $d = $task->document();
-                if (self::assignee($d) !== '' || !self::canSeeDeadlineReminder($user, $d, $managed)) continue;
+                if (in_array(self::waitingDepartment($d), $boards, true)) {
+                    $existing = $waiting[$task->id] ?? null;
+                    $d['updatedAt'] ??= $d['createdAt'] ?? $task->updated_at;
+                    $notice = self::distributionNotice($user, $d, ($existing['source'] ?? '') === $d['department'] ? $existing : null);
+                    $result[$notice['id']] = $notice;
+                }
+                if (($d['dueDate'] ?? '') !== $dueToday || self::assignee($d) !== ''
+                    || !self::canSeeDeadlineReminder($user, $d, $managed)) continue;
                 $notice = self::deadlineReminder($user, $d, $dueToday, $remindAtIso);
                 $result[$notice['id']] = $notice;
             }
@@ -506,7 +586,7 @@ final class R19Notifications
     }
 
     /** Authorization is checked again for retained delivery snapshots. */
-    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null): bool
+    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null): bool
     {
         if (!$user->active) return false;
         if (($notice['type'] ?? '') === self::CLIENT_APPROVAL_REMINDER) {
@@ -515,6 +595,12 @@ final class R19Notifications
         if (($notice['type'] ?? '') === 'task') {
             $taskId = (string) ($notice['taskId'] ?? '');
             $task = $taskSnapshots === null ? Task::find($taskId) : $taskSnapshots->get($taskId);
+            if (($notice['taskEvent'] ?? '') === 'distribution') {
+                $department = $task ? self::waitingDepartment($task->document()) : null;
+                return $department && $department === ($notice['source'] ?? '')
+                    && in_array(self::owner($user), $notice['recipientIds'] ?? [], true)
+                    && in_array($department, $boards ?? self::distributionDepartments($user, self::managedDepartments($user)), true);
+            }
             if (($notice['taskEvent'] ?? '') === 'approval') {
                 if (!$task) return false;
                 $d = $task->document();
@@ -577,8 +663,14 @@ final class R19Notifications
     private static function merged(User $user, array $before): array
     {
         $items = is_array($before['items'] ?? null) ? $before['items'] : [];
-        foreach (self::sourceRows($user) as $id => $notice) {
-            $existing = $items[$id] ?? [];
+        $waiting = [];
+        foreach ($items as $id => $notice) {
+            if (($notice['taskEvent'] ?? '') !== 'distribution') continue;
+            unset($items[$id]);
+            if (in_array(self::owner($user), $notice['recipientIds'] ?? [], true)) $waiting[$notice['taskId']] = $notice;
+        }
+        foreach (self::sourceRows($user, $waiting) as $id => $notice) {
+            $existing = $before['items'][$id] ?? [];
             // Keep the explicit receipt on text changes and future refreshes.
             $items[$id] = array_merge($existing, $notice);
             if (!empty($existing['readAt'])) $items[$id]['readAt'] = $existing['readAt'];
@@ -624,7 +716,9 @@ final class R19Notifications
         foreach (array_chunk($taskIds, 400) as $batch) {
             $taskSnapshots = $taskSnapshots->union(Task::whereIn('id', $batch)->get()->keyBy('id'));
         }
-        $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots));
+        $boards = in_array('distribution', array_column($items, 'taskEvent'), true)
+            ? self::distributionDepartments($user, self::managedDepartments($user)) : [];
+        $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots, $boards));
         $items = array_values($stored + self::activeCirculars($user));
         $unnamed = [];
         foreach ($items as $index => &$item) {

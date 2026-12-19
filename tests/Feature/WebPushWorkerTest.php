@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, Task, User, WebPushSubscription};
+use App\Models\{Employee, Setting, Task, User, WebPushSubscription};
 use App\Services\{WebPushTransport, WebPushWorker};
 use App\Support\R19Notifications;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -109,6 +109,34 @@ final class WebPushWorkerTest extends TestCase
         $this->assertSame('communication:mail:MAIL', $events['mail']);
         $this->assertStringStartsWith('inbox:', $events['task']);
         $this->assertStringStartsWith('inbox:', $events['deadline']);
+    }
+
+    public function test_department_queue_push_goes_to_its_manager_once_without_task_content(): void
+    {
+        $manager = $this->account('LEAD');
+        $manager->update(['role_id' => 'role_manager']);
+        Setting::findOrFail('department-managers')->update(['value' => ['التصميم' => 'LEAD']]);
+        $device = $this->device($manager);
+        $sender = $this->account('MEMBER');
+        $this->device($sender);
+        $data = ['id' => 'QUEUE', 'title' => 'Private title', 'department' => 'التصميم',
+            'assigneeId' => '', 'employeeState' => 'new', 'status' => 'in_progress'];
+        $task = Task::create(['id' => 'QUEUE', 'status' => 'in_progress', 'department' => 'التصميم',
+            'version' => 1, 'data' => $data]);
+        R19Notifications::observeTaskChange($sender, null, $task->document());
+        $id = R19Notifications::inbox($manager)['items'][0]['id'];
+        $transport = $this->createMock(WebPushTransport::class);
+        $transport->expects($this->once())->method('send')
+            ->willReturnCallback(function (WebPushSubscription $target, array $payload) use ($device, $id) {
+                $this->assertSame($device->id, $target->id);
+                $this->assertSame('inbox:'.$id, $payload['id']);
+                $this->assertSame('task', $payload['kind']);
+                $this->assertStringNotContainsString('Private', json_encode($payload, JSON_THROW_ON_ERROR));
+                return 'sent';
+            });
+        $worker = new WebPushWorker($transport);
+        $this->assertSame(1, $worker->tick());
+        $this->assertSame(0, $worker->tick());
     }
 
     public function test_failed_send_is_retried_and_changed_authentication_stops_delivery(): void
