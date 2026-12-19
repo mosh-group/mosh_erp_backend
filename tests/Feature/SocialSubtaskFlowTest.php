@@ -323,11 +323,16 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertStage('production', 'التصوير', null);
         $this->assertSame('E-OTHER', $this->task()->data['socialFlow']['keyAccountId']);
         $this->signIn('PHOTO');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskEvent', 'distribution')->assertJsonPath('data.items.0.taskId', self::ID);
         $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.items', []);
         $this->signIn('KEY');
         $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-WALID'])->assertOk();
         $this->assertStage('production', 'التصميم', 'E-WALID');
         $this->signIn('WALID');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskEvent', 'assignment');
         $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
         $this->signIn('KEY');
         $this->command('review')->assertOk();

@@ -63,6 +63,107 @@ final class DepartmentTaskRoutingTest extends TestCase
             ['Idempotency-Key' => (string) Str::uuid()]);
     }
 
+    public function test_distribution_notice_is_immediate_read_once_and_renewed_only_after_reentry(): void
+    {
+        $inbox = '/api/r19/notifications';
+        $counts = '/api/communication/counts';
+        $start = $this->getJson($counts)->assertOk()->json('data.notificationVersion');
+        $this->postJson('/api/tasks', $this->task('QUEUE'))->assertCreated();
+        $version = $this->getJson($counts)->assertOk()->assertJsonCount(0, 'data.assignedTasks')
+            ->json('data.notificationVersion');
+        $this->assertGreaterThan($start, $version);
+        $first = $this->getJson($inbox)->assertOk()->assertJsonPath('data._version', $version)
+            ->assertJsonCount(1, 'data.items')->assertJsonPath('data.unread', 1)
+            ->assertJsonPath('data.items.0.taskEvent', 'distribution')->assertJsonPath('data.items.0.taskId', 'QUEUE')
+            ->assertJsonPath('data.items.0.source', 'التصميم')->assertJsonPath('data.items.0.customer', 'شركة تجريبية')
+            ->json('data.items.0');
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data._version', $version);
+        $ack = $inbox.'/'.$first['id'].'/acknowledge';
+        $this->postJson($ack, ['requestId' => 'distribution-read-01'])->assertOk()->assertJsonPath('data.inbox.unread', 0);
+        $this->patchJson('/api/tasks/QUEUE', ['_version' => 1, 'title' => 'عنوان جديد'])->assertOk();
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.unread', 0)
+            ->assertJsonPath('data.items.0.id', $first['id'])->assertJsonPath('data.items.0.createdAt', $first['createdAt'])
+            ->assertJsonPath('data.items.0.title', 'مهمة بانتظار التوزيع: عنوان جديد');
+        $this->patchJson('/api/tasks/QUEUE', ['_version' => 2, 'department' => 'التصوير'])->assertOk();
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.source', 'التصوير')
+            ->assertJsonPath('data.unread', 1);
+        $this->patchJson('/api/tasks/QUEUE', ['_version' => 3, 'department' => 'التصميم'])->assertOk();
+        $second = $this->getJson($inbox)->assertOk()->assertJsonPath('data.unread', 1)
+            ->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.source', 'التصميم')->json('data');
+        $this->assertNotSame($first['id'], $second['items'][0]['id']);
+        $this->postJson($ack, ['requestId' => 'distribution-read-02'])->assertNotFound();
+        $this->patchJson('/api/tasks/QUEUE', ['_version' => 4, 'assigneeId' => 'design', 'assignmentMode' => 'manager_assigned'])->assertOk();
+        $this->assertGreaterThan($second['_version'], $this->getJson($counts)->assertOk()->json('data.notificationVersion'));
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+    }
+
+    public function test_only_current_manager_with_distribution_rights_sees_existing_queue(): void
+    {
+        $inbox = '/api/r19/notifications';
+        $this->postJson('/api/tasks', $this->task('PHOTO', 'التصوير'))->assertCreated();
+        $this->postJson('/api/tasks', $this->task('DESIGN'))->assertCreated();
+        $this->getJson($inbox)->assertOk()->assertJsonCount(2, 'data.items');
+        $this->managers('photo');
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.taskId', 'DESIGN');
+        $this->signIn('photo', 'التصوير');
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.taskId', 'PHOTO');
+        $actor = User::findOrFail('user-photo');
+        foreach (['view', 'list', 'details', 'assign'] as $permission) {
+            $actor->update(['data' => ['moduleOverrides' => ['photo' => [$permission => false]]]]);
+            $this->actingAs($actor->fresh());
+            $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        }
+        $actor->update(['data' => []]);
+        $this->actingAs($actor->fresh());
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items');
+        $this->signIn('design', 'التصميم');
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+    }
+
+    public function test_acting_manager_inherits_pending_work_only_during_approved_leave(): void
+    {
+        $inbox = '/api/r19/notifications';
+        $this->postJson('/api/tasks', $this->task('BACKUP'))->assertCreated();
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items');
+        $primary = User::findOrFail('user-manager');
+        $lead = Employee::findOrFail('manager');
+        $this->signIn('design', 'التصميم');
+        $backup = User::findOrFail('user-design');
+        $backup->update(['role_id' => 'role_employee', 'data' => []]);
+        $this->actingAs($backup->fresh());
+        Setting::create(['id' => '_hr_department_manager_backups', 'value' => ['التصميم' => 'design'], 'version' => 1]);
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        $date = now(config('app.timezone'))->toDateString();
+        $lead->update(['data' => [...$lead->data, 'leaveRecords' => [
+            ['status' => 'approved', 'startDate' => $date, 'endDate' => $date],
+        ]]]);
+        $notice = $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskId', 'BACKUP')->json('data.items.0.id');
+        $this->actingAs($primary);
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        $lead->update(['data' => [...$lead->data, 'leaveRecords' => []]]);
+        $this->actingAs($backup->fresh());
+        $this->postJson($inbox.'/'.$notice.'/acknowledge', ['requestId' => 'backup-ended-01'])->assertNotFound();
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        $this->actingAs($primary->fresh());
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items.0.taskId', 'BACKUP');
+    }
+
+    public function test_closed_hidden_and_already_assigned_rows_do_not_create_distribution_notices(): void
+    {
+        foreach ([
+            ['status' => 'completed'], ['status' => 'cancelled'], ['deletedAt' => '2026-01-01'],
+            ['employeeState' => 'submitted'], ['employeeState' => 'finished'], ['assignee' => 'Legacy assignee'],
+            ['sharedDistributionRoot' => true], ['sharedTeamContainer' => true], ['sharedNodeType' => 'team'],
+            ['socialFlow' => ['stage' => 'approval']], ['origin' => 'personal-task'],
+        ] as $i => $attributes) {
+            $data = $attributes + $this->task('HIDDEN'.$i);
+            Task::create(['id' => $data['id'], 'department' => $data['department'], 'status' => $data['status'],
+                'version' => 1, 'data' => $data]);
+        }
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonMissing(['taskEvent' => 'distribution']);
+    }
+
     public function test_self_assignment_does_not_follow_the_manager_into_the_receiving_department(): void
     {
         $this->postJson('/api/tasks', ['assigneeId' => 'manager', 'assignmentMode' => 'manager_self']
@@ -160,6 +261,9 @@ final class DepartmentTaskRoutingTest extends TestCase
             ['sharedDepartment' => 'التصوير'] + $unit + $this->task('PHOTO', 'التصوير'),
         ])->assertOk();
         $this->assertNull(Task::findOrFail('PHOTO')->employee_id);
+        $notices = $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(2, 'data.items')
+            ->json('data.items');
+        $this->assertEqualsCanonicalizing(['DESIGN', 'PHOTO'], array_column($notices, 'taskId'));
         $team = ['id' => 'DESIGN', '_version' => 1, 'department' => 'المهمات',
             'sharedTeamContainer' => true, 'status' => 'shared_container', 'assignmentMode' => 'shared_team'];
         $member = ['parentTaskId' => 'DESIGN', 'sharedNodeType' => 'member', 'assignmentMode' => 'manager_assigned'] + $unit;
