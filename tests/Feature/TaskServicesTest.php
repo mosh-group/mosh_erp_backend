@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{AuditEvent, Employee, Service, Task, User};
+use App\Models\{AuditEvent, Customer, Employee, Service, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -59,8 +59,10 @@ final class TaskServicesTest extends TestCase
     public function test_scoped_creator_can_add_services_atomically_without_expanding_company_task_access(): void
     {
         $actor = $this->signInAs('SCOPED-SALES', 'EMP/00496', 'المبيعات', 'role_manager');
+        Customer::create(['id' => 'client-1', 'data' => ['name' => 'شركة تجريبية']]);
         $this->postJson('/api/tasks', [
             'id' => 'OWN-NEW', 'title' => 'New design task', 'department' => 'التصميم',
+            'customerId' => 'client-1',
             'assignmentMode' => 'manager', 'creatorId' => 'FORGED',
         ])->assertCreated();
         $this->assertSame($actor->id, Task::findOrFail('OWN-NEW')->data['creatorId']);

@@ -13,6 +13,7 @@ class Records
     }
     public static function scalarFields(string $resource): array {
         $structured=['dueRule','cancellation','taskServices','r34Approval','archiveHistory','leaveUsedBeforeSystemByYear','lines','optional','quoteBuilder','followupNotes','chatter','secondaryContacts','marketingProfile','members','history','workTiming','workChat','attachments','sharedDistribution','sharedMembers','sharedDepartments','documents','statusHistory','resignationHistory','leaveRecords','attendanceRecords','delayRecords','disciplinaryRecords','rewardRecords','evaluationRecords','payrollRecords','assets','issuedAssets','auditTrail','performanceWeights','hrNoticeArchive','offboarding','data','route','levels','payload','recipientIds','recipientSnapshots','readBy','readAtBy','clauses','signatures','commonClauses','typeClauses','customClauses','dutyClauses','conditionClauses','activities','statuses','operation18','finance21','calculation','payroll23','columns','blocks','candidates'];
+        if ($resource === 'tasks') array_push($structured, 'socialKeyAccountIds', 'socialFlow');
         if (in_array($resource,['journal-entries','payroll-hours'],true)) $structured[]='source';
         $spec=self::spec($resource);
         foreach ($spec['example']??[] as $key=>$value) if (is_array($value)) $structured[]=$key;

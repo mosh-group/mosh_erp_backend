@@ -44,7 +44,9 @@ class TransactionController extends Controller
                 if ($data && !str_starts_with($c['resource'],'settings/')) {
                     if (!RecordAccess::readable($r->user(),$c['resource'],$data)
                         && !self::canReturnExecutionUpdate($r->user(), $c)) {
-                        if ($receipt=self::followUpReceipt($r->user(),$c)) $public[]=$receipt;
+                        if ($c['resource'] === 'tasks' && $c['before'] === null && !empty($data['socialFlow'])) {
+                            $public[] = ['resource' => 'tasks', 'id' => $c['id'], 'data' => null, 'outcome' => 'task_created'];
+                        } elseif ($receipt=self::followUpReceipt($r->user(),$c)) $public[]=$receipt;
                         continue;
                     }
                     $data=RecordAccess::document($r->user(),$c['resource'],$data);

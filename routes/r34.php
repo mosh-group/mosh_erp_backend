@@ -4,6 +4,7 @@ use App\Http\Controllers\R34WorkflowController as W;
 use App\Http\Controllers\TaskServicesController;
 use App\Http\Controllers\SalesTaskBillingController;
 use App\Http\Controllers\KeyAccountTaskController;
+use App\Http\Controllers\SocialSubtaskController;
 Route::prefix('r34')->group(function(){
     Route::get('hierarchy',[W::class,'hierarchy']);Route::put('hierarchy',[W::class,'saveHierarchy']);
     Route::get('approvals',[W::class,'inbox']);Route::post('approvals/hr',[W::class,'hrDecision']);
@@ -26,4 +27,7 @@ Route::prefix('r34')->group(function(){
     Route::post('sales-task-billing/{task}/draft', [SalesTaskBillingController::class, 'draft'])->where('task', '.+');
     Route::get('key-account/tasks', [KeyAccountTaskController::class, 'index']);
     Route::post('key-account/tasks/{task}', [KeyAccountTaskController::class, 'perform'])->where('task', '.+');
+    Route::get('social-subtasks/options', [SocialSubtaskController::class, 'options']);
+    Route::get('social-subtasks/{task}', [SocialSubtaskController::class, 'show'])->where('task', '.+');
+    Route::post('social-subtasks/{task}', [SocialSubtaskController::class, 'perform'])->where('task', '.+');
 });

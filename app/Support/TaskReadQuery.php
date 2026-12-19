@@ -18,6 +18,28 @@ final class TaskReadQuery
         return new self(in_array((new Task)->getConnection()->getDriverName(), ['mysql', 'mariadb'], true));
     }
 
+    // A shared social subtask is one row. The additional recipients can see it
+    // only until a key account takes it or hands it off. This grants no write rights.
+    private static function includeSocialQueue(Builder|QueryBuilder $owners, User $user, string $action = 'list'): void
+    {
+        if (KeyAccountTaskFlow::employee($user)?->data['department'] !== 'السوشال ميديا'
+            || RecordAccess::taskDepartmentAccess($user, 'السوشال ميديا', $action) === 'none') return;
+        $owners->orWhere(fn ($queue) => $queue->where('status', 'in_progress')
+            ->where('department', 'السوشال ميديا')
+            ->where('data->employeeState', 'new')
+            ->where('data->socialFlow->stage', 'key_account')
+            ->whereJsonLength('data->socialFlow->keyAccountIds', '>', 1)
+            ->whereJsonContains('data->socialFlow->keyAccountIds', (string) $user->employee_id));
+    }
+
+    public static function assignedInbox(Builder|QueryBuilder $query, User $user): Builder|QueryBuilder
+    {
+        return $query->where(function ($owners) use ($user) {
+            $owners->where('employee_id', $user->employee_id);
+            self::includeSocialQueue($owners, $user, 'details');
+        });
+    }
+
     public function visibleTo(User $user, array $filters = []): Builder
     {
         $query = $this->undeleted();
@@ -34,7 +56,10 @@ final class TaskReadQuery
         if (($filters['scope'] ?? null) === 'mine') {
             // The explicit resource scope historically uses employeeId before assigneeId.
             $owner = $this->binary('COALESCE('.$this->scalar('employeeId').', '.$this->scalar('assigneeId').", '')");
-            $query->whereRaw("$owner = ?", [(string)$user->employee_id]);
+            $query->where(function (Builder $owners) use ($owner, $user) {
+                $owners->whereRaw("$owner = ?", [(string)$user->employee_id]);
+                self::includeSocialQueue($owners, $user);
+            });
             if (!$user->employee_id) $query->whereRaw('1 = 0');
         } elseif (($filters['scope'] ?? null) === 'department') {
             $query->whereRaw($this->binary("COALESCE($department, '')").' = ?', [$user->department]);
@@ -103,8 +128,9 @@ final class TaskReadQuery
                 return;
             }
             $acting = DepartmentManagers::actingDepartments($user);
-            $query->where(function (Builder $candidates) use ($acting, $department, $owner, $employee) {
+            $query->where(function (Builder $candidates) use ($acting, $department, $owner, $employee, $user) {
                 $candidates->whereRaw("$owner = ?", [$employee]);
+                self::includeSocialQueue($candidates, $user);
                 if ($acting) $candidates->orWhere(fn (Builder $cover) => $this->whereDepartments($cover, $department, $acting));
             });
             if (!$acting && empty($user->data['moduleOverrides'])) return;
@@ -117,9 +143,10 @@ final class TaskReadQuery
             ));
             $departments = array_unique(array_merge([(string)$user->department], $managed));
             if (in_array('', $departments, true)) $departments[] = null;
-            $query->where(function (Builder $candidates) use ($department, $departments, $owner, $employee) {
+            $query->where(function (Builder $candidates) use ($department, $departments, $owner, $employee, $user) {
                 $this->whereDepartments($candidates, $department, $departments);
                 if ($employee !== '') $candidates->orWhereRaw("$owner = ?", [$employee]);
+                self::includeSocialQueue($candidates, $user);
             });
         }
 
@@ -139,11 +166,14 @@ final class TaskReadQuery
             return;
         }
 
-        $query->where(function (Builder $visible) use ($department, $all, $mine, $owner, $employee, $scope) {
+        $query->where(function (Builder $visible) use ($department, $all, $mine, $owner, $employee, $scope, $user) {
             if ($all) $visible->where(fn(Builder $allRows) => $this->whereDepartments($allRows, $department, $all));
             if ($mine) {
-                $visible->orWhere(function (Builder $ownRows) use ($department, $mine, $owner, $employee, $scope) {
-                    if ($scope !== 'mine') $ownRows->whereRaw("$owner = ?", [$employee]);
+                $visible->orWhere(function (Builder $ownRows) use ($department, $mine, $owner, $employee, $scope, $user) {
+                    if ($scope !== 'mine') $ownRows->where(function (Builder $owners) use ($owner, $employee, $user) {
+                        $owners->whereRaw("$owner = ?", [$employee]);
+                        self::includeSocialQueue($owners, $user);
+                    });
                     $ownRows->where(fn(Builder $ownDepartments) => $this->whereDepartments($ownDepartments, $department, $mine));
                 });
             }
@@ -158,6 +188,22 @@ final class TaskReadQuery
             $query->whereRaw($this->binary($department)." IN ($placeholders)", $names);
         }
         if (in_array(null, $values, true)) $query->orWhereRaw("$department IS NULL");
+    }
+
+    // Both task lists have their own permission boundaries. Only derive names from
+    // the already scoped query, before narrowing the list to a single customer.
+    public function filterCustomer(Builder $query, array $filters): array
+    {
+        $name = $this->binary('TRIM('.$this->scalar('customer').')');
+        $meta = [];
+        if (!empty($filters['includeCustomers'])) {
+            $meta['customers'] = (clone $query)->reorder()->toBase()
+                ->whereRaw("$name <> ''")->distinct()->selectRaw("$name AS customer_name")
+                ->pluck('customer_name')->all();
+        }
+        $customer = trim($filters['customer'] ?? '');
+        if ($customer !== '') $query->whereRaw("$name = ?", [$customer]);
+        return $meta;
     }
 
     public function ordered(Builder $query, array $filters = []): Builder
@@ -277,7 +323,10 @@ final class TaskReadQuery
         $employeeId = (string) $user->employee_id;
         if (!$user->active || $employeeId === '') return [];
 
-        $rows = $this->ordered($this->undeleted()->whereRaw($this->taskOwner().' = ?', [$employeeId]))
+        $rows = $this->ordered($this->undeleted()->where(function (Builder $owners) use ($employeeId, $user) {
+            $owners->whereRaw($this->taskOwner().' = ?', [$employeeId]);
+            self::includeSocialQueue($owners, $user, 'details');
+        }))
             ->get()->filter(fn (Task $task) => RecordAccess::readable($user, 'tasks', $task->document(), 'details'));
         return $this->documents($user, $rows);
     }

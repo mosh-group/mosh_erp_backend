@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, Task, User};
+use App\Models\{Customer, Employee, Quotation, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -14,6 +14,7 @@ final class SalesTaskCreationScopeTest extends TestCase
     {
         parent::setUp();
         $this->seed();
+        Customer::create(['id' => 'client-1', 'data' => ['name' => 'شركة تجريبية']]);
     }
 
     private function signInAs(string $id, string $employeeId, string $username, string $department = 'المبيعات'): User
@@ -49,6 +50,8 @@ final class SalesTaskCreationScopeTest extends TestCase
         return $extras + [
             'id' => $id,
             'title' => 'Fixture task '.$id,
+            'customerId' => 'client-1',
+            'customer' => 'شركة تجريبية',
             'department' => $department,
             'status' => 'in_progress',
             'assignmentMode' => 'manager',
@@ -66,6 +69,54 @@ final class SalesTaskCreationScopeTest extends TestCase
                 'data' => $task,
             ], $tasks),
         ], ['Idempotency-Key' => $requestId]);
+    }
+
+    public function test_new_tasks_need_a_registered_customer_for_direct_and_distributed_creation(): void
+    {
+        $this->signInAs('other-sales', 'OTHER-EMPLOYEE', 'other_sales');
+        Customer::create(['id' => 'inactive', 'data' => ['name' => 'شركة مؤرشفة', 'active' => false]]);
+        $base = ['id' => 'ROOT', 'title' => 'Design', 'department' => 'التصميم', 'status' => 'in_progress'];
+        foreach ([[], ['customer' => '   '], ['customer' => 'Unknown'], ['customerId' => 'missing'],
+            ['customerId' => 'client-1', 'customer' => 'Wrong name'], ['customerId' => 'inactive']] as $fields) {
+            $this->postJson('/api/tasks', $base + $fields)->assertUnprocessable();
+        }
+        $this->batch([$this->task('FIRST', 'التصميم'), $base + ['sharedDistributionRoot' => true]],
+            'missing-client-batch')->assertUnprocessable()->assertJsonPath('message', 'اختر العميل قبل إنشاء المهمة.');
+        $this->assertSame(0, Task::count());
+
+        $this->postJson('/api/tasks', $base + ['customerId' => 'client-1'])->assertCreated();
+        $this->postJson('/api/tasks', ['id' => 'NAME', 'customer' => 'شركة تجريبية'] + $base)->assertCreated();
+        foreach (['ROOT', 'NAME'] as $id) {
+            $task = Task::findOrFail($id);
+            $this->assertSame('client-1', $task->customer_id);
+            $this->assertSame('client-1', $task->data['customerId']);
+            $this->assertSame('شركة تجريبية', $task->data['customer']);
+        }
+    }
+
+    public function test_order_client_is_retained_and_legacy_tasks_still_accept_edits_and_subtasks(): void
+    {
+        $this->signInAs('other-sales', 'OTHER-EMPLOYEE', 'other_sales');
+        Quotation::create(['id' => 'ORDER', 'customer_id' => 'client-1', 'data' => ['status' => 'order', 'customer' => 'شركة تجريبية']]);
+        $base = ['title' => 'Design', 'department' => 'المبيعات', 'status' => 'in_progress'];
+        $this->postJson('/api/tasks', $base + ['id' => 'ORDER-TASK', 'salesOrderId' => 'ORDER'])->assertCreated();
+        $this->assertSame('شركة تجريبية', Task::findOrFail('ORDER-TASK')->data['customer']);
+        $this->postJson('/api/tasks', $base + ['salesOrderId' => 'ORDER', 'customer' => 'Different'])->assertUnprocessable();
+        Quotation::create(['id' => 'DRAFT', 'customer_id' => 'client-1', 'data' => ['status' => 'draft', 'customer' => 'شركة تجريبية']]);
+        $this->postJson('/api/tasks', $base + ['salesOrderId' => 'DRAFT'])->assertUnprocessable();
+
+        Task::create(['id' => 'LEGACY', 'version' => 1, 'data' => $base, 'department' => 'المبيعات', 'status' => 'in_progress']);
+        $this->patchJson('/api/tasks/LEGACY', ['_version' => 1, 'description' => 'With no customer'])->assertOk();
+        $this->postJson('/api/tasks', $base + ['id' => 'CHILD', 'parentTaskId' => 'LEGACY'])->assertCreated();
+    }
+
+    public function test_selecting_a_customer_by_id_cannot_disclose_an_inaccessible_client(): void
+    {
+        $this->signInAs('design-manager', 'DESIGN-MANAGER', 'design_manager', 'التصميم');
+        $this->getJson('/api/customers')->assertOk()->assertJsonCount(0, 'data');
+        $this->postJson('/api/tasks', ['title' => 'Design', 'department' => 'التصميم', 'customerId' => 'client-1'])
+            ->assertForbidden()->assertJsonMissing(['customer' => 'شركة تجريبية']);
+        $this->assertSame(0, Task::count());
     }
 
     public function test_sales_users_share_the_standard_creation_flow_without_sharing_billing_rights(): void

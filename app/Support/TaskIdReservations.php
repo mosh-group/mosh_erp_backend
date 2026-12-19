@@ -14,7 +14,7 @@ final class TaskIdReservations
     public static function mayReserve(User $user): bool
     {
         if (!$user->active) return false;
-        if ($user->root() || $user->globalPermission('createTasks')) return true;
+        if ($user->root() || $user->globalPermission('createTasks') || SocialSubtaskFlow::canCreate($user)) return true;
 
         $departments = array_merge(
             [(string)$user->department],

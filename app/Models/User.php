@@ -182,6 +182,7 @@ class User extends LaravelUser implements Authenticatable
             'canAccessPublishingCalendar'=>\App\Support\PublishingCalendar::canAccess($this),
             'canAccessCompanyFollowup'=>\App\Support\CompanyFollowup::canAccess($this),
             'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
+            'canCreateSocialSubtask'=>\App\Support\SocialSubtaskFlow::canCreate($this),
             'personalTaskCreate'=>$this->globalPermission('personalTaskCreate'),
             'personalTaskCompleted'=>$this->globalPermission('personalTaskCompleted'),
             'canPublishPersonalTask'=>\App\Support\PersonalTask::canPublish($this),
