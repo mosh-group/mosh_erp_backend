@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, Setting, Task, User};
+use App\Models\{Customer, Employee, Setting, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -15,6 +15,7 @@ final class DepartmentTaskRoutingTest extends TestCase
     {
         parent::setUp();
         $this->seed();
+        Customer::create(['id' => 'client-1', 'data' => ['name' => 'شركة تجريبية']]);
         $this->employee('manager', 'التصميم');
         $this->employee('photo', 'التصوير', 'Same Name');
         $this->employee('design', 'التصميم', 'Same Name');
@@ -41,7 +42,8 @@ final class DepartmentTaskRoutingTest extends TestCase
         $actor = User::create([
             'id' => 'user-'.$id, 'name' => $id, 'username' => 'user_'.$id, 'department' => $department,
             'role_id' => 'role_manager', 'employee_id' => $id, 'password' => 'Fixture-strong-password1',
-            'active' => true, 'is_root' => false, 'must_change' => false, 'auth_version' => 1, 'version' => 1, 'data' => [],
+            'active' => true, 'is_root' => false, 'must_change' => false, 'auth_version' => 1, 'version' => 1,
+            'data' => ['moduleOverrides' => ['sales' => ['view' => true, 'list' => true]]],
         ]);
         $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => time()]);
     }
@@ -49,6 +51,7 @@ final class DepartmentTaskRoutingTest extends TestCase
     private function task(string $id, string $department = 'التصميم'): array
     {
         return ['id' => $id, 'title' => 'Fixture '.$id, 'department' => $department,
+            'customerId' => 'client-1', 'customer' => 'شركة تجريبية',
             'status' => 'in_progress', 'employeeState' => 'new', 'assignmentMode' => 'manager'];
     }
 

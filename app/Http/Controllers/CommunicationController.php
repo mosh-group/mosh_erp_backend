@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,StoredFile,FileLink};
-use App\Support\{Audit,R19Store};
+use App\Support\{Audit,R19Store,TaskReadQuery};
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
@@ -39,7 +39,10 @@ class CommunicationController extends Controller
  public function counts(Request $r) {
   self::guard($r->user());$q=$this->query($r->user())->whereNull('p.read_at')->where('p.is_sender',false)->where('p.box','!=','trash');
   $user=$r->user();
-  $tasks=$user->employee_id ? DB::table('tasks')->where('employee_id',$user->employee_id)->where('status','in_progress')->whereNull('data->deletedAt')->get(['id','department','version'])->filter(fn($t)=>$user->allows(\App\Models\User::departmentApp((string)$t->department),'details'))->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values() : [];
+  $tasks=$user->employee_id ? TaskReadQuery::assignedInbox(DB::table('tasks'),$user)
+   ->where('status','in_progress')->whereNull('data->deletedAt')->get(['id','department','version'])
+   ->filter(fn($t)=>$user->allows(User::departmentApp((string)$t->department),'details'))
+   ->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values() : [];
   $latestIncoming = [];
   foreach (['chat', 'mail'] as $kind) {
    $latest = (clone $q)->where('m.kind', $kind)->select('m.id', 'm.created_at')

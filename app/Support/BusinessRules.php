@@ -1,6 +1,6 @@
 <?php
 namespace App\Support;
-use App\Models\{User,Task,Employee,HrRequest,EmploymentContract,Quotation,Invoice,FinancialDocument,Announcement,Setting,Recognition,OffboardingCase};
+use App\Models\{User,Task,Customer,Employee,HrRequest,EmploymentContract,Quotation,Invoice,FinancialDocument,Announcement,Setting,Recognition,OffboardingCase};
 use Illuminate\Database\Query\Expression;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Validator;
@@ -216,6 +216,7 @@ class BusinessRules
         if (!$old || ($old['department'] ?? '') === $destination
             || !in_array($old['status'] ?? 'in_progress', $open, true)
             || !in_array($task['status'] ?? 'in_progress', $open, true)
+            || \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $task['id'])
             || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $task['id'])) return;
 
         self::need(empty($old['sharedDistributionChild']), 'لا يمكن تغيير قسم جزء من مهمة مشتركة.');
@@ -234,6 +235,41 @@ class BusinessRules
         $task['employeeState'] = 'new';
         $task['returnedForRevision'] = false;
         unset($task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
+    }
+
+    // Both the regular form and a distribution batch create their root through this path.
+    private static function bindTaskCustomer(User $actor, array &$task): void
+    {
+        $id = $task['customerId'] ?? '';
+        self::need(is_string($id) || is_int($id), 'اختر عميلاً من القائمة.');
+        $id = trim((string) $id);
+        $name = trim($task['customer'] ?? '');
+        $orderId = $task['salesOrderId'] ?? '';
+        self::need(is_string($orderId) || is_int($orderId), 'أمر المبيعات غير صالح.');
+        $inherited = filled($orderId);
+        if ($inherited) {
+            $order = Quotation::find((string) $orderId);
+            self::need((bool) $order, 'أمر المبيعات غير موجود.');
+            abort_unless(RecordAccess::readable($actor, 'quotations', $order->document()), 403);
+            self::need(($order->data['status'] ?? $order->status) === 'order', 'اختر أمر مبيعات معتمداً.');
+            $clientId = (string) ($order->customer_id ?: ($order->data['customerId'] ?? ''));
+            $clientName = trim((string) ($order->data['customer'] ?? ''));
+            self::need($clientId !== '' || $clientName !== '', 'حدّد العميل في أمر المبيعات أولاً.');
+            self::need(($id === '' || $clientId === '' || $id === $clientId)
+                && ($name === '' || $clientName === '' || $name === $clientName), 'العميل لا يطابق أمر المبيعات.');
+            $id = $clientId ?: $id;
+            $name = $clientName ?: $name;
+        }
+
+        self::need($id !== '' || $name !== '', 'اختر العميل قبل إنشاء المهمة.');
+        $customer = $id !== '' ? Customer::find($id) : Customer::where('data->name', $name)->first();
+        self::need($customer && empty($customer->data['deletedAt']) && filled($customer->data['name'] ?? null)
+            && ($inherited || ($customer->data['active'] ?? true)), 'اختر عميلاً مسجلاً ونشطاً.');
+        self::need($name === '' || $name === $customer->data['name'], 'اسم العميل لا يطابق العميل المحدد.');
+        abort_unless($inherited || RecordAccess::readable($actor, 'customers', $customer->document()),
+            403, 'هذا العميل غير متاح لحسابك.');
+        $task['customerId'] = (string) $customer->id;
+        $task['customer'] = $customer->data['name'];
     }
 
     private static function task(User $a,?array $old,array &$d): void {
@@ -270,6 +306,9 @@ class BusinessRules
                 }
             }
         }
+        if (!$old && empty($d['parentTaskId']) && empty($d['customerPackageId']) && !PersonalTask::matches($d)) {
+            self::bindTaskCustomer($a, $d);
+        }
         if (!empty($d['parentTaskId'])) {
             self::need((string)$d['id']!==(string)$d['parentTaskId'],'المهمة لا تكون فرعاً من نفسها.');
             $parent=Task::find($d['parentTaskId']); $seen=[(string)$d['id']];
@@ -288,7 +327,8 @@ class BusinessRules
         $reviewAuthorized = fn () => $executiveReview
             ? PurchaseExecutiveReview::canReview($a, $old)
             : ($a->allows(RecordAccess::module('tasks', $old), 'approve') || $a->manages($old['department'] ?? ''));
-        if ($old&&$state!==$prior&&!$cancellationCommand) {
+        if ($old&&$state!==$prior&&!$cancellationCommand
+            && !\App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])) {
             $reassigned=($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
             if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign')
@@ -307,6 +347,7 @@ class BusinessRules
         TaskExecutionClock::apply($a,$old,$d);
         $running=!empty($d['workTiming']['activeStartedAt']);
         $finishedOwnPublication = false;
+        $finishedSocialPublication = false;
         if (($d['employeeState']??'')==='submitted') {
             self::need(!$running,'أوقف مؤقت العمل قبل التسليم.');
             $department = $old['department'] ?? '';
@@ -318,6 +359,10 @@ class BusinessRules
             $finishedOwnPublication = $justSubmitted && ($old['personalTaskKind'] ?? '') === PersonalTask::PUBLISHING
                 && PersonalTask::ownedBy($a, $old) && User::departmentApp($department) === 'social'
                 && PersonalTask::canPublish($a);
+            if ($justSubmitted && !empty($old['socialFlow'])) {
+                abort_unless(SocialSubtaskFlow::canFinishPublishing($a, $old), 403, 'التسليم لموظف النشر المعتمد فقط.');
+                $finishedSocialPublication = true;
+            }
             $managerFinishedOwnTask = $justSubmitted && !PurchaseExecutiveReview::isRouted($d)
                 && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')
@@ -325,7 +370,7 @@ class BusinessRules
                 && $a->manages($department)
                 && ($isChild || (empty($old['sharedDistributionRoot']) && empty($old['sharedTeamContainer'])
                     && !self::legacyAccountingPackage($old)));
-            if ($managerFinishedOwnTask || $finishedOwnPublication) {
+            if ($managerFinishedOwnTask || $finishedOwnPublication || $finishedSocialPublication) {
                 if (!$isChild) self::requireTaskChildrenFinished($old);
                 $completedAt = now()->toIso8601String();
                 $d['employeeState'] = 'finished';
@@ -337,9 +382,11 @@ class BusinessRules
                     $d['completedAt'] = $completedAt;
                     $d['completedBy'] = $a->name;
                 }
-                $d['history'][] = ['text' => $finishedOwnPublication
-                    ? 'تم إكمال مهمة النشر الشخصية تلقائياً عند التسليم.'
-                    : 'أنهى مدير القسم المهمة التي نفّذها بنفسه.', 'time'=>$completedAt, 'by'=>$a->name];
+                $d['history'][] = ['text' => match (true) {
+                    $finishedSocialPublication => 'تم النشر وإكمال المهمة الفرعية المعتمدة.',
+                    $finishedOwnPublication => 'تم إكمال مهمة النشر الشخصية تلقائياً عند التسليم.',
+                    default => 'أنهى مدير القسم المهمة التي نفّذها بنفسه.',
+                }, 'time'=>$completedAt, 'by'=>$a->name];
                 if (!$isChild && !PersonalTask::matches($old) && self::taskNeedsFollowUp($old)) {
                     self::moveTaskToFollowUp($a, $old, $d);
                 }
@@ -362,7 +409,7 @@ class BusinessRules
         if ($old && ($d['status']??'')!==($old['status']??'')) {
             if ($d['status']==='awaiting_invoice' && self::legacyAccountingPackage($old)) abort_unless($a->allows('accounting','approve'),403);
             if (in_array($d['status'],['awaiting_invoice','completed'],true)) {
-                abort_unless($finishedOwnPublication || $a->root() || $reviewAuthorized(), 403);
+                abort_unless($finishedOwnPublication || $finishedSocialPublication || $a->root() || $reviewAuthorized(), 403);
                 // Child completion is checked after the atomic batch, independent of operation order.
             }
             if ($d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)

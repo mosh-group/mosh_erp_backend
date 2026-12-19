@@ -295,6 +295,8 @@
         "origin",
         "personalTaskKind",
         "keyAccountFlow",
+        "socialKeyAccountIds",
+        "socialFlow",
         "customer",
         "customerId",
         "customerPackageId",

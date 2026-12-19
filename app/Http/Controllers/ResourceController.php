@@ -38,8 +38,9 @@ class ResourceController extends Controller
             return Setting::readOnlySnapshot(function () use ($r, $v) {
                 $tasks = TaskReadQuery::forDatabase();
                 $query = $tasks->ordered($tasks->visibleTo($r->user(), $v), $v);
+                $customerMeta = $tasks->filterCustomer($query, $v);
                 $page = $query->paginate($v['perPage'] ?? 25, ['*'], 'page', $v['page'] ?? 1);
-                return $this->ok($tasks->documents($r->user(), $page->items()), 200, [
+                return $this->ok($tasks->documents($r->user(), $page->items()), 200, $customerMeta + [
                     'page'=>$page->currentPage(), 'perPage'=>$page->perPage(),
                     'total'=>$page->total(), 'lastPage'=>$page->lastPage(),
                 ]);
@@ -65,7 +66,9 @@ class ResourceController extends Controller
         $rules = ['q'=>'nullable|string|max:200','page'=>'sometimes|integer|min:1','perPage'=>'sometimes|integer|between:1,100',
             'order'=>'sometimes|in:asc,desc','sort'=>'nullable|string|max:80','filter'=>'nullable|array',
             'from'=>'nullable|date_format:Y-m-d','to'=>'nullable|date_format:Y-m-d','scope'=>'nullable|in:mine,department,all'];
-        if ($resource === 'tasks') $rules['view'] = 'nullable|in:main';
+        if ($resource === 'tasks') $rules += [
+            'view' => 'nullable|in:main', 'customer' => 'nullable|string|max:500', 'includeCustomers' => 'sometimes|boolean',
+        ];
         $filters = $r->validate($rules);
         $scalar = Records::scalarFields($resource);
         foreach ($filters['filter'] ?? [] as $field => $value) {
@@ -78,21 +81,26 @@ class ResourceController extends Controller
         $filters = $this->listFilters($r, 'tasks');
         return Setting::readOnlySnapshot(function () use ($r, $filters) {
             $tasks = TaskReadQuery::forDatabase();
-            return $this->ok($tasks->summary($tasks->visibleTo($r->user(), $filters)))->header('Cache-Control', 'private, no-store');
+            $query = $tasks->visibleTo($r->user(), $filters);
+            $tasks->filterCustomer($query, ['customer' => $filters['customer'] ?? '']);
+            return $this->ok($tasks->summary($query))->header('Cache-Control', 'private, no-store');
         });
     }
     public function companyTasks(Request $request)
     {
         $filters = $request->validate([
             'q' => 'nullable|string|max:200',
+            'customer' => 'nullable|string|max:500',
+            'includeCustomers' => 'sometimes|boolean',
             'page' => 'sometimes|integer|min:1',
             'perPage' => 'sometimes|integer|between:1,100',
         ]);
         return Setting::readOnlySnapshot(function () use ($request, $filters) {
             $user = $request->user();
             $tasks = TaskReadQuery::forDatabase();
-            $page = $tasks->companyTracking($user, $filters)
-                ->paginate($filters['perPage'] ?? 25, ['*'], 'page', $filters['page'] ?? 1);
+            $query = $tasks->companyTracking($user, $filters);
+            $customerMeta = $tasks->filterCustomer($query, $filters);
+            $page = $query->paginate($filters['perPage'] ?? 25, ['*'], 'page', $filters['page'] ?? 1);
 
             $rows = $page->items();
             $manageableIds = TaskServices::manageableCompanyIds($user, $rows);
@@ -103,7 +111,7 @@ class ResourceController extends Controller
                 }
             }
             unset($document);
-            return $this->ok($documents, 200, [
+            return $this->ok($documents, 200, $customerMeta + [
                 'page' => $page->currentPage(),
                 'perPage' => $page->perPage(),
                 'total' => $page->total(),

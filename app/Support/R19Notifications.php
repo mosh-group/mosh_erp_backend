@@ -102,18 +102,33 @@ final class R19Notifications
     public static function observeTaskChange(User $actor, ?array $previous, ?array $task): void
     {
         $taskId = (string) ($task['id'] ?? $previous['id'] ?? '');
-        $assignee = self::assignee($task ?? []);
-        $priorAssignee = self::assignee($previous ?? []);
-        $assignment = $assignee !== $priorAssignee;
+        $before = self::taskRecipients($previous ?? []);
+        $after = self::taskRecipients($task ?? []);
         $visible = $task !== null && self::routineTaskVisible($task);
-
-        if ($priorAssignee !== '' && ($assignment || !$visible)) {
-            self::removeRoutineNotices($priorAssignee, $taskId);
+        foreach (array_diff($before, $visible ? $after : []) as $former) {
+            self::removeRoutineNotices($former, $taskId);
         }
+        if (!$visible) return;
+        foreach ($after as $assignee) {
+            self::notifyAssignee($actor, $previous, $task, $taskId, $assignee, !in_array($assignee, $before, true));
+        }
+    }
+
+    private static function taskRecipients(array $task): array
+    {
+        $flow = $task['socialFlow'] ?? [];
+        if (($flow['stage'] ?? '') === 'key_account' && ($task['employeeState'] ?? '') === 'new'
+            && count($flow['keyAccountIds'] ?? []) > 1) return $flow['keyAccountIds'];
+        $assignee = self::assignee($task);
+        return $assignee === '' ? [] : [$assignee];
+    }
+
+    private static function notifyAssignee(User $actor, ?array $previous, array $task, string $taskId, string $assignee, bool $assignment): void
+    {
         $open = ['new', 'in_progress'];
         $activeChange = in_array($task['status'] ?? '', $open, true)
             || (!$assignment && in_array($previous['status'] ?? '', $open, true));
-        if (!$visible || !$activeChange || $assignee === '' || $assignee === (string) $actor->employee_id) {
+        if (!$activeChange || $assignee === (string) $actor->employee_id) {
             return;
         }
         if ($assignment && self::isUrgentTask($task)) {
@@ -171,8 +186,14 @@ final class R19Notifications
 
     private static function canSeeRoutineTask(User $user, array $task): bool
     {
-        return self::routineTaskVisible($task) && RecordAccess::taskOwn($user, $task)
+        return self::routineTaskVisible($task) && self::inTaskInbox($user, $task)
             && RecordAccess::readable($user, 'tasks', $task, 'details');
+    }
+
+    private static function inTaskInbox(User $user, array $task): bool
+    {
+        return RecordAccess::taskOwn($user, $task)
+            || (isset($task['socialFlow']) && SocialSubtaskFlow::inQueue($user, $task));
     }
 
     private static function materialTaskChange(array $previous, array $task): bool
@@ -246,7 +267,8 @@ final class R19Notifications
 
     private static function canSeeTask(User $user, array $document): bool
     {
-        return empty($document['deletedAt']) && RecordAccess::own($user, $document)
+        return empty($document['deletedAt']) && (RecordAccess::own($user, $document)
+            || (isset($document['socialFlow']) && SocialSubtaskFlow::inQueue($user, $document)))
             && RecordAccess::readable($user, 'tasks', $document, 'details');
     }
     private static function canReviewTask(User $user, array $task, array $managed): bool
@@ -278,7 +300,7 @@ final class R19Notifications
         }
 
         $responsible = self::assignee($task) !== ''
-            ? RecordAccess::taskOwn($user, $task)
+            ? self::inTaskInbox($user, $task)
             : in_array($task['department'] ?? '', $managed ?? self::managedDepartments($user), true);
 
         return $responsible && RecordAccess::readable($user, 'tasks', $task, 'details');
@@ -321,7 +343,7 @@ final class R19Notifications
         $remindAt = now('Asia/Damascus')->startOfDay();
         $dueToday = $remindAt->toDateString();
         $remindAtIso = $remindAt->toIso8601String();
-        if ($user->employee_id) foreach (Task::where('employee_id', $user->employee_id)->get() as $task) {
+        if ($user->employee_id) foreach (TaskReadQuery::assignedInbox(Task::query(), $user)->get() as $task) {
             $d = $task->document();
             if (($d['dueDate'] ?? '') === $dueToday && self::canSeeDeadlineReminder($user, $d)) {
                 $notice = self::deadlineReminder($user, $d, $dueToday, $remindAtIso);

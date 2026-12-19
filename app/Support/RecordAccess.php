@@ -45,7 +45,8 @@ class RecordAccess
             if (in_array($action, ['list', 'details'], true) && PurchaseExecutiveReview::canReview($u, $d)) return true;
             if ($action === 'details' && PersonalTask::ownedBy($u, $d)) return true;
             $access=self::taskDepartmentAccess($u,$d['department']??null,$action);
-            return $access==='all'||($access==='mine'&&self::taskOwn($u,$d));
+            return $access==='all'||($access==='mine'&&(self::taskOwn($u,$d)
+                || (in_array($action, ['list','details'], true) && isset($d['socialFlow']) && SocialSubtaskFlow::inQueue($u,$d))));
         }
         $m=self::module($resource,$d);
         foreach (['view',$action] as $permission) if (data_get($u->data,'moduleOverrides.'.$m.'.'.$permission)===false) return false;
@@ -268,7 +269,9 @@ class RecordAccess
             if ($action === 'edit' && $u->active && !$u->must_change
                 && (\App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id'])
+                    || \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']))) return;
+            if ($action === 'create' && SocialSubtaskFlow::starts($u, $d)) return;
             if ($action==='create') { abort_unless(PersonalTask::creating($u,$d)||$u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }
             if ($old && PurchaseExecutiveReview::isPending($old) &&
                 ($action === 'delete' || PurchaseExecutiveReview::changesReview($old, $new))) {

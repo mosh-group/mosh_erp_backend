@@ -1,7 +1,7 @@
 <?php
 namespace App\Services\R34;
 use App\Models\User;
-use App\Support\{CustomerPackages, KeyAccountTaskFlow, PersonalTask};
+use App\Support\{CustomerPackages, KeyAccountTaskFlow, PersonalTask, SocialSubtaskFlow};
 /** Guards run on ALL generic task writes, including root and bulk transactions. */
 final class TaskPolicy
 {
@@ -11,6 +11,7 @@ final class TaskPolicy
         PersonalTask::guard($actor, $old, $new);
         CustomerPackages::guardTask($actor, $old, $new);
         KeyAccountTaskFlow::guard($old, $new);
+        SocialSubtaskFlow::guard($actor, $old, $new);
         abort_if(($new['taskServices'] ?? []) !== ($old['taskServices'] ?? []),
             403, 'لا يمكن تغيير الخدمات من نموذج المهمة.');
         if ($old && $actor->taskScope() === 'mine' && User::departmentApp((string)$actor->department) === 'marketing') {

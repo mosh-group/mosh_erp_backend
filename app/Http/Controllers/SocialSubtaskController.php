@@ -1,0 +1,37 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Task;
+use App\Support\SocialSubtaskFlow;
+use Illuminate\Http\Request;
+
+final class SocialSubtaskController extends Controller
+{
+    public function options(Request $request)
+    {
+        abort_unless(SocialSubtaskFlow::canCreate($request->user()), 403);
+        return $this->ok(['keyAccounts' => SocialSubtaskFlow::keyAccounts()])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function show(Request $request, string $task)
+    {
+        $row = Task::findOrFail($task);
+        return $this->ok(SocialSubtaskFlow::options($request->user(), $row->document()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function perform(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'command' => 'required|in:distribute,claim,route,return,review,approve',
+            'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute|array|list|min:1',
+            'department' => 'required_if:command,route|prohibited_unless:command,route|string|max:100',
+            'employeeId' => 'required_if:command,return,approve|prohibited_unless:command,route,return,approve|nullable|string|max:190',
+            'note' => 'nullable|string|max:1000',
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(SocialSubtaskFlow::perform($request->user(), $task, $input));
+    }
+}

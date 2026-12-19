@@ -143,6 +143,34 @@ final class TaskReadQueryTest extends TestCase
         $this->assertMatchesRegularExpression('/from ["\x60]tasks["\x60].*limit 1/s', $sql);
     }
 
+    public function test_customer_options_and_paging_respect_each_task_lists_permissions(): void
+    {
+        $this->seed();
+        $manager = $this->account('client-filter', 'department', [
+            'moduleOverrides' => ['design' => ['view' => false]],
+        ]);
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => $manager->employee_id]]);
+        $this->authenticate($manager);
+        $this->task('one', ['customer' => 'موش', 'title' => 'تصميم']);
+        $this->task('two', ['customer' => 'موش', 'title' => 'تصوير']);
+        $this->task('other', ['customer' => 'موش ميديا', 'title' => 'تصوير']);
+        $this->task('private', ['department' => 'التصميم', 'customer' => 'خاص']);
+        $this->task('deleted', ['customer' => 'محذوف', 'deletedAt' => '2026-10-03']);
+        $this->task('legacy', ['customer' => '']);
+        $this->getJson('/api/task-views/summary?customer='.urlencode('موش'))->assertOk()->assertJsonPath('data.total', 2);
+        foreach (['/api/tasks?view=main&perPage=1', '/api/task-views/company?perPage=1'] as $path) {
+            $query = $path.'&customer='.urlencode('موش');
+            $response = $this->getJson($query.'&includeCustomers=1&page=2')
+                ->assertOk()->assertJsonPath('meta.total', 2)->assertJsonPath('meta.lastPage', 2)
+                ->assertJsonPath('data.0.customer', 'موش');
+            $this->assertEqualsCanonicalizing(['موش', 'موش ميديا'], $response->json('meta.customers'));
+            $this->getJson($query.'&q='.urlencode('تصوير'))->assertOk()
+                ->assertJsonMissingPath('meta.customers')->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', 'two');
+            $this->getJson($path.'&customer='.urlencode('خاص'))->assertOk()->assertJsonPath('meta.total', 0);
+            $this->getJson($path.'&customer[]=bad')->assertUnprocessable();
+        }
+    }
+
     public function test_sql_scopes_and_summary_match_detail_permission_with_legacy_rows(): void
     {
         $this->seed();
