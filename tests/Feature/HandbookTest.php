@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{AuditEvent, Setting, User};
+use App\Models\{AuditEvent, Employee, Setting, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -19,12 +19,19 @@ final class HandbookTest extends TestCase
     {
         parent::setUp();
         $this->seed();
+        config(['mosh.handbook_editor_accounts' => ['guide-hr' => 'hr-person', 'guide-manager' => 'manager-person']]);
     }
 
-    private function login(string $role = 'role_manager', string $department = 'الموارد البشرية', array $overrides = []): User
+    private function login(string $role = 'role_manager', string $department = 'الموارد البشرية', array $overrides = [],
+        ?string $account = null, ?string $employee = null): User
     {
+        if ($employee !== null) {
+            Employee::create(['id' => $employee, 'department' => $department, 'version' => 1,
+                'data' => ['name' => 'Handbook test', 'department' => $department, 'active' => true]]);
+        }
         $actor = User::create([
-            'id' => (string) Str::ulid(), 'username' => (string) Str::ulid(), 'name' => 'Handbook test',
+            'id' => $account ?? (string) Str::ulid(), 'employee_id' => $employee,
+            'username' => (string) Str::ulid(), 'name' => 'Handbook test',
             'role_id' => $role, 'department' => $department, 'is_root' => $role === 'app_programmer',
             'auth_version' => 1, 'active' => true, 'must_change' => false, 'password' => 'Fixture-password-123!',
             'data' => ['moduleOverrides' => $overrides],
@@ -32,6 +39,12 @@ final class HandbookTest extends TestCase
         $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => time()]);
 
         return $actor;
+    }
+
+    private function loginEditor(): User
+    {
+        return $this->login('role_manager', 'الموارد البشرية', ['instructions' => ['view' => false, 'edit' => false]],
+            'guide-hr', 'hr-person');
     }
 
     private function revision(int $version = 0): array
@@ -50,7 +63,7 @@ final class HandbookTest extends TestCase
 
     public function test_default_guide_is_read_without_writes_and_survives_an_hr_save(): void
     {
-        $this->login();
+        $this->loginEditor();
         $this->getJson('/api/bootstrap?section=hr')->assertOk()->assertJsonPath('data.user.canManageHandbook', true);
         $guide = $this->getJson(self::API)->assertOk()->assertHeader('Cache-Control', 'no-store, private')
             ->assertJsonPath('data.canManage', true)->assertJsonPath('data.version', 0)
@@ -65,28 +78,34 @@ final class HandbookTest extends TestCase
             ->assertJsonPath('data.handbook', $guide);
     }
 
-    public function test_only_authorized_hr_and_root_can_edit_and_explicit_read_denials_are_respected(): void
+    public function test_every_active_account_can_read_but_roles_and_overrides_cannot_grant_editing(): void
     {
         $this->getJson(self::API)->assertUnauthorized();
         $this->putJson(self::API, $this->revision())->assertUnauthorized();
         foreach ([
-            ['role_employee', 'المبيعات'],
+            ['role_employee', 'المبيعات', ['instructions' => ['view' => false]]],
             ['role_admin', 'الإدارة'],
+            ['app_programmer', 'الإدارة', [], 'another-root', 'other-person'],
+            ['role_manager', 'الموارد البشرية', ['hr' => ['view' => true, 'edit' => true],
+                'instructions' => ['edit' => true, 'create' => true, 'delete' => true]], 'other-hr', 'second-hr-person'],
             ['role_manager', 'المبيعات', ['hr' => ['view' => true, 'edit' => true]]],
             ['role_manager', 'الموارد البشرية', ['hr' => ['edit' => false]]],
             ['role_manager', 'الموارد البشرية', ['hr' => ['view' => false]]],
         ] as $account) {
             $actor = $this->login(...$account);
+            $this->assertTrue($actor->allows('instructions', 'view'));
+            foreach (['edit', 'create', 'delete'] as $action) $this->assertFalse($actor->allows('instructions', $action));
             $this->assertFalse($actor->document()['canManageHandbook']);
             $this->getJson(self::API)->assertOk()->assertJsonPath('data.canManage', false);
             $this->putJson(self::API, $this->revision() + ['canManage' => true])->assertForbidden();
         }
-        $this->login('role_manager', 'الموارد البشرية', ['instructions' => ['view' => false]]);
-        $this->getJson(self::API)->assertForbidden();
-        $this->putJson(self::API, $this->revision())->assertForbidden();
         $this->assertNull(Setting::find(self::KEY));
 
-        $this->login('app_programmer', 'الإدارة');
+        $manager = $this->login('role_admin', 'الإدارة', ['hr' => ['view' => false, 'edit' => false]],
+            'guide-manager', 'manager-person');
+        $this->assertTrue($manager->document()['canManageHandbook']);
+        $this->assertTrue($manager->allows('instructions', 'edit'));
+        $this->getJson(self::API)->assertOk()->assertJsonPath('data.canManage', true);
         $this->putJson(self::API, $this->revision())->assertOk()->assertJsonPath('data.canManage', true);
         $this->getJson('/api/settings/'.self::KEY)->assertNotFound();
         $this->getJson('/api/bootstrap')->assertOk()->assertDontSee('SamplePolicyText');
@@ -94,9 +113,22 @@ final class HandbookTest extends TestCase
         $this->assertStringNotContainsString('SamplePolicyText', DB::table('transactions')->sole()->changes);
     }
 
+    public function test_an_editor_account_requires_its_own_active_employee(): void
+    {
+        $actor = $this->login('app_programmer', 'الإدارة', [], 'guide-manager', 'replacement');
+        $this->getJson(self::API)->assertOk()->assertJsonPath('data.canManage', false);
+        $this->putJson(self::API, $this->revision())->assertForbidden();
+        $actor = $this->loginEditor();
+        $actor->employee->update(['data' => ['active' => false]]);
+        $this->putJson(self::API, $this->revision())->assertForbidden();
+        $this->assertNull(Setting::find(self::KEY));
+        $actor->active = false;
+        $this->assertFalse($actor->allows('instructions', 'view'));
+    }
+
     public function test_stale_writes_conflict_and_retries_cannot_overwrite_a_newer_or_empty_guide(): void
     {
-        $this->login();
+        $this->loginEditor();
         $create = $this->revision();
         $this->putJson(self::API, $create)->assertOk()->assertJsonPath('data.version', 1);
         $this->putJson(self::API, $create)->assertOk()->assertJsonPath('data.version', 1);
@@ -112,8 +144,9 @@ final class HandbookTest extends TestCase
 
     public function test_authority_is_rechecked_after_acquiring_the_write_lock(): void
     {
-        $actor = $this->login();
-        User::whereKey($actor->id)->update(['department' => 'المبيعات']);
+        $actor = $this->loginEditor();
+        $this->assertTrue($actor->document()['canManageHandbook']);
+        User::whereKey($actor->id)->update(['employee_id' => null]);
         $this->putJson(self::API, $this->revision())->assertForbidden();
         $this->assertNull(Setting::find(self::KEY));
     }
@@ -122,7 +155,7 @@ final class HandbookTest extends TestCase
     {
         $valid = $this->revision();
         $topic = $valid['handbook']['topics'][0];
-        $this->login();
+        $this->loginEditor();
         foreach ([
             ['version', null], ['version', -1], ['requestId', 'short'],
             ['handbook.topics', null], ['handbook.notes', 'bad'], ['handbook.notes.0.topicId', 'missing'],

@@ -97,6 +97,91 @@ final class DepartmentTaskRoutingTest extends TestCase
         $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
     }
 
+    public function test_package_distribution_tracks_remaining_deliverables_for_the_effective_social_manager(): void
+    {
+        $inbox = '/api/r19/notifications';
+        $id = (string) Str::ulid();
+        Setting::create(['id' => '_mosh_private_customer_package_'.$id, 'version' => 1, 'value' => [
+            'id' => $id, 'name' => 'باقة تجريبية', 'number' => 'PKG-000001', 'customerId' => 'client-1',
+            'targets' => ['post' => 1, 'reel' => 1, 'story' => 0], 'createdAt' => now()->toIso8601String(),
+            'budget' => '100.00', 'notes' => 'internal',
+        ]]);
+        $this->employee('social-manager', 'التسويق');
+        $this->signIn('social-manager', 'التسويق');
+        $actor = User::findOrFail('user-social-manager');
+        $rights = ['view' => true, 'list' => true, 'details' => true, 'create' => true];
+        $actor->update(['data' => ['moduleOverrides' => ['marketing' => $rights]]]);
+        $this->actingAs($actor->fresh());
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        Setting::findOrFail('department-managers')->update(['value' => ['السوشال ميديا' => 'social-manager']]);
+        $notice = $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.type', 'customer-package-distribution')
+            ->assertJsonPath('data.items.0.sourceId', $id)->assertJsonPath('data.items.0.details.pendingCount', 2)
+            ->assertJsonMissing(['budget' => '100.00'])->assertJsonMissing(['notes' => 'internal'])->json('data.items.0.id');
+        $this->postJson($inbox.'/'.$notice.'/acknowledge', ['requestId' => 'package-read-01'])
+            ->assertOk()->assertJsonPath('data.inbox.unread', 0);
+        foreach (['post', 'reel'] as $type) {
+            Task::create(['id' => $type, 'version' => 1, 'status' => 'in_progress', 'department' => 'التصميم',
+                'employee_id' => 'design', 'data' => $this->task($type) + [
+                    'assigneeId' => 'design', 'customerPackageId' => $id, 'packageItemType' => $type,
+                ]]);
+            if ($type === 'post') {
+                $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.unread', 0)
+                    ->assertJsonPath('data.items.0.id', $notice)->assertJsonPath('data.items.0.details.pendingCount', 1);
+            }
+        }
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        Task::findOrFail('post')->update(['status' => 'cancelled']);
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items.0.details.pendingCount', 1);
+        $rights['details'] = false;
+        $actor->update(['data' => ['moduleOverrides' => ['marketing' => $rights]]]);
+        $this->actingAs($actor->fresh());
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+    }
+
+    public function test_last_package_item_keeps_a_distribution_alert_when_created_by_its_own_manager(): void
+    {
+        $inbox = '/api/r19/notifications';
+        $this->postJson('/api/tasks', ['assigneeId' => 'manager', 'assignmentMode' => 'manager_self']
+            + $this->task('ORDINARY'))->assertCreated();
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+
+        $this->employee('sales', 'المبيعات');
+        $this->signIn('sales', 'المبيعات');
+        $id = $this->postJson('/api/customer-packages', [
+            'name' => 'باقة واحدة', 'customerId' => 'client-1', 'budget' => '50.00', 'currency' => 'USD',
+            'targets' => ['post' => 1, 'reel' => 0, 'story' => 0], 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->employee('key', 'السوشال ميديا');
+        $this->signIn('key', 'السوشال ميديا');
+        config(['mosh.key_account_task_accounts' => ['user-key' => 'key']]);
+        $this->employee('social-manager', 'التسويق');
+        $this->signIn('social-manager', 'التسويق');
+        Setting::findOrFail('department-managers')->update(['value' => [
+            'السوشال ميديا' => 'social-manager', 'التسويق' => 'social-manager',
+        ]]);
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items.0.type', 'customer-package-distribution');
+        $this->postJson('/api/tasks', $this->task('LAST', 'السوشال ميديا') + [
+            'customerPackageId' => $id, 'packageItemType' => 'post',
+        ])->assertCreated();
+        $task = Task::findOrFail('LAST');
+        $this->assertSame('distribution', $task->data['socialFlow']['stage']);
+        $this->assertSame('social-manager', $task->employee_id);
+        $notice = $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskId', 'LAST')->assertJsonPath('data.items.0.taskEvent', 'assignment')
+            ->assertJsonPath('data.items.0.title', 'مهمة بانتظار التوزيع: Fixture LAST')->json('data.items.0.id');
+        $this->postJson($inbox.'/'.$notice.'/acknowledge', ['requestId' => (string) Str::uuid()])->assertOk();
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.id', $notice)->assertJsonPath('data.unread', 0);
+        $this->postJson('/api/r34/social-subtasks/LAST', [
+            'command' => 'distribute', 'employeeIds' => ['key'], 'version' => $task->version,
+            'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
+        $this->actingAs(User::findOrFail('user-key'));
+        $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.taskId', 'LAST');
+    }
+
     public function test_only_current_manager_with_distribution_rights_sees_existing_queue(): void
     {
         $inbox = '/api/r19/notifications';

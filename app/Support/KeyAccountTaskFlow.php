@@ -95,6 +95,12 @@ final class KeyAccountTaskFlow
                 $flow['sentAt'] = $now;
                 $patch = ($task['employeeState'] ?? '') === 'working' ? ['employeeState' => 'paused'] : [];
                 $history = 'سُجّل إرسال المهمة إلى العميل بانتظار الموافقة.';
+            } elseif ($command === 'approve' && SocialSubtaskFlow::socialRoot($task)) {
+                $patch = SocialSubtaskFlow::clientApproved($actor, $task);
+                $flow['destination'] = 'social_manager';
+                $flow['status'] = 'approved';
+                $flow['approvedAt'] = $now;
+                $history = 'سُجّلت موافقة العميل وأُرسلت المهمة لمدير السوشال ميديا لاعتماد النشر.';
             } else {
                 $destination = $command === 'approve' ? 'publishing' : $input['destination'];
                 $target = config('mosh.key_account_task_destinations.'.$destination);
@@ -159,6 +165,11 @@ final class KeyAccountTaskFlow
 
     private static function handoffTask(array $task): bool
     {
+        if (!empty($task['socialFlow'])) {
+            // Only a single assigned owner can start client tracking, after any team claim.
+            return SocialSubtaskFlow::socialRoot($task) && $task['socialFlow']['stage'] === 'key_account'
+                && count($task['socialFlow']['keyAccountIds'] ?? []) === 1;
+        }
         return !PersonalTask::matches($task) && empty($task['parentTaskId'])
             && empty($task['sharedDistributionRoot']) && empty($task['sharedTeamContainer'])
             && empty($task['sharedDistributionChild']) && ($task['department'] ?? '') !== 'المحاسبة';
@@ -173,6 +184,8 @@ final class KeyAccountTaskFlow
 
         $state = $task['employeeState'] ?? 'new';
         $assigned = self::assigned($actor, $task) && in_array($state, ['new', 'received', 'working', 'paused'], true);
+        // Production and publishing of social items go through the social handoff, never the legacy route.
+        if (SocialSubtaskFlow::socialRoot($task)) return $assigned ? ['send'] : [];
         $followUp = self::tracked($actor, $task) && ($task['department'] ?? '') === 'المهمات'
             && $state === 'finished' && empty($task['assigneeId']);
         return ($assigned || $followUp) ? ['route', 'send'] : [];
@@ -210,6 +223,8 @@ final class KeyAccountTaskFlow
             'customerId' => (string) ($row->customer_id ?: ($task['customerId'] ?? '')),
             'customer' => $customer === '' ? trim((string) ($row->customer?->data['name'] ?? '')) : $customer,
             'department' => $task['department'] ?? '', 'assignee' => $task['assignee'] ?? '',
+            'socialReview' => ($flow['status'] ?? '') === 'approved'
+                ? ($flow['destination'] ?? '') === 'social_manager' : SocialSubtaskFlow::socialRoot($task),
             'flowStatus' => $flow['status'] ?? '', 'sentAt' => $flow['sentAt'] ?? null,
             'approvedAt' => $flow['approvedAt'] ?? null, 'actions' => self::actions($actor, $task),
         ];

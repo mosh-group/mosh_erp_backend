@@ -383,11 +383,13 @@ class BusinessRules
                     $d['completedBy'] = $a->name;
                 }
                 $d['history'][] = ['text' => match (true) {
-                    $finishedSocialPublication => 'تم النشر وإكمال المهمة الفرعية المعتمدة.',
+                    $finishedSocialPublication => $isChild ? 'تم النشر وإكمال المهمة الفرعية المعتمدة.' : 'تم النشر بعد اعتماد مدير السوشال ميديا.',
                     $finishedOwnPublication => 'تم إكمال مهمة النشر الشخصية تلقائياً عند التسليم.',
                     default => 'أنهى مدير القسم المهمة التي نفّذها بنفسه.',
                 }, 'time'=>$completedAt, 'by'=>$a->name];
                 if (!$isChild && !PersonalTask::matches($old) && self::taskNeedsFollowUp($old)) {
+                    // The handoff and approval stay in history. Release the workflow lock for billing.
+                    if ($finishedSocialPublication) unset($d['socialFlow']);
                     self::moveTaskToFollowUp($a, $old, $d);
                 }
             } elseif (PurchaseExecutiveReview::isRouted($d)) {

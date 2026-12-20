@@ -6,12 +6,12 @@ use App\Models\{Employee, Task, User};
 use App\Services\R34\CommandContext;
 use Illuminate\Support\Facades\Validator;
 
-/** A single child moves between teams. Only the server can advance its publishing approval. */
+/** Keep the same task and conversation from intake through publishing. */
 final class SocialSubtaskFlow
 {
     public const COMMAND = 'social-subtask';
     private const SOCIAL = 'السوشال ميديا';
-    private const PRODUCTION = ['التصميم', 'المونتاج', 'التصوير'];
+    public const PRODUCTION = ['التصميم', 'المونتاج', 'التصوير'];
 
     private static function manager(User $actor, string $department): bool
     {
@@ -42,11 +42,55 @@ final class SocialSubtaskFlow
             && empty($task['sharedDistributionChild']) && self::canCreate($actor);
     }
 
+    // This predicate must not grant the subtask creation permission in RecordAccess.
+    public static function socialRoot(array $task): bool
+    {
+        return ($task['department'] ?? '') === self::SOCIAL && empty($task['parentTaskId'])
+            && !PersonalTask::matches($task) && empty($task['sharedDistributionChild'])
+            && empty($task['sharedDistributionRoot']) && empty($task['sharedTeamContainer'])
+            && empty($task['sharedRootTaskId']);
+    }
+
+    private static function assignManager(array &$task): void
+    {
+        $manager = self::socialManager();
+        $task['status'] = 'in_progress';
+        $task['employeeState'] = 'new';
+        $task['assigneeId'] = (string) $manager->id;
+        $task['assignee'] = $manager->data['name'];
+        $task['assignmentMode'] = 'direct';
+        $task['socialFlow'] = ['stage' => 'distribution', 'keyAccountId' => '', 'keyAccountIds' => []];
+    }
+
+    /** Older package items may already be with a Key Account, including submitted work.
+     *  Adopt them only when their next handoff succeeds, never on a read. */
+    public static function legacyStage(User $actor, array $task): ?string
+    {
+        if (!empty($task['socialFlow']) || !self::socialRoot($task)
+            || ($task['status'] ?? '') !== 'in_progress' || !empty($task['archivedAt']) || !empty($task['deletedAt'])
+            || !in_array($task['employeeState'] ?? 'new', ['new', 'received', 'working', 'paused', 'submitted'], true)
+            || in_array($task['keyAccountFlow']['status'] ?? '', ['pending','approved'], true)) return null;
+        if (RecordAccess::taskOwn($actor, $task) && (KeyAccountTaskFlow::employee($actor)?->data['department'] ?? '') === self::SOCIAL) {
+            return 'key_account';
+        }
+        return ($task['employeeState'] ?? '') === 'submitted' && self::manager($actor, self::SOCIAL)
+            && in_array($task['assigneeId'] ?? '', config('mosh.key_account_task_accounts', []), true) ? 'approval' : null;
+    }
+
+    private static function withLegacyFlow(User $actor, array $task): array
+    {
+        if ($stage = self::legacyStage($actor, $task)) {
+            $id = (string) $task['assigneeId'];
+            $task['socialFlow'] = ['stage' => $stage, 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
+        }
+        return $task;
+    }
+
     /** The manager already approved this exact assignment before it reached the publisher. */
     public static function canFinishPublishing(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
-        return ($flow['stage'] ?? '') === 'publishing' && !empty($task['parentTaskId'])
+        return ($flow['stage'] ?? '') === 'publishing'
             && ($task['department'] ?? '') === self::SOCIAL
             && !empty($flow['approvedBy']) && !empty($flow['approvedAt'])
             && ($flow['publisherId'] ?? '') === (string) $actor->employee_id
@@ -54,10 +98,25 @@ final class SocialSubtaskFlow
             && PersonalTask::canPublish($actor);
     }
 
-    /** Selected employees share visibility only until the first claim or handoff. */
+    public static function productionMember(User $actor, array $task): bool
+    {
+        return ($task['socialFlow']['stage'] ?? '') === 'production'
+            && ($task['status'] ?? '') === 'in_progress'
+            && in_array((string) $actor->employee_id, $task['socialFlow']['pendingProductionIds'] ?? [], true)
+            && $actor->active && !$actor->must_change && $actor->employee
+            && BusinessRules::taskEmployeeEligible($actor->employee, $task['department']);
+    }
+
+    /** Production remains shared until each selected member has delivered. */
     public static function inQueue(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
+        if (($flow['stage'] ?? '') === 'production') return self::productionMember($actor, $task);
+        if (($flow['stage'] ?? '') === 'approval') {
+            return self::socialRoot($task) && ($task['status'] ?? '') === 'in_progress'
+                && ($flow['keyAccountId'] ?? '') === (string) $actor->employee_id
+                && (KeyAccountTaskFlow::employee($actor)?->data['department'] ?? '') === self::SOCIAL;
+        }
         return ($flow['stage'] ?? '') === 'key_account' && count($flow['keyAccountIds'] ?? []) > 1
             && ($task['employeeState'] ?? '') === 'new' && ($task['status'] ?? '') === 'in_progress'
             && ($task['department'] ?? '') === self::SOCIAL
@@ -84,6 +143,25 @@ final class SocialSubtaskFlow
         return self::members('key_account_task_accounts');
     }
 
+    /** Offer the same active, reachable employees that the handoff will accept. */
+    private static function productionDirectory(): array
+    {
+        $managers = array_intersect_key(DepartmentManagers::effective(), array_flip(self::PRODUCTION));
+        $accounts = User::with('employee')->where('active', true)->where('must_change', false)
+            ->whereHas('employee', fn ($query) => $query->where(fn ($people) => $people
+                ->whereIn('data->department', self::PRODUCTION)->orWhereIn('id', array_values($managers))))->get();
+        $directory = array_fill_keys(self::PRODUCTION, []);
+        foreach ($accounts as $account) {
+            foreach (self::PRODUCTION as $department) {
+                if (BusinessRules::taskEmployeeEligible($account->employee, $department)
+                    && RecordAccess::taskDepartmentAccess($account, $department, 'details') !== 'none') {
+                    $directory[$department][$account->employee_id] = self::person($account->employee);
+                }
+            }
+        }
+        return $directory;
+    }
+
     /** Both the creator and the social manager select from the same eligible team. */
     private static function selectedNames(mixed $ids): array
     {
@@ -104,7 +182,10 @@ final class SocialSubtaskFlow
     public static function guard(User $actor, ?array $old, array &$task): void
     {
         $id = (string) $task['id'];
-        if (CommandContext::permits(self::COMMAND, $id)) {
+        if (CommandContext::permits(self::COMMAND, $id)
+            || (CommandContext::permits(KeyAccountTaskFlow::COMMAND, $id)
+                && ($task['socialFlow']['stage'] ?? '') === 'approval'
+                && ($old['keyAccountFlow']['status'] ?? '') === 'pending')) {
             unset($task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
             return;
         }
@@ -114,11 +195,19 @@ final class SocialSubtaskFlow
             return;
         }
         abort_if(array_key_exists('socialKeyAccountIds', $task), 403, 'اختيار الكي أكاونت متاح عند إنشاء المهمة الفرعية فقط.');
+        if (!$old && self::socialRoot($task) && in_array($task['status'] ?? 'in_progress', ['in_progress','new'], true)) {
+            self::assignManager($task);
+            return;
+        }
         if (empty($old['socialFlow']) || CommandContext::permits('cancel-task', $id)
             || CommandContext::permits('restore-task', $id)) return;
 
         $flow = $old['socialFlow'];
         $stage = $flow['stage'];
+        if (!empty($flow['pendingProductionIds'])) {
+            abort_unless(($task['assigneeId'] ?? '') === $old['assigneeId'] && ($task['employeeState'] ?? '') === 'new',
+                409, 'كل موظف يسلّم حصته من مسار المهمة الفرعية.');
+        }
         foreach (['parentTaskId', 'department', 'sharedDistributionRoot', 'sharedDistributionChild', 'sharedTeamContainer',
             'sharedRootTaskId', 'sharedNodeType', 'archivedAt', 'customer', 'customerId', 'salesOrderId', 'salesOrderNo'] as $field) {
             abort_if(($old[$field] ?? null) !== ($task[$field] ?? null), 403, 'استخدم مسار المهمة الفرعية للتحويل.');
@@ -134,7 +223,7 @@ final class SocialSubtaskFlow
             foreach ($approved as $field) {
                 abort_if(($old[$field] ?? null) !== ($task[$field] ?? null), 403, 'لا يمكن تغيير المحتوى بعد اعتماد النشر.');
             }
-            // Only the ordinary submit transition can close this child, after its clock stops.
+            // Only the publisher's ordinary submit transition can complete execution.
             abort_unless(($task['status'] ?? '') === ($old['status'] ?? ''), 409, 'يلزم تسليم مهمة النشر قبل إنهائها.');
             return;
         }
@@ -182,10 +271,7 @@ final class SocialSubtaskFlow
         $task['employeeState'] = 'new';
         $task['assignmentMode'] = 'direct';
         if ($ids === [] && $assignee === '') {
-            $manager = self::socialManager();
-            $task['assigneeId'] = (string) $manager->id;
-            $task['assignee'] = $manager->data['name'];
-            $task['socialFlow'] = ['stage' => 'distribution', 'keyAccountId' => '', 'keyAccountIds' => []];
+            self::assignManager($task);
             return;
         }
         self::selectedNames($ids);
@@ -198,13 +284,18 @@ final class SocialSubtaskFlow
         abort_unless($actor->active && !$actor->must_change && !empty($task['socialFlow'])
             && RecordAccess::readable($actor, 'tasks', $task, 'details'), 404);
         if (($task['status'] ?? '') !== 'in_progress' || !empty($task['archivedAt']) || !empty($task['deletedAt'])) return [];
+        if (($task['keyAccountFlow']['status'] ?? '') === 'pending') return [];
         $assigned = RecordAccess::taskOwn($actor, $task) && $actor->employee
             && BusinessRules::taskEmployeeEligible($actor->employee, $task['department']);
         $actions = match ($task['socialFlow']['stage']) {
             'key_account' => self::inQueue($actor, $task) ? ['claim', 'route', 'review']
                 : ($assigned && KeyAccountTaskFlow::employee($actor) ? ['route', 'review'] : []),
-            'production' => $assigned || self::manager($actor, $task['department']) ? ['return'] : [],
-            'approval' => self::manager($actor, self::SOCIAL) ? ['return', 'approve'] : [],
+            'production' => !empty($task['socialFlow']['pendingProductionIds'])
+                ? (self::productionMember($actor, $task)
+                    ? [count($task['socialFlow']['pendingProductionIds']) > 1 ? 'deliver' : 'return'] : [])
+                : ($assigned || self::manager($actor, $task['department']) ? ['return'] : []),
+            'approval' => self::manager($actor, self::SOCIAL) ? ['return', 'approve']
+                : (self::inQueue($actor, $task) ? ['route'] : []),
             default => [],
         };
         if (in_array($task['socialFlow']['stage'], ['distribution', 'key_account'], true)
@@ -216,28 +307,19 @@ final class SocialSubtaskFlow
 
     public static function options(User $actor, array $task): array
     {
+        $task = self::withLegacyFlow($actor, $task);
         $actions = self::actions($actor, $task);
         $data = ['id' => (string) $task['id'], 'version' => $task['_version'], 'actions' => $actions]
             + $task['socialFlow'];
         if (array_intersect(['return', 'distribute'], $actions)) $data['keyAccounts'] = self::keyAccounts();
         if (in_array('approve', $actions, true)) $data['publishers'] = self::members('personal_publishing_accounts');
         if (in_array('route', $actions, true)) {
-            $managers = DepartmentManagers::effective();
-            $people = Employee::whereIn('data->department', self::PRODUCTION)
-                ->orWhereIn('id', array_values(array_intersect_key($managers, array_flip(self::PRODUCTION))))
-                ->get(['id', 'data']);
+            $directory = self::productionDirectory();
             $walid = config('mosh.key_account_task_destinations.design.employeeId');
-            $data['walid'] = null;
-            foreach (self::PRODUCTION as $department) {
-                $employees = [];
-                foreach ($people as $person) {
-                    if (!BusinessRules::taskEmployeeEligible($person, $department)) continue;
-                    $employees[] = self::person($person);
-                    if ($person->id === $walid && $department === 'التصميم') {
-                        $data['walid'] = self::person($person) + ['department' => $department];
-                    }
-                }
-                $data['departments'][] = ['name' => $department, 'employees' => $employees];
+            $data['walid'] = isset($directory['التصميم'][$walid])
+                ? $directory['التصميم'][$walid] + ['department' => 'التصميم'] : null;
+            foreach ($directory as $department => $employees) {
+                $data['departments'][] = ['name' => $department, 'employees' => array_values($employees)];
             }
         }
         return $data;
@@ -247,7 +329,7 @@ final class SocialSubtaskFlow
     {
         $result = R19Store::commit($actor, self::COMMAND.':'.$id, $input, function (string $tx) use ($actor, $id, $input) {
             $row = Task::findOrFail($id);
-            $task = $row->document();
+            $task = self::withLegacyFlow($actor, $row->document());
             $actions = self::actions($actor, $task);
             abort_unless($row->version === (int) $input['version'], 409, 'تغيّرت المهمة. حدّث القائمة ثم أعد المحاولة.');
             abort_unless(in_array($input['command'], $actions, true), 403, 'هذا الإجراء غير متاح لك في هذه المرحلة.');
@@ -263,6 +345,16 @@ final class SocialSubtaskFlow
         $task = Task::findOrFail($id)->document();
         return $result + ['task' => RecordAccess::readable($actor, 'tasks', $task, 'details')
             ? RecordAccess::document($actor, 'tasks', $task) : null];
+    }
+
+    /** Client confirmation is not permission to publish. Reuse the manager review step. */
+    public static function clientApproved(User $actor, array $task): array
+    {
+        abort_unless(self::socialRoot($task) && RecordAccess::taskOwn($actor, $task)
+            && ($task['keyAccountFlow']['status'] ?? '') === 'pending'
+            && ($task['socialFlow']['stage'] ?? 'key_account') === 'key_account', 409);
+        $task['socialFlow'] = ['stage' => 'key_account'];
+        return self::handoff($actor, $task, ['command' => 'review']);
     }
 
     private static function handoff(User $actor, array $task, array $input): array
@@ -290,13 +382,34 @@ final class SocialSubtaskFlow
             case 'route':
                 $department = $input['department'];
                 abort_unless(in_array($department, self::PRODUCTION, true), 422, 'اختر التصميم أو التصوير أو المونتاج.');
+                $ids = $input['employeeIds'] ?? ($id === '' ? [] : [$id]);
+                if ($ids) {
+                    $members = self::productionDirectory()[$department];
+                    abort_if(array_diff($ids, array_keys($members)), 422, 'اختر موظفين متاحين من نفس قسم التنفيذ.');
+                    $id = $ids[0];
+                    if (count($ids) > 1) {
+                        $flow['pendingProductionIds'] = $ids;
+                        $recipients = implode('، ', array_map(fn ($key) => $members[$key]['name'], $ids));
+                    }
+                }
                 $flow['stage'] = 'production';
                 $text = 'حُوّلت للتنفيذ في قسم '.$department;
                 break;
+            case 'deliver':
+                $department = $task['department'];
+                $flow['pendingProductionIds'] = array_values(array_diff($flow['pendingProductionIds'], [(string) $actor->employee_id]));
+                $id = $flow['pendingProductionIds'][0];
+                $text = 'سلّم '.$actor->employee->data['name'].' حصته في قسم '.$department;
+                $recipients = 'المتبقي '.count($flow['pendingProductionIds']);
+                break;
             case 'return':
-                abort_unless(in_array($id, array_column(self::keyAccounts(), 'id'), true), 422, 'اختر موظف كي أكاونت متاحاً.');
-                $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
-                $text = 'أُعيدت إلى الكي أكاونت';
+                $ids = $input['employeeIds'] ?? ($id === '' ? [] : [$id]);
+                $recipients = implode('، ', self::selectedNames($ids));
+                $id = $ids[0];
+                $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => $ids];
+                $text = !empty($task['socialFlow']['pendingProductionIds'])
+                    ? 'سلّم '.$actor->employee->data['name'].' آخر حصة وأُعيدت إلى الكي أكاونت'
+                    : 'أُعيدت إلى الكي أكاونت';
                 break;
             case 'review':
                 $id = (string) self::socialManager()->id;
@@ -321,6 +434,9 @@ final class SocialSubtaskFlow
             $name = $employee->data['name'];
         }
         $note = trim($input['note'] ?? '');
+        if ($command === 'route' && (($task['employeeState'] ?? '') === 'submitted' || $task['socialFlow']['stage'] === 'approval')) {
+            $text = 'سُحب طلب المراجعة السابق و'.$text;
+        }
         $history = $text.' — '.($recipients ?? ($name ?: 'مدير القسم')).($note !== '' ? "\n".$note : '');
         return [
             'department' => $department, 'assigneeId' => $id, 'assignee' => $name,

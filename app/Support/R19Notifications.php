@@ -13,6 +13,7 @@ final class R19Notifications
 {
     private const CIRCULAR_PREFIX = 'r19-administrative-circular:';
     private const ROUTINE_TASK_NOTICE_SOURCE = 'task-transaction-v1';
+    private const PACKAGE_DISTRIBUTION = 'customer-package-distribution';
     public const CLIENT_APPROVAL_REMINDER = 'key-account-client-approval';
 
     public static function publishCircular(User $actor, array $input): array
@@ -120,6 +121,9 @@ final class R19Notifications
     private static function taskRecipients(array $task): array
     {
         $flow = $task['socialFlow'] ?? [];
+        if (($flow['stage'] ?? '') === 'production' && !empty($flow['pendingProductionIds'])) {
+            return $flow['pendingProductionIds'];
+        }
         if (($flow['stage'] ?? '') === 'key_account' && ($task['employeeState'] ?? '') === 'new'
             && count($flow['keyAccountIds'] ?? []) > 1) return $flow['keyAccountIds'];
         $assignee = self::assignee($task);
@@ -131,7 +135,11 @@ final class R19Notifications
         $open = ['new', 'in_progress'];
         $activeChange = in_array($task['status'] ?? '', $open, true)
             || (!$assignment && in_array($previous['status'] ?? '', $open, true));
-        if (!$activeChange || $assignee === (string) $actor->employee_id) {
+        // Creating a package item can put its creator in charge of distribution.
+        // It still needs a handoff, even after the last package target was created.
+        $self = $assignee === (string) $actor->employee_id;
+        $pendingDistribution = $assignment && ($task['socialFlow']['stage'] ?? '') === 'distribution';
+        if (!$activeChange || ($self && !$pendingDistribution)) {
             return;
         }
         if ($assignment && self::isUrgentTask($task)) {
@@ -143,9 +151,9 @@ final class R19Notifications
             return;
         }
 
-        $recipient = User::where('employee_id', $assignee)->where('active', true)
+        $recipient = $self ? $actor : User::where('employee_id', $assignee)->where('active', true)
             ->first(['id', 'employee_id', 'department', 'role_id', 'active', 'is_root', 'must_change', 'data']);
-        if (!$recipient || $recipient->is($actor) || !self::canSeeRoutineTask($recipient, $task)) {
+        if (!$recipient || (!$self && $recipient->is($actor)) || !self::canSeeRoutineTask($recipient, $task)) {
             return;
         }
 
@@ -157,11 +165,17 @@ final class R19Notifications
             return;
         }
         $title = (string) (($task['title'] ?? '') ?: ($task['service'] ?? 'مهمة'));
+        // Keep one assignment alert per handoff, with the manager's actual next action.
+        [$prefix, $message] = match ($assignment ? ($task['socialFlow']['stage'] ?? '') : '') {
+            'distribution' => ['مهمة بانتظار التوزيع: ', 'اختر موظفي السوشال ميديا لتوزيع المهمة عليهم.'],
+            'approval' => ['مهمة بانتظار اعتماد النشر: ', 'راجع المهمة واختر مسؤول النشر عند الاعتماد.'],
+            default => $assignment ? ['مهمة جديدة: ', 'تم إسناد المهمة إليك.']
+                : ['تحديث مهمة: ', 'تم تعديل تفاصيل المهمة المسندة إليك.'],
+        };
         $box['items'][$id] = [
             'id' => $id, 'type' => 'task', 'taskEvent' => $event, 'taskId' => $taskId,
             'eventSource' => self::ROUTINE_TASK_NOTICE_SOURCE,
-            'title' => ($assignment ? 'مهمة جديدة: ' : 'تحديث مهمة: ').$title,
-            'body' => $assignment ? 'تم إسناد المهمة إليك.' : 'تم تعديل تفاصيل المهمة المسندة إليك.',
+            'title' => $prefix.$title, 'body' => $message,
             'recipientIds' => [$assignee],
             'source' => $actor->name, 'sourceId' => '', 'details' => '', 'urgent' => false,
             'createdAt' => (string) ($task['updatedAt'] ?? now()->toIso8601String()),
@@ -292,6 +306,13 @@ final class R19Notifications
         if (!$user->active || !$user->employee_id) return [];
         return array_keys(array_filter(DepartmentManagers::effective(),
             fn ($id, $department) => $id === (string)$user->employee_id && $user->manages($department), ARRAY_FILTER_USE_BOTH));
+    }
+
+    private static function canDistributePackages(User $user, ?array $managed = null): bool
+    {
+        return in_array('السوشال ميديا', $managed ?? self::managedDepartments($user), true)
+            && $user->employee && BusinessRules::taskEmployeeEligible($user->employee, 'السوشال ميديا')
+            && CustomerPackages::permissions($user)['link'];
     }
 
     // The distribution board also accepts tasks assigned directly to its manager.
@@ -459,6 +480,26 @@ final class R19Notifications
             }
         }
         $managed = self::managedDepartments($user);
+        if (self::canDistributePackages($user, $managed)) {
+            // Use the batched progress projection. Once created, each deliverable
+            // has its own assignment notice, even if execution is still pending.
+            foreach (CustomerPackages::index($user)['items'] as $package) {
+                $remaining = 0;
+                foreach ($package['targets'] as $type => $target) {
+                    $remaining += max(0, $target - $package['counts'][$type]['created']);
+                }
+                if (!$remaining) continue;
+                $id = self::id(self::PACKAGE_DISTRIBUTION.':'.$user->id.':'.$package['id']);
+                $result[$id] = [
+                    'id' => $id, 'type' => self::PACKAGE_DISTRIBUTION, 'recipientIds' => [$recipient],
+                    'source' => 'السوشال ميديا', 'sourceId' => $package['id'], 'taskId' => '',
+                    'title' => 'باقة بانتظار التوزيع: '.$package['name'],
+                    'body' => 'عدد المهام المتبقية للإنشاء: '.$remaining,
+                    'details' => ['number' => $package['number'], 'name' => $package['name'], 'pendingCount' => $remaining],
+                    'urgent' => false, 'createdAt' => $package['createdAt'],
+                ];
+            }
+        }
         if ($managed) {
             // Reconcile existing work and changes in manager/leave coverage even
             // when no task write has occurred since the last inbox refresh.
@@ -586,9 +627,12 @@ final class R19Notifications
     }
 
     /** Authorization is checked again for retained delivery snapshots. */
-    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null): bool
+    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null, ?bool $packageManager = null): bool
     {
         if (!$user->active) return false;
+        if (($notice['type'] ?? '') === self::PACKAGE_DISTRIBUTION) {
+            return self::addressed($user, $notice) && ($packageManager ?? self::canDistributePackages($user));
+        }
         if (($notice['type'] ?? '') === self::CLIENT_APPROVAL_REMINDER) {
             return self::addressed($user, $notice) && KeyAccountTaskFlow::employee($user) !== null;
         }
@@ -665,6 +709,10 @@ final class R19Notifications
         $items = is_array($before['items'] ?? null) ? $before['items'] : [];
         $waiting = [];
         foreach ($items as $id => $notice) {
+            if (($notice['type'] ?? '') === self::PACKAGE_DISTRIBUTION) {
+                unset($items[$id]);
+                continue;
+            }
             if (($notice['taskEvent'] ?? '') !== 'distribution') continue;
             unset($items[$id]);
             if (in_array(self::owner($user), $notice['recipientIds'] ?? [], true)) $waiting[$notice['taskId']] = $notice;
@@ -718,7 +766,9 @@ final class R19Notifications
         }
         $boards = in_array('distribution', array_column($items, 'taskEvent'), true)
             ? self::distributionDepartments($user, self::managedDepartments($user)) : [];
-        $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots, $boards));
+        $packageManager = in_array(self::PACKAGE_DISTRIBUTION, array_column($items, 'type'), true)
+            && self::canDistributePackages($user);
+        $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots, $boards, $packageManager));
         $items = array_values($stored + self::activeCirculars($user));
         $unnamed = [];
         foreach ($items as $index => &$item) {
