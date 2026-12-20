@@ -61,6 +61,7 @@ final class TaskReadQuery
         $status = $this->scalar('status');
 
         if (($filters['view'] ?? null) === 'main') {
+            abort_unless($user->canOpenTasksSection(), 403);
             $parent = $this->scalar('parentTaskId');
             $query->whereNull('parent_id')
                 ->whereRaw("COALESCE($parent, '') IN ('', '0')")
