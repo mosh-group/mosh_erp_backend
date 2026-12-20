@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
-use App\Models\{User,StoredFile,FileLink};
-use App\Support\{Audit,R19Store,TaskReadQuery};
+use App\Models\{User,StoredFile,FileLink,Task};
+use App\Support\{Audit,R19Store,SocialSubtaskFlow,TaskReadQuery};
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
@@ -39,9 +39,15 @@ class CommunicationController extends Controller
  public function counts(Request $r) {
   self::guard($r->user());$q=$this->query($r->user())->whereNull('p.read_at')->where('p.is_sender',false)->where('p.box','!=','trash');
   $user=$r->user();
-  $tasks=$user->employee_id ? TaskReadQuery::assignedInbox(DB::table('tasks'),$user)
-   ->where('status','in_progress')->whereNull('data->deletedAt')->get(['id','department','version'])
-   ->filter(fn($t)=>$user->allows(User::departmentApp((string)$t->department),'details'))
+  // Keep normal polling lightweight. Hidden Marketing sections need the actual assignment to check access.
+  $checkAssignment=SocialSubtaskFlow::canReceiveSocialTasks($user)
+   && (!$user->allows('marketing','view') || !$user->allows('marketing','details'));
+  $tasks=$user->employee_id ? TaskReadQuery::assignedInbox(Task::query(),$user)
+   ->where('status','in_progress')->whereNull('data->deletedAt')
+   ->select(['id','department','employee_id','version'])->when($checkAssignment,fn($q)=>$q->addSelect('data'))->get()
+   ->filter(fn($t)=>$checkAssignment && $t->department===SocialSubtaskFlow::MARKETING
+       ? SocialSubtaskFlow::marketingAssignment($user,$t->document())
+       : $user->allows(User::departmentApp((string)$t->department),'details'))
    ->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values() : [];
   $latestIncoming = [];
   foreach (['chat', 'mail'] as $kind) {

@@ -339,7 +339,7 @@ class BusinessRules
                 self::need($prior==='submitted'||!empty($old['sharedDistributionRoot'])||!empty($old['sharedTeamContainer']),'سلّم المهمة للمراجعة أولاً.');
             } else {
                 abort_unless((string)$a->employee_id===(string)($old['assigneeId']??'')
-                    && (PersonalTask::ownedBy($a, $old) || $a->allows(RecordAccess::module('tasks',$old),'status')),
+                    && RecordAccess::canChangeTaskState($a, $old),
                     403,'الإجراء للموظف المكلف فقط.');
                 self::need(in_array($state,['new'=>['received','working'],'received'=>['working'],'working'=>['paused','submitted'],'paused'=>['working','submitted']][$prior]??[],true),'انتقال حالة الموظف غير صالح.');
             }

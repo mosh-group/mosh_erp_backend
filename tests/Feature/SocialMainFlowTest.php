@@ -342,6 +342,69 @@ final class SocialMainFlowTest extends TestCase
             ->assertJsonMissingPath('data.marketingAvailability');
     }
 
+    #[DataProvider('rosters')]
+    public function test_marketing_staff_with_a_hidden_section_receive_only_their_assigned_reel(bool $former): void
+    {
+        if ($former) $this->useFormerDepartment();
+        $names = $former ? ['KEY', 'OTHER'] : ['KEY', 'OTHER', 'UNLISTED'];
+        // The former "my tasks" preset saved a full matrix, including false for other sections.
+        foreach ($names as $name) {
+            User::findOrFail('U-'.$name)->update(['data' => [
+                'taskScope' => 'mine',
+                'moduleOverrides' => [
+                    'marketing' => ['view' => false, 'running' => false, 'details' => false, 'list' => false, 'status' => false],
+                    'social' => ['view' => true, 'running' => true, 'details' => true, 'status' => true, 'list' => false],
+                ],
+            ]]);
+        }
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'باقة شهر 12', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'budget' => '0', 'currency' => 'USD', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'reel', 'title' => 'ريل رقم 1']);
+        foreach ([self::FLOW, '/api/r34/social-subtasks/options'] as $path) {
+            $options = $this->getJson($path)->assertOk()->assertJsonPath('data.marketingAvailability', 'ready');
+            $this->assertEqualsCanonicalizing(array_map(fn ($name) => 'E-'.$name, $names),
+                $options->json('data.marketingEmployees.*.id'));
+        }
+        $this->command('distribute', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertOk();
+        foreach (['KEY', 'OTHER'] as $name) {
+            $this->loginAs($name);
+            $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', true)
+                ->assertJsonPath('data.moduleOverrides.marketing.view', false)
+                ->assertJsonPath('data.canExecuteMarketingAssignment', true);
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+            $this->getJson('/api/communication/counts')->assertOk()->assertJsonPath('data.assignedTasks.0.id', self::ID);
+            $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+            $this->getJson('/api/tasks/'.self::ID)->assertOk();
+            $this->getJson('/api/customer-packages')->assertForbidden();
+            $this->assertSame([], TaskReadQuery::forDatabase()->visibleTo(User::findOrFail('U-'.$name))->pluck('id')->all());
+        }
+        $this->command('claim')->assertOk();
+        $this->loginAs('KEY');
+        $this->getJson('/api/tasks/'.self::ID)->assertNotFound();
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
+        $this->loginAs('OTHER');
+        $this->patchTask(['title' => 'لا يحق له التعديل'])->assertForbidden();
+        $this->patchTask(['employeeState' => 'working'])->assertOk();
+        $this->travel(5)->seconds();
+        $this->patchTask(['employeeState' => 'paused'])->assertOk();
+        $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'text' => 'ملاحظات', 'requestId' => (string) Str::uuid()])->assertOk();
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->getJson('/api/tasks/'.self::ID)->assertNotFound();
+        $this->assignDesigner();
+        $this->finishDesign('OTHER');
+        $this->command('review')->assertOk();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route']);
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('OTHER');
+        $this->getJson('/api/tasks/'.self::ID)->assertNotFound();
+    }
+
     public function test_manager_can_distinguish_empty_department_from_unreachable_accounts_without_receiving_private_data(): void
     {
         $this->createMain();
@@ -353,8 +416,8 @@ final class SocialMainFlowTest extends TestCase
         };
         User::whereKey('U-KEY')->update(['active' => false]);
         User::whereKey('U-OTHER')->update(['must_change' => true]);
-        User::findOrFail('U-UNLISTED')->update(['data' => ['moduleOverrides' => ['marketing' => ['details' => false]]]]);
-        $check('access_denied');
+        config(['mosh.personal_publishing_accounts.U-UNLISTED' => 'E-UNRELATED']);
+        $check('publishing_account');
         User::whereKey('U-UNLISTED')->update(['employee_id' => null]);
         $check('account_unavailable');
         User::whereIn('id', ['U-KEY','U-OTHER'])->update(['employee_id' => null]);
@@ -380,7 +443,7 @@ final class SocialMainFlowTest extends TestCase
         $moved->update(['department' => 'التصميم', 'data' => ['department' => 'التصميم'] + $moved->data]);
         User::whereKey('U-KEY')->update(['active' => false]);
         User::whereKey('U-OTHER')->update(['must_change' => true]);
-        User::findOrFail('U-FOURTH')->update(['data' => ['moduleOverrides' => ['marketing' => ['details' => false]]]]);
+        User::whereKey('U-FOURTH')->update(['employee_id' => null]);
         $this->getJson(self::FLOW)->assertOk()->assertJsonCount(0, 'data.keyAccounts');
         $this->account('NEW', self::MARKETING);
         foreach (['KEY', 'OTHER', 'UNLISTED', 'FOURTH', 'MANAGER', 'FIRAS', 'SHARIF', 'DESIGNER'] as $name) {

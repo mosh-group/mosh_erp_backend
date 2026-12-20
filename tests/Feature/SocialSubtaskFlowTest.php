@@ -203,6 +203,28 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertInbox(false);
     }
 
+    public function test_single_recipient_can_open_and_route_their_subtask_without_access_to_the_department_or_parent(): void
+    {
+        $user = User::findOrFail('U-UNLISTED');
+        $user->update(['data' => ['taskScope' => 'mine', 'moduleOverrides' => [
+            'marketing' => ['view' => false, 'running' => false, 'details' => false, 'status' => false, 'list' => false],
+            'social' => ['view' => true, 'running' => true, 'details' => true, 'status' => true, 'list' => true, 'approve' => true],
+        ]]]);
+        $this->createTask(['socialKeyAccountIds' => [], 'assigneeId' => '', 'assignee' => '', 'assignmentMode' => 'manager'])
+            ->assertCreated();
+        $this->assertContains('E-UNLISTED', $this->detail()->assertOk()->json('data.marketingEmployees.*.id'));
+        $this->command('distribute', ['employeeIds' => ['E-UNLISTED']])->assertOk();
+        $this->signIn('UNLISTED');
+        $this->assertInbox(true);
+        $this->getJson('/api/tasks/PARENT')->assertNotFound();
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['route', 'review']);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canExecuteMarketingAssignment', false);
+        $this->updateTask(['employeeState' => 'working'])->assertForbidden();
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assertInbox(false);
+        $this->detail()->assertNotFound();
+    }
+
     public function test_marketing_manager_can_distribute_the_single_incoming_subtask_to_multiple_key_accounts(): void
     {
         $this->createTask(['socialKeyAccountIds' => [], 'assigneeId' => '', 'assignee' => '', 'assignmentMode' => 'manager'])

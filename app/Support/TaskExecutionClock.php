@@ -98,7 +98,7 @@ final class TaskExecutionClock
         if ($repair) {
             abort_unless($old&&trim((string)$actor->employee_id)!==''&&
                 (string)$actor->employee_id===(string)($old['assigneeId']??'')&&
-                (PersonalTask::ownedBy($actor, $old) || $actor->allows(RecordAccess::module('tasks',$old),'status')),
+                RecordAccess::canChangeTaskState($actor, $old),
                 403,'إصلاح الجلسة للموظف المكلف بصلاحية التنفيذ فقط.');
             BusinessRules::need($prior==='working'&&$running&&!$assigned,'إصلاح التوقيت متاح للمهمة الجاري تنفيذها فقط.');
             abort_if($validStart&&$total!==null,409,'توقيت المهمة سليم بالفعل؛ حدّث البيانات دون إعادة تشغيله.');
