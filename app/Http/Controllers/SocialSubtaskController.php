@@ -24,12 +24,12 @@ final class SocialSubtaskController extends Controller
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([
-            'command' => 'required|in:distribute,claim,route,deliver,return,review,approve',
-            'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute,route,return|prohibits:employeeId|array|list|min:1',
+            'command' => 'required|in:distribute,claim,route,assign,send_manager,send_requester,accept,revise,finalize,deliver,return,review,approve',
+            'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute,return|prohibits:employeeId|array|list|min:1',
             'employeeIds.*' => 'required|string|max:190|distinct:strict',
             'department' => 'required_if:command,route|prohibited_unless:command,route|string|max:100',
-            'employeeId' => 'required_if:command,approve|prohibited_unless:command,route,return,approve|nullable|string|max:190',
-            'note' => 'nullable|string|max:1000',
+            'employeeId' => 'required_if:command,assign,approve|prohibited_unless:command,assign,return,approve|nullable|string|max:190',
+            'note' => 'required_if:command,revise|nullable|string|max:1000',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
         ]);

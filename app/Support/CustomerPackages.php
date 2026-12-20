@@ -90,7 +90,8 @@ final class CustomerPackages
         $versions = [];
         foreach ($tasks as $task) {
             if ($task->parent_id === null) $roots++;
-            if ($task->state === 'submitted' || $task->stage === 'approval') $review++;
+            if ($task->state === 'submitted' || in_array($task->stage,
+                ['production_review', 'requester_review', 'production_approval', 'approval'], true)) $review++;
             $versions[(string) $task->id] = $task->version;
         }
         ksort($versions);
