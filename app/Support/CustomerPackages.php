@@ -2,7 +2,7 @@
 
 namespace App\Support;
 
-use App\Models\{Customer, Setting, Task, User};
+use App\Models\{Customer, Invoice, Setting, Task, User};
 use App\Services\R29\CustomerWork;
 use App\Services\R34\Cancellation;
 use Illuminate\Database\Eloquent\Builder;
@@ -32,21 +32,114 @@ final class CustomerPackages
         ];
     }
 
-    public static function index(User $actor): array
+    public static function index(User $actor, bool $archived = false): array
     {
         abort_unless(self::permissions($actor)['view'], 403);
-        $packages = array_reverse(R19Store::prefixed(self::PREFIX));
+        $packages = array_filter(R19Store::prefixed(self::PREFIX),
+            static fn (array $pkg) => isset($pkg['archive']) === $archived);
 
-        return ['items' => self::project($packages)];
+        return ['items' => self::project(array_reverse($packages))];
     }
 
-    public static function show(User $actor, string $id): array
+    private static function find(string $id, bool $archived = false): array
+    {
+        $package = R19Store::get(self::PREFIX.$id);
+        abort_unless($package && $package['id'] === $id && isset($package['archive']) === $archived, 404);
+        return $package;
+    }
+
+    public static function show(User $actor, string $id, bool $archived = false): array
     {
         abort_unless(self::permissions($actor)['view'], 403);
-        $package = R19Store::get(self::PREFIX.$id);
-        abort_unless($package && $package['id'] === $id, 404, 'الباقة غير موجودة.');
+        return Setting::readOnlySnapshot(function () use ($actor, $id, $archived) {
+            $package = self::find($id, $archived);
+            $detail = self::project([$package], $actor)[0];
+            if (!$archived && Cancellation::isGeneralManager($actor)) {
+                $detail['archivePreview'] = self::preview($package, self::taskTree($id));
+            }
+            return $detail;
+        });
+    }
 
-        return Setting::readOnlySnapshot(fn () => self::project([$package], $actor)[0]);
+    /** Only roots carry the package ID. Follow parent_id through shared teams and ordinary subtasks. */
+    private static function taskTree(string $id): array
+    {
+        $columns = ['id', 'parent_id', 'version', 'status', 'data->employeeState as state',
+            'data->socialFlow->stage as stage', 'data->deletedAt as deletedAt'];
+        $level = Task::whereNull('parent_id')->where('data->customerPackageId', $id)->get($columns);
+        $tasks = [];
+        while ($level->isNotEmpty()) {
+            $parents = [];
+            foreach ($level as $row) {
+                abort_if(isset($tasks[$row->id]), 409, 'تداخلت فروع الباقة. راجع ارتباط المهام أولاً.');
+                $tasks[$row->id] = $row;
+                $parents[] = (string) $row->id;
+            }
+            $level = collect();
+            foreach (array_chunk($parents, 400) as $ids) {
+                $level = $level->concat(Task::whereIn('parent_id', $ids)->get($columns));
+            }
+        }
+        // Never overwrite the original cancellation record of a replaced deliverable.
+        return array_filter($tasks, static fn (Task $t) => !$t->deletedAt && !Cancellation::cancelled($t->getAttributes()));
+    }
+
+    private static function preview(array $package, array $tasks): array
+    {
+        $roots = $review = 0;
+        $versions = [];
+        foreach ($tasks as $task) {
+            if ($task->parent_id === null) $roots++;
+            if ($task->state === 'submitted' || $task->stage === 'approval') $review++;
+            $versions[(string) $task->id] = $task->version;
+        }
+        ksort($versions);
+        return ['roots' => $roots, 'branches' => count($tasks) - $roots, 'review' => $review,
+            'key' => R19Store::hash([$package['id'], $package['_version'], $versions])];
+    }
+
+    public static function archive(User $actor, string $id, array $input): array
+    {
+        abort_unless(self::permissions($actor)['view'] && Cancellation::isGeneralManager($actor), 403);
+        $values = Validator::make($input, [
+            'requestId' => 'required|string', 'previewKey' => 'required|string|size:64',
+            'reason' => 'nullable|string|max:500',
+        ])->validate();
+
+        return R19Store::commit($actor, 'customer-packages:archive:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
+            abort_unless(self::permissions($actor)['view'] && Cancellation::isGeneralManager($actor), 403);
+            $package = self::find($id);
+            $tasks = self::taskTree($id);
+            $preview = self::preview($package, $tasks);
+            abort_unless(hash_equals($preview['key'], $values['previewKey']), 409,
+                'تغيّرت مهام الباقة. حدّث التفاصيل وراجع العدد قبل تأكيد الأرشفة.');
+            self::guardInvoices(array_keys($tasks));
+            $reason = trim($values['reason'] ?? '');
+            $note = 'أرشفة الباقة '.$package['number'].($reason !== '' ? ' — '.$reason : '');
+            Cancellation::archivePackageTasks($actor, $id, array_reverse($tasks), $note, $tx);
+
+            unset($preview['key']);
+            $package['archive'] = $preview + [
+                'at' => now()->toIso8601String(), 'by' => $actor->name, 'reason' => $reason,
+            ];
+            R19Store::put(self::PREFIX.$id, $package, $package['_version']);
+            Audit::record($actor, 'sales', 'customer-packages', $id, 'archive', null, $package['archive'], $tx);
+            return ['id' => $id, 'archived' => true];
+        });
+    }
+
+    private static function guardInvoices(array $ids): void
+    {
+        // Draft invoices may reference a task before its own status changes.
+        foreach (array_chunk($ids, 100) as $chunk) {
+            $linked = Invoice::where(function (Builder $query) use ($chunk) {
+                foreach ($chunk as $id) {
+                    $query->orWhereJsonContains('data->finance21->taskIds', (string) $id);
+                    if (is_int($id)) $query->orWhereJsonContains('data->finance21->taskIds', $id);
+                }
+            })->exists();
+            abort_if($linked, 409, 'إحدى مهام الباقة مرتبطة بفاتورة. لم تُؤرشف الباقة أو أي من مهامها.');
+        }
     }
 
     public static function create(User $actor, array $input): array
@@ -142,6 +235,7 @@ final class CustomerPackages
         }
         $package = R19Store::get(self::PREFIX.$id);
         abort_unless($package && $package['id'] === $id, 422, 'الباقة غير موجودة.');
+        abort_if(isset($package['archive']), 409, 'الباقة مؤرشفة ولا يمكن إضافة مهمة إليها أو استعادتها منفردة.');
         abort_unless(($task['customerId'] ?? null) === $package['customerId'], 422, 'عميل المهمة مختلف عن عميل الباقة.');
         $customer = self::activeCustomer($package['customerId']);
         abort_if(filled($task['customer'] ?? null) && $task['customer'] !== $customer->data['name'],
@@ -203,6 +297,9 @@ final class CustomerPackages
             if ($viewer) $package['tasks'] = [];
             $items[$package['id']] = $package;
         }
+
+        // Archived packages use the frozen counts and the read-only cancellation archive.
+        if (isset($packages[0]['archive'])) return array_values($items);
 
         // Keep chat histories, attachments and billing data out of both projections.
         $fields = ['customerPackageId', 'packageItemType', 'employeeState', 'returnedForRevision'];

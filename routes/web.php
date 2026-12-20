@@ -91,6 +91,7 @@ Route::prefix('api')->group(function () {
         Route::get('customer-packages', [CustomerPackageController::class, 'index']);
         Route::get('customer-packages/{id}', [CustomerPackageController::class, 'show'])->whereUlid('id');
         Route::post('customer-packages', [CustomerPackageController::class, 'store']);
+        Route::post('customer-packages/{id}/archive', [CustomerPackageController::class, 'archive'])->whereUlid('id');
         Route::get('marketing/task-tracking', \App\Http\Controllers\MarketingTaskTrackingController::class);
         Route::get('platform/programs', [PlatformProgramController::class, 'index']);
         Route::get('platform/programs/task-options', [PlatformProgramController::class, 'taskOptions']);
