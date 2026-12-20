@@ -167,7 +167,7 @@ final class R19Notifications
         $title = (string) (($task['title'] ?? '') ?: ($task['service'] ?? 'مهمة'));
         // Keep one assignment alert per handoff, with the manager's actual next action.
         [$prefix, $message] = match ($assignment ? ($task['socialFlow']['stage'] ?? '') : '') {
-            'distribution' => ['مهمة بانتظار التوزيع: ', 'اختر موظفي السوشال ميديا لتوزيع المهمة عليهم.'],
+            'distribution' => ['مهمة بانتظار التوزيع: ', 'اختر موظفي الكي أكاونت من التسويق لتوزيع المهمة عليهم.'],
             'approval' => ['مهمة بانتظار اعتماد النشر: ', 'راجع المهمة واختر مسؤول النشر عند الاعتماد.'],
             default => $assignment ? ['مهمة جديدة: ', 'تم إسناد المهمة إليك.']
                 : ['تحديث مهمة: ', 'تم تعديل تفاصيل المهمة المسندة إليك.'],
@@ -310,8 +310,8 @@ final class R19Notifications
 
     private static function canDistributePackages(User $user, ?array $managed = null): bool
     {
-        return in_array('السوشال ميديا', $managed ?? self::managedDepartments($user), true)
-            && $user->employee && BusinessRules::taskEmployeeEligible($user->employee, 'السوشال ميديا')
+        return in_array(SocialSubtaskFlow::MARKETING, $managed ?? self::managedDepartments($user), true)
+            && $user->employee && BusinessRules::taskEmployeeEligible($user->employee, SocialSubtaskFlow::MARKETING)
             && CustomerPackages::permissions($user)['link'];
     }
 
@@ -492,7 +492,7 @@ final class R19Notifications
                 $id = self::id(self::PACKAGE_DISTRIBUTION.':'.$user->id.':'.$package['id']);
                 $result[$id] = [
                     'id' => $id, 'type' => self::PACKAGE_DISTRIBUTION, 'recipientIds' => [$recipient],
-                    'source' => 'السوشال ميديا', 'sourceId' => $package['id'], 'taskId' => '',
+                    'source' => SocialSubtaskFlow::MARKETING, 'sourceId' => $package['id'], 'taskId' => '',
                     'title' => 'باقة بانتظار التوزيع: '.$package['name'],
                     'body' => 'عدد المهام المتبقية للإنشاء: '.$remaining,
                     'details' => ['number' => $package['number'], 'name' => $package['name'], 'pendingCount' => $remaining],
@@ -504,10 +504,10 @@ final class R19Notifications
             // Reconcile existing work and changes in manager/leave coverage even
             // when no task write has occurred since the last inbox refresh.
             $boards = self::distributionDepartments($user, $managed);
-            $unassigned = Task::whereIn('department', $managed)->whereNull('employee_id')
+            $unassigned = Task::whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $managed)->whereNull('employee_id')
                 ->whereIn('status', ['new', 'in_progress'])
                 ->where(fn ($query) => $query->where('data->dueDate', $dueToday)
-                    ->orWhere(fn ($queue) => $queue->where('status', 'in_progress')->whereIn('department', $boards)));
+                    ->orWhere(fn ($queue) => $queue->where('status', 'in_progress')->whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $boards)));
             foreach ($unassigned->get() as $task) {
                 $d = $task->document();
                 if (in_array(self::waitingDepartment($d), $boards, true)) {
@@ -525,7 +525,7 @@ final class R19Notifications
         $executiveReview = PurchaseExecutiveReview::isReviewer($user);
         $reviewTasks = Task::where('status', 'in_progress')->where('data->employeeState', 'submitted')
             ->where(function ($query) use ($managed, $executiveReview) {
-                $query->whereIn('department', $managed);
+                $query->whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $managed);
                 if ($executiveReview) $query->orWhere(fn ($pending) =>
                     $pending->where('department', PurchaseExecutiveReview::DEPARTMENT)
                         ->where('data->assigneeId', PurchaseExecutiveReview::ASSIGNEE_ID));

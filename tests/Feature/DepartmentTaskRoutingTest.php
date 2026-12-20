@@ -97,6 +97,31 @@ final class DepartmentTaskRoutingTest extends TestCase
         $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
     }
 
+    public function test_hr_sees_the_same_approver_for_marketing_and_publishing_without_renaming_the_employee(): void
+    {
+        $this->employee('lead', 'التسويق', 'اسم السجل الوظيفي');
+        $this->signIn('lead', 'التسويق');
+        User::findOrFail('user-lead')->update(['name' => 'اسم حساب المدير']);
+        Setting::findOrFail('department-managers')->update(['value' => [
+            'التسويق' => 'lead', 'النشر' => 'lead', 'التصميم' => 'manager',
+        ]]);
+
+        $this->employee('hr', 'الموارد البشرية');
+        $this->signIn('hr', 'الموارد البشرية');
+        $hr = User::findOrFail('user-hr');
+        $hr->update(['data' => ['moduleOverrides' => ['hr' => ['view' => true, 'edit' => true]]]]);
+        $this->actingAs($hr->fresh())->getJson('/api/bootstrap?section=hr&tasks=omit')->assertOk()
+            ->assertJsonPath('data.state.departmentManagers.التسويق', 'lead')
+            ->assertJsonPath('data.state.departmentManagers.النشر', 'lead')
+            ->assertJsonMissingPath('data.state.departmentManagers.السوشال ميديا')
+            ->assertJsonPath('data.departmentManagerCoverage.managerDisplayNames', ['lead' => 'اسم حساب المدير']);
+        $this->assertSame('اسم السجل الوظيفي', Employee::findOrFail('lead')->data['name']);
+
+        $hr->update(['data' => ['moduleOverrides' => ['hr' => ['view' => true, 'edit' => false]]]]);
+        $this->actingAs($hr->fresh())->getJson('/api/bootstrap?section=hr&tasks=omit')->assertOk()
+            ->assertJsonCount(0, 'data.departmentManagerCoverage.managerDisplayNames');
+    }
+
     public function test_package_distribution_tracks_remaining_deliverables_for_the_effective_social_manager(): void
     {
         $inbox = '/api/r19/notifications';
@@ -113,7 +138,7 @@ final class DepartmentTaskRoutingTest extends TestCase
         $actor->update(['data' => ['moduleOverrides' => ['marketing' => $rights]]]);
         $this->actingAs($actor->fresh());
         $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
-        Setting::findOrFail('department-managers')->update(['value' => ['السوشال ميديا' => 'social-manager']]);
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => 'social-manager']]);
         $notice = $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')
             ->assertJsonPath('data.items.0.type', 'customer-package-distribution')
             ->assertJsonPath('data.items.0.sourceId', $id)->assertJsonPath('data.items.0.details.pendingCount', 2)
@@ -152,16 +177,16 @@ final class DepartmentTaskRoutingTest extends TestCase
             'name' => 'باقة واحدة', 'customerId' => 'client-1', 'budget' => '50.00', 'currency' => 'USD',
             'targets' => ['post' => 1, 'reel' => 0, 'story' => 0], 'requestId' => (string) Str::uuid(),
         ])->assertCreated()->json('data.id');
-        $this->employee('key', 'السوشال ميديا');
-        $this->signIn('key', 'السوشال ميديا');
+        $this->employee('key', 'التسويق');
+        $this->signIn('key', 'التسويق');
         config(['mosh.key_account_task_accounts' => ['user-key' => 'key']]);
         $this->employee('social-manager', 'التسويق');
         $this->signIn('social-manager', 'التسويق');
         Setting::findOrFail('department-managers')->update(['value' => [
-            'السوشال ميديا' => 'social-manager', 'التسويق' => 'social-manager',
+            'النشر' => 'social-manager', 'التسويق' => 'social-manager',
         ]]);
         $this->getJson($inbox)->assertOk()->assertJsonPath('data.items.0.type', 'customer-package-distribution');
-        $this->postJson('/api/tasks', $this->task('LAST', 'السوشال ميديا') + [
+        $this->postJson('/api/tasks', $this->task('LAST', 'التسويق') + [
             'customerPackageId' => $id, 'packageItemType' => 'post',
         ])->assertCreated();
         $task = Task::findOrFail('LAST');

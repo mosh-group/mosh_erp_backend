@@ -20,7 +20,7 @@ final class MarketingTaskTrackingController extends Controller
 
         $followUp = $request->boolean('followUp');
         if ($followUp) abort_unless($isManager, 403);
-        $departments = $followUp ? [$marketing, 'السوشال ميديا'] : [$marketing];
+        $departments = $followUp ? [$marketing, 'النشر', 'السوشال ميديا'] : [$marketing];
         $previousAssignments = AuditEvent::query()
             ->select('record_id')
             ->where('resource', 'tasks')
@@ -39,7 +39,7 @@ final class MarketingTaskTrackingController extends Controller
                 if ($followUp) {
                     $query->whereIn('data->followUpFromDepartment', $departments);
                 } else {
-                    $query->where(fn ($current) => $current->where('department', $marketing)
+                    $query->where(fn ($current) => $current->whereRaw(\App\Support\SocialDepartments::taskColumn().' = ?', [$marketing])
                         ->when(!$isManager, fn ($assigned) => $assigned->where('employee_id', $employeeId)));
                 }
                 $query->orWhereIn('id', $previousAssignments);

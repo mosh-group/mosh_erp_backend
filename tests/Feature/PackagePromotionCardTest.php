@@ -28,8 +28,8 @@ final class PackagePromotionCardTest extends TestCase
     private function account(string $name): User
     {
         $employee = Employee::create([
-            'id' => 'E-'.$name, 'status' => 'active', 'department' => 'السوشال ميديا',
-            'data' => ['name' => $name, 'department' => 'السوشال ميديا', 'employmentStatus' => 'active', 'active' => true],
+            'id' => 'E-'.$name, 'status' => 'active', 'department' => 'النشر',
+            'data' => ['name' => $name, 'department' => 'النشر', 'employmentStatus' => 'active', 'active' => true],
         ]);
         return User::create([
             'id' => 'U-'.$name, 'name' => $name, 'username' => strtolower($name), 'password' => 'Card-fixture-pass-123!',

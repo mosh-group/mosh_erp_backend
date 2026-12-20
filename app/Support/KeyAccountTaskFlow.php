@@ -95,23 +95,19 @@ final class KeyAccountTaskFlow
                 $flow['sentAt'] = $now;
                 $patch = ($task['employeeState'] ?? '') === 'working' ? ['employeeState' => 'paused'] : [];
                 $history = 'سُجّل إرسال المهمة إلى العميل بانتظار الموافقة.';
-            } elseif ($command === 'approve' && SocialSubtaskFlow::socialRoot($task)) {
+            } elseif ($command === 'approve') {
                 $patch = SocialSubtaskFlow::clientApproved($actor, $task);
                 $flow['destination'] = 'social_manager';
                 $flow['status'] = 'approved';
                 $flow['approvedAt'] = $now;
-                $history = 'سُجّلت موافقة العميل وأُرسلت المهمة لمدير السوشال ميديا لاعتماد النشر.';
+                $history = 'سُجّلت موافقة العميل وأُرسلت المهمة لمدير التسويق لاعتماد النشر.';
             } else {
-                $destination = $command === 'approve' ? 'publishing' : $input['destination'];
+                $destination = $input['destination'];
+                abort_unless(in_array($destination, ['design', 'photo'], true), 403);
                 $target = config('mosh.key_account_task_destinations.'.$destination);
                 $patch = self::assignment($target, $task);
                 $flow['destination'] = $destination;
                 $history = 'حُوّلت المهمة إلى '.$target['label'].'.';
-                if ($command === 'approve') {
-                    $flow['status'] = 'approved';
-                    $flow['approvedAt'] = $now;
-                    $history = 'سُجّلت موافقة العميل وحُوّلت المهمة إلى '.$target['label'].'.';
-                }
             }
             $patch['keyAccountFlow'] = $flow;
             $patch['history'] = [...($task['history'] ?? []), ['text' => $history]];
@@ -223,8 +219,7 @@ final class KeyAccountTaskFlow
             'customerId' => (string) ($row->customer_id ?: ($task['customerId'] ?? '')),
             'customer' => $customer === '' ? trim((string) ($row->customer?->data['name'] ?? '')) : $customer,
             'department' => $task['department'] ?? '', 'assignee' => $task['assignee'] ?? '',
-            'socialReview' => ($flow['status'] ?? '') === 'approved'
-                ? ($flow['destination'] ?? '') === 'social_manager' : SocialSubtaskFlow::socialRoot($task),
+            'socialReview' => ($flow['status'] ?? '') !== 'approved' || ($flow['destination'] ?? '') === 'social_manager',
             'flowStatus' => $flow['status'] ?? '', 'sentAt' => $flow['sentAt'] ?? null,
             'approvedAt' => $flow['approvedAt'] ?? null, 'actions' => self::actions($actor, $task),
         ];

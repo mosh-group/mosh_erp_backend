@@ -295,6 +295,7 @@
         "origin",
         "personalTaskKind",
         "keyAccountFlow",
+        "socialMediaTask",
         "socialKeyAccountIds",
         "socialFlow",
         "customer",

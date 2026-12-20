@@ -1,6 +1,8 @@
 <?php
 namespace App\Models;
 
+use App\Support\SocialDepartments;
+
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Foundation\Auth\User as LaravelUser;
 use Illuminate\Notifications\Notifiable;
@@ -32,11 +34,16 @@ class User extends LaravelUser implements Authenticatable
         return ['data'=>'array','active'=>'boolean','is_root'=>'boolean','must_change'=>'boolean',
             'locked_until'=>'datetime','last_login'=>'datetime','password'=>'hashed','version'=>'integer'];
     }
+    public function getDepartmentAttribute(?string $value): ?string
+    {
+        return SocialDepartments::employee($value, $this->attributes['employee_id'] ?? null, $this->attributes['id'] ?? null);
+    }
+
     public function role() { return $this->belongsTo(Role::class); }
     public function employee() { return $this->belongsTo(Employee::class); }
     public static function departmentApp(string $department): string
     {
-        return ['الإدارة'=>'admin','تكنولوجيا المعلومات'=>'it','قسم تكنولوجيا المعلومات'=>'it','IT'=>'it','الموارد البشرية'=>'hr','المبيعات'=>'sales','التسويق'=>'marketing','السوشال ميديا'=>'social','السوشل ميديا'=>'social','قسم السوشال ميديا'=>'social',
+        return ['الإدارة'=>'admin','تكنولوجيا المعلومات'=>'it','قسم تكنولوجيا المعلومات'=>'it','IT'=>'it','الموارد البشرية'=>'hr','المبيعات'=>'sales','التسويق'=>'marketing','النشر'=>'social','قسم النشر'=>'social','السوشال ميديا'=>'social','السوشل ميديا'=>'social','قسم السوشال ميديا'=>'social',
             'التصميم'=>'design','التصوير'=>'photo','المونتاج'=>'editing','الترويج'=>'promotion',
             'الخدمات الإدارية'=>'logistics','اللوجستيات'=>'logistics','المشتريات'=>'purchases','المحاسبة'=>'accounting',
             'المستودعات العامة'=>'warehouses','المهمات'=>'tasks','MOSH MEDIA'=>'platform'][$department] ?? $department;
@@ -195,6 +202,7 @@ class User extends LaravelUser implements Authenticatable
             'canAccessPublishingCalendar'=>\App\Support\PublishingCalendar::canAccess($this),
             'canAccessCompanyFollowup'=>\App\Support\CompanyFollowup::canAccess($this),
             'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
+            'canReceiveSocialTasks'=>\App\Support\SocialSubtaskFlow::canReceiveSocialTasks($this),
             'canCreateSocialSubtask'=>\App\Support\SocialSubtaskFlow::canCreate($this),
             'personalTaskCreate'=>$this->globalPermission('personalTaskCreate'),
             'personalTaskCompleted'=>$this->globalPermission('personalTaskCompleted'),

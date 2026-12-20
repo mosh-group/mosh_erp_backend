@@ -32,12 +32,11 @@ final class KeyAccountTaskFlowTest extends TestCase
             'mosh.key_account_task_destinations' => [
                 'design' => ['department' => 'التصميم', 'employeeId' => 'E-DESIGN', 'label' => 'Design'],
                 'photo' => ['department' => 'التصوير', 'label' => 'Photography'],
-                'publishing' => ['department' => 'السوشال ميديا', 'employeeId' => 'E-PUBLISHER', 'label' => 'Publisher'],
             ],
         ]);
     }
 
-    private function account(string $name, string $department = 'السوشال ميديا'): User
+    private function account(string $name, string $department = 'التسويق'): User
     {
         $employee = Employee::create([
             'id' => 'E-'.$name, 'department' => $department, 'status' => 'active',
@@ -131,31 +130,32 @@ final class KeyAccountTaskFlowTest extends TestCase
     private function socialManager(): User
     {
         $manager = $this->account('MANAGER');
-        Setting::findOrFail('department-managers')->update(['value' => ['السوشال ميديا' => $manager->employee_id]]);
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => $manager->employee_id, 'النشر' => $manager->employee_id]]);
         config(['mosh.personal_publishing_accounts' => ['U-PUBLISHER' => 'E-PUBLISHER']]);
         return $manager;
     }
 
-    public function test_non_social_client_approval_keeps_the_existing_publishing_route(): void
+    public function test_marketing_client_approval_never_sends_directly_to_a_publisher(): void
     {
         $owner = $this->account('KEY', 'التسويق');
-        $publisher = $this->account('PUBLISHER');
+        $publisher = $this->account('PUBLISHER', 'النشر');
+        $manager = $this->socialManager();
         $task = $this->task('MARKETING', $owner);
         $this->signInAs($owner);
         $this->command($task, 'send', 'marketing-send-client')->assertOk();
         $this->command($task->fresh(), 'approve', 'marketing-approve-client')->assertOk();
-        $this->assertSame($publisher->employee_id, $task->fresh()->employee_id);
-        $this->assertArrayNotHasKey('socialFlow', $task->fresh()->data);
+        $this->assertSame($manager->employee_id, $task->fresh()->employee_id);
+        $this->assertSame('approval', $task->fresh()->data['socialFlow']['stage']);
     }
 
     public function test_social_client_approval_requires_manager_approval_before_publishing(): void
     {
         $owner = $this->account('KEY');
         $manager = $this->socialManager();
-        $publisher = $this->account('PUBLISHER');
+        $publisher = $this->account('PUBLISHER', 'النشر');
         $startedAt = now()->subMinutes(4)->getTimestampMs();
         $task = $this->task('PUBLISH', $owner, [
-            'employeeState' => 'working', 'description' => 'Original copy',
+            'socialMediaTask' => true, 'employeeState' => 'working', 'description' => 'Original copy',
             'workTiming' => ['totalMs' => 500, 'activeStartedAt' => $startedAt, 'activeWorkerId' => $owner->employee_id],
         ]);
         $this->signInAs($owner);
@@ -205,7 +205,7 @@ final class KeyAccountTaskFlowTest extends TestCase
         $this->socialManager();
         $owner = $this->account('KEY');
         $other = $this->account('OTHER');
-        $this->account('PUBLISHER');
+        $this->account('PUBLISHER', 'النشر');
         $taskOne = $this->task('PENDING-A', $owner);
         $taskTwo = $this->task('PENDING-B', $owner);
         $sentAt = Carbon::parse('2026-12-10 08:00:00', 'UTC');

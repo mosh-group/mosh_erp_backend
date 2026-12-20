@@ -57,9 +57,9 @@ final class AccountAccessTest extends TestCase
 
     public function test_personal_task_permissions_default_for_publishers_and_can_be_changed_independently(): void
     {
-        $firas = $this->createAccount('FIRAS', 'السوشال ميديا');
-        $sharif = $this->createAccount('SHARIF', 'السوشال ميديا');
-        $other = $this->createAccount('SOCIAL', 'السوشال ميديا');
+        $firas = $this->createAccount('FIRAS', 'النشر');
+        $sharif = $this->createAccount('SHARIF', 'النشر');
+        $other = $this->createAccount('SOCIAL', 'النشر');
         $root = $this->createAccount('ROOT', 'الإدارة', 'app_programmer', ['is_root' => true]);
         config([
             'mosh.publishing_calendar_accounts' => [$firas->id => $firas->employee_id],
@@ -226,8 +226,8 @@ final class AccountAccessTest extends TestCase
             'data' => ['globalOverrides' => ['manageUsers' => true]],
         ]);
         $employee = Employee::create([
-            'id' => 'EMP-NEW-SOCIAL', 'department' => 'السوشال ميديا', 'version' => 1,
-            'data' => ['name' => 'New Social Employee', 'department' => 'السوشال ميديا', 'active' => true],
+            'id' => 'EMP-NEW-SOCIAL', 'department' => 'النشر', 'version' => 1,
+            'data' => ['name' => 'New Social Employee', 'department' => 'النشر', 'active' => true],
         ]);
         $body = [
             'username' => 'qa_new_social', 'name' => 'New Social Employee',
@@ -241,7 +241,7 @@ final class AccountAccessTest extends TestCase
         $this->postJson('/api/users', array_replace($body, ['roleId'=>'role_manager']))->assertForbidden();
         $this->postJson('/api/users', array_replace($body, ['taskScope'=>'department']))->assertForbidden();
         $created = $this->postJson('/api/users', $body)->assertCreated()
-            ->assertJsonPath('data.department', 'السوشال ميديا')
+            ->assertJsonPath('data.department', 'النشر')
             ->assertJsonPath('data.employeeId', $employee->id)
             ->json('data.id');
         $this->patchJson('/api/users/'.$created, ['_version'=>1, 'name'=>'Changed'])->assertForbidden();
@@ -255,12 +255,12 @@ final class AccountAccessTest extends TestCase
         $design = $this->createAccount('DESIGN_PICKER', 'التصميم', 'role_manager', [
             'data' => ['globalOverrides' => ['manageUsers' => true]],
         ]);
-        $frozen = $this->createAccount('FROZEN_PICKER', 'السوشال ميديا', attributes: ['active'=>false]);
-        $ordinary = $this->createAccount('EMPLOYEE_PICKER', 'السوشال ميديا');
+        $frozen = $this->createAccount('FROZEN_PICKER', 'النشر', attributes: ['active'=>false]);
+        $ordinary = $this->createAccount('EMPLOYEE_PICKER', 'النشر');
         foreach (['FREE_PICKER'=>null,'ARCHIVED_PICKER'=>'2026-11-29'] as $id=>$archive) {
             Employee::create([
-                'id' => $id, 'department' => 'السوشال ميديا', 'version' => 1,
-                'data' => ['name' => $id, 'department' => 'السوشال ميديا', 'archivedAt' => $archive],
+                'id' => $id, 'department' => 'النشر', 'version' => 1,
+                'data' => ['name' => $id, 'department' => 'النشر', 'archivedAt' => $archive],
             ]);
         }
 
@@ -276,7 +276,7 @@ final class AccountAccessTest extends TestCase
         $this->signInAs($hr);
         $company = array_column($this->getJson($path)->assertOk()->json('data'), null, 'id');
         $this->assertSame([
-            'id'=>$frozen->employee_id, 'name'=>'FROZEN_PICKER', 'department'=>'السوشال ميديا', 'hasAccount'=>true,
+            'id'=>$frozen->employee_id, 'name'=>'FROZEN_PICKER', 'department'=>'النشر', 'hasAccount'=>true,
         ], $company[$frozen->employee_id]);
         $this->assertFalse($company['FREE_PICKER']['hasAccount']);
         $this->assertArrayNotHasKey('ARCHIVED_PICKER', $company);

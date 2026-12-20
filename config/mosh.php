@@ -34,7 +34,6 @@ return [
     'key_account_task_destinations' => [
         'design' => ['department' => 'التصميم', 'employeeId' => 'EMP/00492', 'label' => 'وليد حداد — التصميم'],
         'photo' => ['department' => 'التصوير', 'label' => 'قسم التصوير'],
-        'publishing' => ['department' => 'السوشال ميديا', 'employeeId' => 'EMP/00502', 'label' => 'فراس — النشر'],
     ],
     'frontend_origins' => array_filter(array_map('trim', explode(',', env('FRONTEND_ORIGINS', 'http://localhost:8080,http://127.0.0.1:8080')))),
 ];

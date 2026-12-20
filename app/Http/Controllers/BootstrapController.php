@@ -79,7 +79,7 @@ class BootstrapController extends Controller
             Hierarchy::get(), ['enabled','generalManagerId','reportsTo','_version']
         );
         return $this->ok(['state'=>$state,'settings'=>$settings,'reportingHierarchy'=>$reportingHierarchy,
-            'departmentManagerCoverage'=>$u->must_change?null:\App\Support\DepartmentManagers::view(),'loadedResources'=>$loaded,'user'=>$u->document(),'roles'=>$roles->map(fn($x)=>$x->document())->values(),
+            'departmentManagerCoverage'=>$u->must_change?null:\App\Support\DepartmentManagers::view($u),'loadedResources'=>$loaded,'user'=>$u->document(),'roles'=>$roles->map(fn($x)=>$x->document())->values(),
             'users'=>$users->map(fn($x)=>$x->document())->values(),'security'=>$u->root()?Setting::valueOf('security'):Arr::only(Setting::valueOf('security'),['minLength']),
             'revision'=>DB::table('app_locks')->where('id','business')->value('revision'),'csrfToken'=>csrf_token(),
             'resources'=>array_map(fn($s)=>Arr::only($s,['statePath','mode']),config('mosh.spec.resources')),
