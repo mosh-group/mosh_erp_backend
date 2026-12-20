@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,StoredFile,FileLink,Task};
-use App\Support\{Audit,R19Store,SocialSubtaskFlow,TaskReadQuery};
+use App\Support\{Audit,R19Store,RecordAccess,SocialSubtaskFlow,TaskReadQuery};
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
@@ -46,7 +46,7 @@ class CommunicationController extends Controller
    ->where('status','in_progress')->whereNull('data->deletedAt')
    ->select(['id','department','employee_id','version'])->when($checkAssignment,fn($q)=>$q->addSelect('data'))->get()
    ->filter(fn($t)=>$checkAssignment && $t->department===SocialSubtaskFlow::MARKETING
-       ? SocialSubtaskFlow::marketingAssignment($user,$t->document())
+       ? RecordAccess::readable($user,'tasks',$t->document(),'details')
        : $user->allows(User::departmentApp((string)$t->department),'details'))
    ->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values() : [];
   $latestIncoming = [];

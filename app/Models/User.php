@@ -1,7 +1,7 @@
 <?php
 namespace App\Models;
 
-use App\Support\SocialDepartments;
+use App\Support\{SocialDepartments, SocialSubtaskFlow};
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Foundation\Auth\User as LaravelUser;
@@ -134,6 +134,12 @@ class User extends LaravelUser implements Authenticatable
         $own=$this->data['taskScope']??'inherit';
         return in_array($own,['mine','department','all'],true)?$own:($this->role?->data['taskScope']??'mine');
     }
+    /** The assigned-work entry is separate from access to Marketing records and customers. */
+    public function marketingTasksOnly(): bool
+    {
+        return !$this->root() && SocialSubtaskFlow::canReceiveSocialTasks($this)
+            && ($this->taskScope() === 'mine' || !$this->allows('marketing', 'view'));
+    }
     /** Delegated billing and service access for existing tasks only. */
     public function isSalesTaskDelegate(): bool
     {
@@ -202,9 +208,10 @@ class User extends LaravelUser implements Authenticatable
             'canAccessPublishingCalendar'=>\App\Support\PublishingCalendar::canAccess($this),
             'canAccessCompanyFollowup'=>\App\Support\CompanyFollowup::canAccess($this),
             'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
-            'canReceiveSocialTasks'=>\App\Support\SocialSubtaskFlow::canReceiveSocialTasks($this),
-            'canExecuteMarketingAssignment'=>\App\Support\SocialSubtaskFlow::canExecuteMarketingAssignment($this),
-            'canCreateSocialSubtask'=>\App\Support\SocialSubtaskFlow::canCreate($this),
+            'canReceiveSocialTasks'=>SocialSubtaskFlow::canReceiveSocialTasks($this),
+            'marketingTasksOnly'=>$this->marketingTasksOnly(),
+            'canExecuteMarketingAssignment'=>SocialSubtaskFlow::canExecuteMarketingAssignment($this),
+            'canCreateSocialSubtask'=>SocialSubtaskFlow::canCreate($this),
             'personalTaskCreate'=>$this->globalPermission('personalTaskCreate'),
             'personalTaskCompleted'=>$this->globalPermission('personalTaskCompleted'),
             'canPublishPersonalTask'=>\App\Support\PersonalTask::canPublish($this),

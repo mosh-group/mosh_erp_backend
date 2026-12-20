@@ -45,7 +45,7 @@ class RecordAccess
             if (in_array($action, ['list', 'details'], true) && PurchaseExecutiveReview::canReview($u, $d)) return true;
             if ($action === 'details' && PersonalTask::ownedBy($u, $d)) return true;
             $access=self::taskDepartmentAccess($u,$d['department']??null,$action);
-            if ($action === 'details' && $access === 'none') return SocialSubtaskFlow::marketingAssignment($u, $d);
+            if ($action === 'details' && $access === 'none') return self::assignedMarketingWork($u, $d);
             return $access==='all'||($access==='mine'&&(self::taskOwn($u,$d)
                 || (in_array($action, ['list','details'], true) && isset($d['socialFlow']) && SocialSubtaskFlow::inQueue($u,$d))));
         }
@@ -98,13 +98,27 @@ class RecordAccess
         return $u->allows($module,$action) || $u->globalPermission('viewAllTasks') ? 'all' : 'mine';
     }
 
+    /** Keep the workflow's own audience rules, including claim, handoff and review. */
+    private static function assignedMarketingWork(User $user, array $task): bool
+    {
+        if (($task['department'] ?? '') !== SocialSubtaskFlow::MARKETING) return false;
+        if (!empty($task['socialFlow']) || !empty($task['socialMediaTask']) || !empty($task['customerPackageId'])) {
+            return SocialSubtaskFlow::marketingAssignment($user, $task);
+        }
+        return self::taskOwn($user, $task) && in_array($task['status'] ?? '', ['new', 'in_progress'], true)
+            && empty($task['deletedAt']) && empty($task['archivedAt']) && !PersonalTask::matches($task)
+            && empty($task['keyAccountFlow']) && empty($task['sharedDistributionRoot'])
+            && empty($task['sharedTeamContainer']) && ($task['sharedNodeType'] ?? '') !== 'team'
+            && $user->marketingTasksOnly();
+    }
+
     private static function usesAssignedExecution(User $user, array $task): bool
     {
         if (PersonalTask::ownedBy($user, $task)) return true;
         if (($task['department'] ?? '') !== SocialSubtaskFlow::MARKETING) return false;
         return ($task['socialFlow']['stage'] ?? 'key_account') === 'key_account'
             && count($task['socialFlow']['keyAccountIds'] ?? []) <= 1
-            && self::taskOwn($user, $task) && SocialSubtaskFlow::marketingAssignment($user, $task)
+            && self::taskOwn($user, $task) && self::assignedMarketingWork($user, $task)
             && SocialSubtaskFlow::canExecuteMarketingAssignment($user);
     }
 

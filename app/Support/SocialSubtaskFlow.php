@@ -92,7 +92,7 @@ final class SocialSubtaskFlow
     }
 
     /** The manager already approved this exact assignment before it reached the publisher. */
-    public static function canFinishPublishing(User $actor, array $task): bool
+    private static function canReportPublication(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
         return ($flow['stage'] ?? '') === 'publishing'
@@ -167,7 +167,7 @@ final class SocialSubtaskFlow
         if ($stage === 'approval' || ($stage === 'key_account' && count($flow['keyAccountIds'] ?? []) > 1)) {
             return self::inQueue($user, $task);
         }
-        return in_array($stage, ['key_account', 'requester_review'], true)
+        return in_array($stage, ['key_account', 'requester_review', 'published'], true)
             && RecordAccess::taskOwn($user, $task)
             && ($flow['keyAccountId'] ?? '') === (string) $user->employee_id
             && self::canReceiveSocialTasks($user);
@@ -353,6 +353,12 @@ final class SocialSubtaskFlow
 
         $flow = $old['socialFlow'];
         $stage = $flow['stage'];
+        if ($stage === 'completed') {
+            // Later billing is still governed by the ordinary accounting permissions.
+            abort_unless(in_array($task['status'] ?? '', TaskExecutionClock::APPROVED_STATUSES, true)
+                && ($task['employeeState'] ?? '') === 'finished', 409, 'المهمة منتهية.');
+            return;
+        }
         if (!empty($flow['pendingProductionIds'])) {
             abort_unless(($task['assigneeId'] ?? '') === $old['assigneeId'] && ($task['employeeState'] ?? '') === 'new',
                 409, 'كل موظف يسلّم حصته من مسار المهمة الفرعية.');
@@ -363,14 +369,15 @@ final class SocialSubtaskFlow
         }
         abort_if(($task['assigneeId'] ?? '') !== ($old['assigneeId'] ?? ''), 403, 'لا يمكن تجاوز مسار إسناد المهمة.');
         $state = $task['employeeState'] ?? 'new';
-        if ($stage === 'publishing') {
-            $approved = ['title', 'description', 'notes', 'assignmentMode', 'taskNo', 'number'];
+        if (in_array($stage, ['publishing', 'published'], true)) {
+            $approved = ['title', 'description', 'notes', 'assignmentMode', 'taskNo', 'number', 'completedBy', 'completedAt'];
             if (!CommandContext::permits('chat', $id)) $approved[] = 'attachments';
             foreach ($approved as $field) {
                 abort_if(($old[$field] ?? null) !== ($task[$field] ?? null), 403, 'لا يمكن تغيير المحتوى بعد اعتماد النشر.');
             }
-            // Only the publisher's ordinary submit transition can complete execution.
-            abort_unless(($task['status'] ?? '') === ($old['status'] ?? ''), 409, 'يلزم تسليم مهمة النشر قبل إنهائها.');
+            abort_unless(($task['status'] ?? '') === ($old['status'] ?? '')
+                && ($stage === 'published' ? $state === 'new' : in_array($state, ['new','received','working','paused'], true)),
+                409, 'استخدم «تم النشر» لتسجيل التمويل أو «إرجاع للتعديل». الإنهاء النهائي لموظف التسويق.');
             return;
         }
         abort_unless(($task['status'] ?? '') === 'in_progress'
@@ -462,6 +469,9 @@ final class SocialSubtaskFlow
             'production_approval' => self::manager($actor, $task['department']) ? ['finalize', 'revise'] : [],
             'approval' => self::manager($actor, self::MARKETING) ? ['return', 'approve']
                 : (self::inQueue($actor, $task) ? ['route'] : []),
+            'publishing' => self::canReportPublication($actor, $task) ? ['publish', 'publish_return'] : [],
+            'published' => $assigned && self::marketingAssignment($actor, $task)
+                && !empty($task['socialFlow']['publishedAt']) ? ['complete'] : [],
             default => [],
         };
         if (in_array($task['socialFlow']['stage'], ['distribution', 'key_account'], true)
@@ -479,6 +489,13 @@ final class SocialSubtaskFlow
             + $task['socialFlow'];
         if (array_intersect(['return', 'distribute'], $actions)) $data = array_replace($data, self::marketingDirectory());
         if (in_array('approve', $actions, true)) $data['publishers'] = self::publishers();
+        if (array_intersect(['publish', 'complete'], $actions)) {
+            $budget = CustomerPackages::publishingBudget($task);
+            if ($budget) {
+                $data['packageBudget'] = $budget;
+                $data['currency'] = $budget['currency'];
+            }
+        }
         if (in_array('route', $actions, true)) {
             // Older tabs iterate employees before displaying the department manager option.
             $data['departments'] = array_map(fn ($name) => ['name' => $name, 'employees' => []], array_keys(self::productionManagers()));
@@ -505,6 +522,9 @@ final class SocialSubtaskFlow
             $actions = self::actions($actor, $task);
             abort_unless($row->version === (int) $input['version'], 409, 'تغيّرت المهمة. حدّث القائمة ثم أعد المحاولة.');
             abort_unless(in_array($input['command'], $actions, true), 403, 'هذا الإجراء غير متاح لك في هذه المرحلة.');
+            if ($input['command'] === 'publish') {
+                $input = array_replace($input, CustomerPackages::recordPublication($actor, $task, $input, $tx));
+            }
             $patch = self::handoff($actor, $task, $input);
             $changes = [CommandContext::run(self::COMMAND, $id, fn () => Records::change($actor, [
                 'resource' => 'tasks', 'id' => $id, 'action' => 'update', 'version' => $row->version, 'data' => $patch,
@@ -640,6 +660,31 @@ final class SocialSubtaskFlow
                 $flow['publisherId'] = $id;
                 $text = 'اعتمد مدير التسويق المهمة وأرسلها للنشر';
                 break;
+            case 'publish_return':
+                $id = self::requesterId($flow);
+                // A revised asset must pass Marketing approval again.
+                $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
+                $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';
+                break;
+            case 'publish':
+                $id = self::requesterId($flow);
+                $flow['stage'] = 'published';
+                $flow['publishedAt'] = now()->toIso8601String();
+                $flow['publishedBy'] = (string) $actor->id;
+                $flow['publisherName'] = (string) $actor->employee->data['name'];
+                $flow['spentAmount'] = $input['spentAmount'];
+                $flow['currency'] = $input['currency'];
+                $text = 'تم النشر بتمويل '.$flow['spentAmount'].' '.$flow['currency'].' وأُعيدت المهمة لتأكيد الإنهاء';
+                break;
+            case 'complete':
+                $flow['stage'] = 'completed';
+                $flow['completedBy'] = (string) $actor->id;
+                $flow['completedAt'] = now()->toIso8601String();
+                return [
+                    'status' => 'completed', 'employeeState' => 'finished', 'socialFlow' => $flow,
+                    'completedAt' => $flow['completedAt'], 'completedBy' => $actor->name,
+                    'history' => [...($task['history'] ?? []), ['text' => 'أكّد موظف التسويق النشر وأنهى المهمة.']],
+                ];
         }
         $name = '';
         if ($id !== '') {

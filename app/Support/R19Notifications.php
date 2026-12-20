@@ -190,6 +190,12 @@ final class R19Notifications
     {
         $flow = $task['socialFlow'] ?? [];
         $stage = $flow['stage'] ?? '';
+        if (($previous['socialFlow']['stage'] ?? '') === 'publishing') {
+            if ($stage === 'published') {
+                return ['تم النشر: ', 'مبلغ التمويل: '.$flow['spentAmount'].' '.$flow['currency'].'. أكّد الإنهاء لإغلاق المهمة.'];
+            }
+            if ($stage === 'key_account') return ['إرجاع من النشر: ', 'سبب الإرجاع: '.$flow['handoffNote']];
+        }
         if ($stage === 'production' && !empty($flow['producerId']) && $flow['producerId'] === self::assignee($task)) {
             return ($flow['revisionNote'] ?? '') !== ''
                 ? ['مطلوب تعديل: ', 'راجع ملاحظات التعديل في المهمة ثم أعد العمل للمراجعة.']

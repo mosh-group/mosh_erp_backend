@@ -175,7 +175,20 @@ final class TaskExecutionClock
         if ($assigned && !in_array($state, ['submitted', 'finished'], true)) {
             unset($w['confirmedExecution']);
         }
-        if ($state === 'submitted' && $prior !== 'submitted') {
+        if ($state === 'finished' && ($old['socialFlow']['stage'] ?? '') === 'published'
+            && ($d['socialFlow']['stage'] ?? '') === 'completed') {
+            // Only the Marketing confirmation approves both contributions. No extra work session.
+            $flow = $old['socialFlow'];
+            $publisher = self::executionSnapshot($old, self::epoch($flow['publishedAt']));
+            $publisher['department'] = SocialSubtaskFlow::PUBLISHING;
+            $publisher['employeeId'] = $flow['publisherId'];
+            $publisher['employeeName'] = $flow['publisherName'];
+            $w['approvedExecutions'] = array_values(array_filter($w['approvedExecutions'] ?? [],
+                fn ($entry) => ($entry['employeeId'] ?? '') !== $flow['publisherId']));
+            $w['approvedExecutions'][] = $publisher;
+            $w['finishedAt'] = $ms;
+            $w['confirmedExecution'] = self::executionSnapshot($old, $ms);
+        } elseif ($state === 'submitted' && $prior !== 'submitted') {
             $w['finishedAt'] = $ms;
             $w['confirmedExecution'] = self::executionSnapshot($old, $ms);
         } elseif ($state === 'finished' && $prior === 'submitted' && empty($w['confirmedExecution'])) {
