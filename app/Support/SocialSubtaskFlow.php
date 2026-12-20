@@ -78,7 +78,7 @@ final class SocialSubtaskFlow
             return 'key_account';
         }
         if (($task['employeeState'] ?? '') !== 'submitted' || !self::manager($actor, self::MARKETING)) return null;
-        $ids = Setting::memoizedRead('@marketing-task-recipients', fn () => array_column(self::keyAccounts(), 'id'));
+        $ids = Setting::memoizedRead('@marketing-task-recipients', fn () => array_column(self::marketingDirectory()['marketingEmployees'], 'id'));
         return in_array($task['assigneeId'] ?? '', $ids, true) ? 'approval' : null;
     }
 
@@ -129,20 +129,32 @@ final class SocialSubtaskFlow
             && self::canReceiveSocialTasks($actor);
     }
 
-    /** The HR department determines who receives work. Client approval has a separate permission. */
-    public static function canReceiveSocialTasks(User $user): bool
+    /** Use the same HR profile as ordinary assignment, including the legacy department projection. */
+    private static function marketingStaff(Employee $employee): bool
     {
-        if (!$user->active || $user->must_change || !$user->employee_id) return false;
-        $employee = $user->employee;
-        if (!$employee || ($employee->data['department'] ?? '') !== self::MARKETING
+        if (($employee->data['department'] ?? '') !== self::MARKETING
             || !BusinessRules::taskEmployeeEligible($employee, self::MARKETING)) return false;
 
         $managers = DepartmentManagers::coverage();
-        $publishers = config('mosh.personal_publishing_accounts', []);
-        return ($managers['primary'][self::MARKETING] ?? null) !== $user->employee_id
-            && ($managers['effective'][self::MARKETING] ?? null) !== $user->employee_id
-            && !isset($publishers[$user->id]) && !in_array($user->employee_id, $publishers, true)
-            && RecordAccess::taskDepartmentAccess($user, self::MARKETING, 'details') !== 'none';
+        return ($managers['primary'][self::MARKETING] ?? null) !== $employee->id
+            && ($managers['effective'][self::MARKETING] ?? null) !== $employee->id
+            && !in_array($employee->id, config('mosh.personal_publishing_accounts', []), true);
+    }
+
+    private static function marketingAvailability(Employee $employee, ?User $user): string
+    {
+        if (!$user || $user->employee_id !== $employee->id) return 'no_linked_account';
+        if (!$user->active || $user->must_change) return 'account_unavailable';
+        if (isset(config('mosh.personal_publishing_accounts', [])[$user->id])
+            || RecordAccess::taskDepartmentAccess($user, self::MARKETING, 'details') === 'none') return 'access_denied';
+        return 'ready';
+    }
+
+    public static function canReceiveSocialTasks(User $user): bool
+    {
+        return $user->active && !$user->must_change && $user->employee_id && $user->employee
+            && self::marketingStaff($user->employee)
+            && self::marketingAvailability($user->employee, $user) === 'ready';
     }
 
     private static function publishers(): array
@@ -158,13 +170,25 @@ final class SocialSubtaskFlow
         return array_values($members);
     }
 
-    public static function keyAccounts(): array
+    /** Manager-only options. Explain an empty list without exposing individual account details. */
+    public static function marketingDirectory(): array
     {
-        return Setting::readOnlySnapshot(fn () => User::with(['employee', 'role'])
-            ->where('active', true)->where('must_change', false)
-            ->whereHas('employee', fn ($query) => SocialDepartments::staffIn($query, self::MARKETING))
-            ->get()->filter(self::canReceiveSocialTasks(...))->unique('employee_id')
-            ->map(fn (User $user) => self::person($user->employee))->sortBy('name')->values()->all());
+        return Setting::readOnlySnapshot(function () {
+            // A transferred employee's indexed department can lag behind their HR document.
+            // The model projects only known legacy employees into the current department.
+            $staff = Employee::whereIn('data->department', [self::MARKETING, ...SocialDepartments::FORMER])
+                ->with(['account' => fn ($relation) => $relation->chaperone('employee')->with('role')])
+                ->get()->filter(self::marketingStaff(...));
+            $groups = $staff->groupBy(fn (Employee $person) => self::marketingAvailability($person, $person->account));
+            $employees = $groups->get('ready', collect())->map(self::person(...))->sortBy('name')->values()->all();
+            $availability = collect(['ready', 'access_denied', 'account_unavailable', 'no_linked_account'])
+                ->first(fn ($key) => $groups->has($key)) ?? 'no_staff';
+            return [
+                'marketingEmployees' => $employees,
+                'marketingAvailability' => $availability,
+                'keyAccounts' => $employees, // Older open tabs still read this field.
+            ];
+        });
     }
 
     /** Limit eligibility checks to the employee's own and managed departments. */
@@ -235,10 +259,10 @@ final class SocialSubtaskFlow
         return $id;
     }
 
-    /** Both the creator and the social manager select from the same eligible team. */
+    /** Re-read the same directory on submit, including transfers since the dialog opened. */
     private static function selectedNames(mixed $ids): array
     {
-        $names = array_column(self::keyAccounts(), 'name', 'id');
+        $names = array_column(self::marketingDirectory()['marketingEmployees'], 'name', 'id');
         abort_unless(is_array($ids) && count($ids) <= count($names),
             422, 'اختر موظفاً أو أكثر من قائمة موظفي التسويق المتاحين.');
         Validator::make(['ids' => $ids], ['ids' => 'required|array|list|min:1', 'ids.*' => 'required|string|distinct:strict'])->validate();
@@ -420,7 +444,7 @@ final class SocialSubtaskFlow
         $actions = self::actions($actor, $task);
         $data = ['id' => (string) $task['id'], 'version' => $task['_version'], 'actions' => $actions]
             + $task['socialFlow'];
-        if (array_intersect(['return', 'distribute'], $actions)) $data['keyAccounts'] = self::keyAccounts();
+        if (array_intersect(['return', 'distribute'], $actions)) $data = array_replace($data, self::marketingDirectory());
         if (in_array('approve', $actions, true)) $data['publishers'] = self::publishers();
         if (in_array('route', $actions, true)) {
             // Older tabs iterate employees before displaying the department manager option.

@@ -14,7 +14,7 @@ final class MarketingTeamTrackingTest extends TestCase
     {
         $employee = $this->postJson('/api/employees', [
             'id' => 'E-'.$name, 'name' => 'Synthetic '.$name, 'department' => 'التسويق',
-            'jobTitle' => 'Test', 'hireDate' => '2026-01-01', 'attendanceMode' => 'daily',
+            'jobTitle' => 'Test', 'hireDate' => '2026-01-01', 'attendanceMode' => 'field', 'workdayHours' => 8,
         ])->assertCreated()->json('data.id');
         $id = $this->postJson('/api/users', [
             'name' => 'Synthetic '.$name, 'username' => $name, 'password' => 'Synthetic-password123',
@@ -51,6 +51,8 @@ final class MarketingTeamTrackingTest extends TestCase
         $this->record($employee, 'unrelated-team', $team + ['sharedOriginalDepartment' => 'المبيعات']);
 
         $this->actingAs($manager)->withSession(['auth_version' => $manager->auth_version, 'last_activity' => time()]);
+        $this->getJson('/api/r34/social-subtasks/options')->assertOk()
+            ->assertJsonPath('data.marketingEmployees.*.id', [$employee->employee_id]);
         foreach (['', '?followUp=1'] as $query) {
             $rows = $this->getJson('/api/marketing/task-tracking'.$query)->assertOk()->json('data.tasks');
             $this->assertEqualsCanonicalizing(['manager-team','manager-task','marketing-team'], array_column($rows, 'id'));

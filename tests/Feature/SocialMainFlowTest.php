@@ -131,7 +131,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame('E-MANAGER', $managers[self::MARKETING]);
         $this->assertArrayNotHasKey($old, $managers);
         $this->assertSame($old, Employee::findOrFail('E-UNLISTED')->department);
-        $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER'], array_column(SocialSubtaskFlow::keyAccounts(), 'id'));
+        $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER'], array_column(SocialSubtaskFlow::marketingDirectory()['marketingEmployees'], 'id'));
         $read = TaskReadQuery::forDatabase();
         foreach (['KEY' => self::MARKETING, 'FIRAS' => self::PUBLISHING] as $name => $dept) {
             $user = User::findOrFail('U-'.$name);
@@ -310,6 +310,63 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame('reel', $published['packageItemType']);
         $this->assertSame($original['workChat'], $published['workChat']);
         $this->assertSame($original['attachments'], $published['attachments']);
+    }
+
+    public function test_package_and_subtask_distribution_follow_hr_profiles_even_when_department_indexes_are_stale(): void
+    {
+        config(['mosh.key_account_task_accounts' => []]);
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'December', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'budget' => '10.00', 'currency' => 'AED', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'reel', 'taskNo' => 'TASK/00042']);
+        // HR profiles say Marketing. The directory index and login still say the old department.
+        Employee::whereIn('id', ['E-KEY','E-OTHER','E-UNLISTED'])->update(['department' => 'السوشال ميديا']);
+        User::whereIn('id', ['U-KEY','U-OTHER','U-UNLISTED'])->update(['department' => 'السوشال ميديا']);
+        Employee::whereKey('E-DESIGNER')->update(['department' => self::MARKETING]);
+        $expected = ['E-KEY', 'E-OTHER', 'E-UNLISTED'];
+        foreach ([self::FLOW, '/api/r34/social-subtasks/options'] as $url) {
+            $response = $this->getJson($url)->assertOk();
+            $this->assertEqualsCanonicalizing($expected, $response->json('data.keyAccounts.*.id'));
+            $this->assertSame($response->json('data.keyAccounts'), $response->json('data.marketingEmployees'));
+            $response->assertJsonPath('data.marketingAvailability', 'ready');
+        }
+        $this->command('distribute', ['employeeIds' => ['E-DESIGNER']])->assertUnprocessable();
+        $this->command('distribute', ['employeeIds' => ['E-UNLISTED','E-OTHER']])->assertOk();
+        $this->loginAs('OTHER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+        $this->command('claim')->assertOk();
+        $this->assertStage('key_account', 'E-OTHER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonMissingPath('data.marketingEmployees')
+            ->assertJsonMissingPath('data.marketingAvailability');
+    }
+
+    public function test_manager_can_distinguish_empty_department_from_unreachable_accounts_without_receiving_private_data(): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $check = function (string $reason): void {
+            $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.marketingAvailability', $reason)
+                ->assertJsonPath('data.marketingEmployees', [])->assertJsonPath('data.keyAccounts', [])
+                ->assertJsonMissing(['name' => 'UNLISTED']);
+        };
+        User::whereKey('U-KEY')->update(['active' => false]);
+        User::whereKey('U-OTHER')->update(['must_change' => true]);
+        User::findOrFail('U-UNLISTED')->update(['data' => ['moduleOverrides' => ['marketing' => ['details' => false]]]]);
+        $check('access_denied');
+        User::whereKey('U-UNLISTED')->update(['employee_id' => null]);
+        $check('account_unavailable');
+        User::whereIn('id', ['U-KEY','U-OTHER'])->update(['employee_id' => null]);
+        $check('no_linked_account');
+        foreach (['KEY','OTHER','UNLISTED'] as $name) {
+            $person = Employee::findOrFail('E-'.$name);
+            $person->update(['data' => ['active' => false] + $person->data]);
+        }
+        $check('no_staff');
+        $this->account('NEW', self::MARKETING);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.marketingAvailability', 'ready')
+            ->assertJsonPath('data.marketingEmployees', [['id' => 'E-NEW', 'name' => 'NEW']]);
     }
 
     public function test_social_distribution_rechecks_recipients_before_saving(): void
