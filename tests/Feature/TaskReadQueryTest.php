@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\{Employee, Role, Setting, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 final class TaskReadQueryTest extends TestCase
@@ -213,6 +214,82 @@ final class TaskReadQueryTest extends TestCase
         $this->getJson('/api/task-views/summary')->assertOk()->assertJsonPath('data.total', 2)
             ->assertJsonPath('data.byStatus.in_progress', 2);
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', 'owned-legacy')->assertJsonCount(1, 'data');
+    }
+
+    public static function broadEmployeeGrants(): array
+    {
+        return [
+            'employee department' => ['department', false],
+            'employee all' => ['all', false],
+            'custom limited role' => ['all', true],
+        ];
+    }
+
+    #[DataProvider('broadEmployeeGrants')]
+    public function test_employee_grants_do_not_expose_other_assignees_or_unassigned_work(string $scope, bool $custom): void
+    {
+        $this->seed();
+        $employee = $this->account('employee', $scope, [
+            'taskScope' => $scope, 'globalOverrides' => ['viewAllTasks' => true],
+            'moduleOverrides' => ['marketing' => ['view' => true, 'list' => true, 'details' => true, 'assign' => true]],
+        ]);
+        if ($custom) {
+            $employee->role->update(['data' => ['scope' => 'department_limited', 'taskScope' => $scope]]);
+        } else {
+            $employee->update(['role_id' => 'role_employee']);
+        }
+        $this->authenticate($employee->fresh());
+        $this->task('queue', ['customer' => 'Queue']);
+        $this->task('own', ['customer' => 'Mine', 'assigneeId' => $employee->employee_id, 'parentTaskId' => 'queue']);
+        $this->task('other', ['customer' => 'Hidden', 'assigneeId' => 'OTHER', 'employeeId' => $employee->employee_id,
+            'parentTaskId' => 'queue']);
+        $this->task('other-department', ['department' => 'التصميم', 'assigneeId' => 'OTHER']);
+
+        $this->getJson('/api/tasks?includeCustomers=1')->assertOk()->assertJsonPath('meta.total', 1)
+            ->assertJsonPath('meta.customers', ['Mine'])->assertJsonPath('data.0.id', 'own');
+        $this->getJson('/api/tasks?scope=department')->assertOk()->assertJsonPath('meta.total', 1);
+        $this->getJson('/api/task-views/summary')->assertOk()->assertJsonPath('data.total', 1);
+        foreach (['', '&tasks=mine'] as $filter) {
+            $this->getJson('/api/bootstrap?section=marketing'.$filter)->assertOk()
+                ->assertJsonCount(1, 'data.state.salesTasks')->assertJsonPath('data.state.salesTasks.0.id', 'own');
+        }
+        $this->getJson('/api/tasks/own')->assertOk();
+        $this->getJson('/api/task-views/family/own')->assertOk()->assertJsonCount(1, 'data');
+        foreach (['other', 'queue', 'other-department'] as $hidden) {
+            $this->getJson('/api/tasks/'.$hidden)->assertNotFound();
+        }
+    }
+
+    public function test_employee_managing_another_department_only_gets_team_access_there_while_effective(): void
+    {
+        $this->seed();
+        $grants = ['view' => true, 'list' => true, 'details' => true];
+        $employee = $this->account('lead', 'all', [
+            'taskScope' => 'all', 'moduleOverrides' => [
+                'marketing' => $grants, 'design' => $grants, 'tasks' => $grants + ['edit' => true, 'assign' => true],
+            ],
+        ]);
+        $employee->update(['role_id' => 'role_employee']);
+        $this->authenticate($employee->fresh());
+        $this->task('own', ['assigneeId' => $employee->employee_id]);
+        $this->task('home-coworker', ['assigneeId' => 'OTHER']);
+        $this->task('team', ['department' => 'التصميم', 'assigneeId' => 'OTHER']);
+        $this->task('queue', ['department' => 'التصميم']);
+        $followUp = ['department' => 'المهمات', 'employeeState' => 'finished', 'assigneeId' => ''];
+        $this->task('team-followup', $followUp + ['followUpFromDepartment' => 'التصميم']);
+        $this->task('unrelated-followup', $followUp + ['followUpFromDepartment' => 'التسويق']);
+        $map = Setting::findOrFail('department-managers');
+        $map->update(['value' => ['التصميم' => $employee->employee_id]]);
+        $visible = $this->getJson('/api/bootstrap?section=design')->assertOk()->json('data.state.salesTasks');
+        $this->assertEqualsCanonicalizing(['own', 'team', 'queue'], array_column($visible, 'id'));
+        $this->getJson('/api/tasks/home-coworker')->assertNotFound();
+        $this->getJson('/api/tasks/team')->assertOk();
+        $this->getJson('/api/tasks/team-followup')->assertOk();
+        $this->getJson('/api/tasks/unrelated-followup')->assertNotFound();
+        $map->update(['value' => []]);
+        $this->getJson('/api/tasks/team')->assertNotFound();
+        $this->getJson('/api/tasks/team-followup')->assertNotFound();
+        $this->getJson('/api/tasks')->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', 'own');
     }
 
     public function test_account_can_track_only_completed_package_services_without_opening_other_departments(): void

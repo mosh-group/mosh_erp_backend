@@ -47,6 +47,7 @@ class RecordAccess
             $access=self::taskDepartmentAccess($u,$d['department']??null,$action);
             if ($action === 'details' && $access === 'none') return self::assignedMarketingWork($u, $d);
             return $access==='all'||($access==='mine'&&(self::taskOwn($u,$d)
+                || self::managesFollowUp($u, $d, $action)
                 || (in_array($action, ['list','details'], true) && isset($d['socialFlow']) && SocialSubtaskFlow::inQueue($u,$d))));
         }
         $m=self::module($resource,$d);
@@ -91,11 +92,27 @@ class RecordAccess
         if (in_array($department, DepartmentManagers::actingDepartments($u), true)) return $u->allows($module,$action) ? 'all' : 'mine';
         $scope = $u->taskScope();
         if ($scope === 'mine') return 'mine';
+        // Legacy account grants can widen an employee's configured scope. Only
+        // the effective manager of this specific department may use that wider view.
+        if (($u->role_id === 'role_employee' || ($u->role?->data['scope'] ?? '') === 'department_limited')
+            && !$u->manages($department ?? '')) return 'mine';
         if ($scope === 'department') {
             $department ??= '';
             return ($department === $u->department || $u->manages($department)) && $u->allows($module,$action) ? 'all' : 'mine';
         }
         return $u->allows($module,$action) || $u->globalPermission('viewAllTasks') ? 'all' : 'mine';
+    }
+
+    // Keep the originating manager's explicit follow-up rights for one finished
+    // execution, without exposing the central queue or another department's work.
+    private static function managesFollowUp(User $user, array $task, string $action): bool
+    {
+        $origin = $task['followUpFromDepartment'] ?? '';
+        return ($task['department'] ?? '') === 'المهمات' && ($task['status'] ?? '') === 'in_progress'
+            && ($task['employeeState'] ?? '') === 'finished' && ($task['assigneeId'] ?? null) === ''
+            && is_string($origin) && $origin !== '' && $user->taskScope() === 'all' && $user->manages($origin)
+            && $user->allows('tasks', 'view') && $user->allows('tasks', 'list') && $user->allows('tasks', $action)
+            && $user->allows('tasks', 'edit') && $user->allows('tasks', 'assign');
     }
 
     /** Keep the workflow's own audience rules, including claim, handoff and review. */
