@@ -25,8 +25,8 @@ final class CustomerPackages
 
         return [
             'view' => $view,
-            'create' => $view && ($actor->root() || (in_array($department, ['admin', 'sales'], true)
-                && $actor->allows($department, 'create'))),
+            'create' => ($actor->active && !$actor->must_change && $actor->globalPermission('createTasks'))
+                || ($view && in_array($department, ['admin', 'sales'], true) && $actor->allows($department, 'create')),
             'link' => $view && ($actor->root() || (in_array($department, ['admin', 'marketing'], true)
                 && ($actor->globalPermission('createTasks') || $actor->allows($department, 'create')))),
         ];
@@ -92,7 +92,8 @@ final class CustomerPackages
             return ['id' => $id];
         });
 
-        return self::show($actor, $receipt['id']);
+        // A task creator without package access receives only the creation receipt.
+        return self::permissions($actor)['view'] ? self::show($actor, $receipt['id']) : $receipt;
     }
 
     private static function activeCustomer(string $id): Customer

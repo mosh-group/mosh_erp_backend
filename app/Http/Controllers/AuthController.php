@@ -2,6 +2,7 @@
 namespace App\Http\Controllers;
 use App\Models\{User,Employee,Role,Setting,AuditEvent};
 use App\Models\WebPushSubscription;
+use App\Http\Middleware\ApiSession;
 use App\Support\Audit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{Auth,DB,Hash,Validator};
@@ -11,8 +12,12 @@ use Illuminate\Validation\Rule;
 class AuthController extends Controller
 {
     public function status(Request $r) {
-        $authenticated = \App\Http\Middleware\ApiSession::valid($r);
+        $authenticated = ApiSession::valid($r);
         $account = $authenticated ? $r->user() : null;
+        if ($account && Auth::viaRemember()) {
+            // Renew the browser cookie only on the stateful sign-in endpoint.
+            Auth::login($account, true);
+        }
 
         return $this->ok(['setupRequired'=>!User::exists(),'setupAllowed'=>(bool)config('mosh.allow_setup'),
             'authenticated'=>$authenticated,'accountId'=>$account?->id,'csrfToken'=>csrf_token(),
@@ -22,12 +27,13 @@ class AuthController extends Controller
 
     public function sessionStatus(Request $r) {
         $account = $r->user();
-        $authenticated = \App\Http\Middleware\ApiSession::valid($r);
+        $authenticated = ApiSession::valid($r);
 
         return $this->ok([
             'authenticated' => $authenticated,
             'accountId' => $authenticated ? $account->id : null,
             'frozen' => $account !== null && !$account->active,
+            ...($authenticated && Auth::viaRemember() ? ['resumeRequired' => true] : []),
         ])->header('Cache-Control', 'private, no-store');
     }
     public function setup(Request $r) {
@@ -69,8 +75,10 @@ class AuthController extends Controller
     }
     private function session(Request $r, User $u): void {
         WebPushSubscription::revokeSession($r->session());
-        Auth::login($u); $r->session()->regenerate();
-        $r->session()->put(['auth_version'=>$u->auth_version,'last_activity'=>time()]);
+        // Never remember a temporary password or leave another account's cookie in place.
+        if ($u->must_change) Auth::logoutCurrentDevice();
+        Auth::login($u, !$u->must_change);
+        ApiSession::bindAccount($r, $u);
     }
     public function logout(Request $r) {
         Audit::record($r->user(),'security','users',$r->user()->id,'logout');

@@ -108,11 +108,30 @@ final class CustomerPackagesTest extends TestCase
         $this->getJson(self::API)->assertOk()->assertJsonPath('data.items', []);
     }
 
+    public function test_task_creator_can_create_without_browsing_packages_or_linking_deliverables(): void
+    {
+        $this->login('السوشال ميديا', 'role_employee', [
+            'globalOverrides' => ['createTasks' => true],
+            'moduleOverrides' => ['social' => ['view' => true]],
+        ]);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.customerPackagePermissions',
+            ['view' => false, 'create' => true, 'link' => false]);
+        $id = $this->createPackage();
+        $this->postJson(self::API, self::PACKAGE)->assertCreated()->assertJsonPath('data', ['id' => $id]);
+        $this->getJson(self::API)->assertForbidden();
+        $this->getJson(self::API.'/'.$id)->assertForbidden();
+        $this->postJson('/api/tasks', $this->task('no-link', $id))->assertForbidden();
+        $this->login('السوشال ميديا', 'role_employee', ['globalOverrides' => ['createTasks' => false]]);
+        $this->postJson(self::API, self::PACKAGE)->assertForbidden();
+        $this->login();
+        $this->getJson(self::API)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.id', $id);
+    }
+
     public function test_access_depends_on_actual_department_and_task_access_is_not_extended(): void
     {
         $this->login();
         $id = $this->createPackage();
-        $this->login('التسويق', 'role_manager');
+        $this->login('التسويق', 'role_manager', ['globalOverrides' => ['createTasks' => false]]);
         $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.customerPackagePermissions',
             ['view' => true, 'create' => false, 'link' => true]);
         $this->postJson(self::API, self::PACKAGE)->assertForbidden();
@@ -120,7 +139,7 @@ final class CustomerPackagesTest extends TestCase
         $this->getJson(self::API.'/'.$id)->assertOk()->assertJsonPath('data.tasks.0.canOpen', true)
             ->assertJsonPath('data.tasks.0.title', 'إنتاج private')->assertJsonMissingPath('data.tasks.0.notes');
 
-        $this->login('المحاسبة', 'role_manager');
+        $this->login('المحاسبة', 'role_manager', ['globalOverrides' => ['createTasks' => false]]);
         $this->getJson(self::API.'/'.$id)->assertOk()->assertJsonPath('data.tasks.0.canOpen', false)
             ->assertJsonPath('data.tasks.0.title', '')->assertJsonPath('data.counts.reel.created', 1);
         $this->getJson('/api/tasks/private')->assertNotFound();

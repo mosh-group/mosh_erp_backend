@@ -57,6 +57,82 @@ final class PersistentAccountSessionTest extends TestCase
         return $cookie;
     }
 
+    private function reopenWithRememberCookie(TestResponse $login): void
+    {
+        $name = Auth::getRecallerName();
+        $cookie = $login->getCookie($name, false);
+        $this->assertNotNull($cookie);
+        $this->assertTrue($cookie->isHttpOnly());
+        $this->assertGreaterThan(time() + 86400, $cookie->getExpiresTime());
+        $this->withUnencryptedCookie($name, $cookie->getValue());
+        $this->withUnencryptedCookie(config('session.cookie'), '');
+        app('session.store')->flush();
+        Auth::forgetGuards();
+    }
+
+    public function test_remembered_account_resumes_after_session_loss_and_cannot_return_after_logout(): void
+    {
+        $account = $this->account('remembered');
+        $login = $this->signIn($account);
+        $this->reopenWithRememberCookie($login);
+        $probe = $this->getJson('/api/auth/session')->assertOk()
+            ->assertJsonPath('data.accountId', $account->id)->assertJsonPath('data.resumeRequired', true);
+        $this->assertEmpty($probe->headers->getCookies());
+        $this->reopenWithRememberCookie($login);
+        $resume = $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', true)
+            ->assertJsonPath('data.accountId', $account->id)->assertSessionHas('auth_version', 1);
+        $this->reuseCookie($resume);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.id', $account->id);
+        $this->postJson('/api/auth/logout')->assertOk()->assertCookieExpired(Auth::getRecallerName());
+        $this->reopenWithRememberCookie($login);
+        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
+    }
+
+    public function test_remembered_session_stays_open_after_overnight_inactivity(): void
+    {
+        $account = $this->account('overnight');
+        $login = $this->signIn($account);
+        $this->reuseCookie($login);
+        $name = Auth::getRecallerName();
+        $this->withUnencryptedCookie($name, $login->getCookie($name, false)->getValue());
+        $session = app('session.store');
+        $session->put('last_activity', time() - 86400);
+        $session->save();
+        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.accountId', $account->id);
+        $account->refresh()->setRememberToken(null);
+        $account->save();
+        Auth::forgetGuards();
+        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', false);
+    }
+
+    public function test_password_change_and_freeze_revoke_old_remembered_access(): void
+    {
+        $account = $this->account('revoke');
+        $login = $this->signIn($account);
+        $this->reuseCookie($login);
+        $changed = $this->patchJson('/api/auth/password', [
+            'current_password' => self::PASSWORD, 'password' => 'Changed-fixture-123!',
+            'password_confirmation' => 'Changed-fixture-123!',
+        ])->assertOk();
+        $this->reopenWithRememberCookie($login);
+        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
+        $this->reopenWithRememberCookie($changed);
+        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', true);
+        $account->refresh()->update(['active' => false]);
+        $this->reopenWithRememberCookie($changed);
+        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
+        $account->update(['active' => true]);
+        $this->reopenWithRememberCookie($changed);
+        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
+    }
+
+    public function test_temporary_password_does_not_remember_an_account(): void
+    {
+        $account = $this->account('temporary');
+        $account->update(['must_change' => true]);
+        $this->signIn($account)->assertCookieMissing(Auth::getRecallerName());
+    }
+
     public function test_valid_session_cookie_can_resume_and_explicit_logout_prevents_it(): void
     {
         $account = $this->account('first');

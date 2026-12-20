@@ -11,7 +11,6 @@ final class SocialSubtaskFlow
 {
     public const COMMAND = 'social-subtask';
     private const SOCIAL = 'السوشال ميديا';
-    public const PRODUCTION = ['التصميم', 'المونتاج', 'التصوير'];
 
     private static function manager(User $actor, string $department): bool
     {
@@ -143,16 +142,28 @@ final class SocialSubtaskFlow
         return self::members('key_account_task_accounts');
     }
 
-    /** Offer the same active, reachable employees that the handoff will accept. */
-    private static function productionDirectory(): array
+    /** Limit eligibility checks to the employee's own and managed departments. */
+    public static function productionDepartments(User $account): array
     {
-        $managers = array_intersect_key(DepartmentManagers::effective(), array_flip(self::PRODUCTION));
+        $managed = array_keys(DepartmentManagers::effective(), (string) $account->employee_id, true);
+        return array_intersect(BusinessRules::departments(), [$account->employee->data['department'] ?? '', ...$managed]);
+    }
+
+    /** Offer the same active, reachable employees that the handoff will accept. */
+    private static function productionDirectory(?string $target = null): array
+    {
+        $departments = $target === null ? BusinessRules::departments() : [$target];
+        $managers = array_intersect_key(DepartmentManagers::effective(), array_flip($departments));
         $accounts = User::with('employee')->where('active', true)->where('must_change', false)
             ->whereHas('employee', fn ($query) => $query->where(fn ($people) => $people
-                ->whereIn('data->department', self::PRODUCTION)->orWhereIn('id', array_values($managers))))->get();
-        $directory = array_fill_keys(self::PRODUCTION, []);
+                ->whereIn('data->department', $departments)->orWhereIn('id', array_values($managers))))->get();
+        $directory = array_fill_keys($departments, []);
+        $publishers = config('mosh.personal_publishing_accounts', []);
         foreach ($accounts as $account) {
-            foreach (self::PRODUCTION as $department) {
+            foreach (self::productionDepartments($account) as $department) {
+                if (!isset($directory[$department])) continue;
+                // Publishing recipients are selected only at manager approval.
+                if ($department === self::SOCIAL && in_array($account->employee_id, $publishers, true)) continue;
                 if (BusinessRules::taskEmployeeEligible($account->employee, $department)
                     && RecordAccess::taskDepartmentAccess($account, $department, 'details') !== 'none') {
                     $directory[$department][$account->employee_id] = self::person($account->employee);
@@ -381,10 +392,10 @@ final class SocialSubtaskFlow
                 break;
             case 'route':
                 $department = $input['department'];
-                abort_unless(in_array($department, self::PRODUCTION, true), 422, 'اختر التصميم أو التصوير أو المونتاج.');
+                abort_unless(in_array($department, BusinessRules::departments(), true), 422, 'اختر قسم تنفيذ صحيحاً.');
                 $ids = $input['employeeIds'] ?? ($id === '' ? [] : [$id]);
                 if ($ids) {
-                    $members = self::productionDirectory()[$department];
+                    $members = self::productionDirectory($department)[$department];
                     abort_if(array_diff($ids, array_keys($members)), 422, 'اختر موظفين متاحين من نفس قسم التنفيذ.');
                     $id = $ids[0];
                     if (count($ids) > 1) {
