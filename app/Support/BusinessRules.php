@@ -347,7 +347,17 @@ class BusinessRules
         TaskExecutionClock::apply($a,$old,$d);
         $running=!empty($d['workTiming']['activeStartedAt']);
         $finishedOwnPublication = false;
-        $finishedSocialPublication = false;
+        $finishedSocialPublication = ($old['socialFlow']['stage'] ?? '') === 'published'
+            && ($d['socialFlow']['stage'] ?? '') === 'completed' && $d['status'] === 'completed'
+            && \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id']);
+        if ($finishedSocialPublication && empty($old['parentTaskId'])) {
+            self::requireTaskChildrenFinished($old);
+            // Retain the central record for billing without queuing another open assignment.
+            $d['followUpFromDepartment'] = $old['department'];
+            $d['department'] = 'المهمات';
+            $d['assignee'] = $d['assigneeId'] = '';
+            $d['assignmentMode'] = 'manager';
+        }
         if (($d['employeeState']??'')==='submitted') {
             self::need(!$running,'أوقف مؤقت العمل قبل التسليم.');
             $department = $old['department'] ?? '';
@@ -359,10 +369,6 @@ class BusinessRules
             $finishedOwnPublication = $justSubmitted && ($old['personalTaskKind'] ?? '') === PersonalTask::PUBLISHING
                 && PersonalTask::ownedBy($a, $old) && User::departmentApp($department) === 'social'
                 && PersonalTask::canPublish($a);
-            if ($justSubmitted && !empty($old['socialFlow'])) {
-                abort_unless(SocialSubtaskFlow::canFinishPublishing($a, $old), 403, 'التسليم لموظف النشر المعتمد فقط.');
-                $finishedSocialPublication = true;
-            }
             $managerFinishedOwnTask = $justSubmitted && !PurchaseExecutiveReview::isRouted($d)
                 && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')
@@ -370,7 +376,7 @@ class BusinessRules
                 && $a->manages($department)
                 && ($isChild || (empty($old['sharedDistributionRoot']) && empty($old['sharedTeamContainer'])
                     && !self::legacyAccountingPackage($old)));
-            if ($managerFinishedOwnTask || $finishedOwnPublication || $finishedSocialPublication) {
+            if ($managerFinishedOwnTask || $finishedOwnPublication) {
                 if (!$isChild) self::requireTaskChildrenFinished($old);
                 $completedAt = now()->toIso8601String();
                 $d['employeeState'] = 'finished';
@@ -383,13 +389,10 @@ class BusinessRules
                     $d['completedBy'] = $a->name;
                 }
                 $d['history'][] = ['text' => match (true) {
-                    $finishedSocialPublication => $isChild ? 'تم النشر وإكمال المهمة الفرعية المعتمدة.' : 'تم النشر بعد اعتماد مدير التسويق.',
                     $finishedOwnPublication => 'تم إكمال مهمة النشر الشخصية تلقائياً عند التسليم.',
                     default => 'أنهى مدير القسم المهمة التي نفّذها بنفسه.',
                 }, 'time'=>$completedAt, 'by'=>$a->name];
                 if (!$isChild && !PersonalTask::matches($old) && self::taskNeedsFollowUp($old)) {
-                    // The handoff and approval stay in history. Release the workflow lock for billing.
-                    if ($finishedSocialPublication) unset($d['socialFlow']);
                     self::moveTaskToFollowUp($a, $old, $d);
                 }
             } elseif (PurchaseExecutiveReview::isRouted($d)) {

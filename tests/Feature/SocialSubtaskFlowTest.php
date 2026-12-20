@@ -164,6 +164,7 @@ final class SocialSubtaskFlowTest extends TestCase
 
     private function finishPublication(string $publisher, bool $pause): void
     {
+        $requester = substr($this->task()->data['socialFlow']['keyAccountId'], 2);
         $this->updateTask(['employeeState' => 'received'])->assertOk();
         $this->postJson('/api/transactions', ['operations' => [
             ['resource' => 'tasks', 'id' => self::ID, 'action' => 'update',
@@ -175,22 +176,59 @@ final class SocialSubtaskFlowTest extends TestCase
             ->assertJsonPath('data.changes.1.data.mode', 'active');
         $this->travel(3)->seconds();
         if ($pause) $this->updateTask(['employeeState' => 'paused'])->assertOk();
-        $this->updateTask(['employeeState' => 'submitted'])->assertOk()
-            ->assertJsonPath('data.changes.0.data.status', 'completed')
-            ->assertJsonPath('data.changes.0.data.employeeState', 'finished')
-            ->assertJsonPath('data.changes.0.data.completedBy', $publisher)
-            ->assertJsonPath('data.changes.0.data.reviewManager', '')
-            ->assertJsonPath('data.changes.0.data.workTiming.activeStartedAt', 0);
+        $this->updateTask(['employeeState' => 'submitted'])->assertConflict();
+        $this->command('publish', ['spentAmount' => '10.05'])->assertUnprocessable();
+        $this->command('publish', ['spentAmount' => '10.05', 'currency' => 'USD'])->assertOk();
+        $this->assertStage('published', self::MARKETING, 'E-'.$requester);
+        $this->assertSame(0, $this->task()->data['workTiming']['activeStartedAt']);
+        $this->command('complete')->assertNotFound();
+        $this->signIn($requester);
+        $this->assertInbox(true);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['complete'])
+            ->assertJsonPath('data.spentAmount', '10.05')->assertJsonMissingPath('data.packageBudget');
+        $this->command('complete')->assertOk();
         $completed = $this->task();
         $this->assertSame('completed', $completed->status);
+        $this->assertSame('finished', $completed->data['employeeState']);
+        $this->assertSame($requester, $completed->data['completedBy']);
+        $this->assertSame('U-'.$publisher, $completed->data['socialFlow']['publishedBy']);
         $this->assertSame('U-MARKETING', $completed->data['socialFlow']['approvedBy']);
         $this->assertSame('E-'.$publisher, $completed->data['workTiming']['approvedExecutions'][0]['employeeId']);
-        $this->assertContains('تم النشر وإكمال المهمة الفرعية المعتمدة.', array_column($completed->data['history'], 'text'));
+        $this->assertContains('أكّد موظف التسويق النشر وأنهى المهمة.', array_column($completed->data['history'], 'text'));
+        $this->assertSame('E-'.$requester, $completed->data['workTiming']['confirmedExecution']['employeeId']);
+        $this->getJson('/api/task-views/completed')->assertForbidden(); // No new global history permission.
+        $this->signIn($publisher);
         $this->getJson('/api/task-views/completed')->assertOk()
             ->assertJsonPath('data.0.id', self::ID)->assertJsonPath('data.0.reviewStatus', 'approved');
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
         $this->signIn('MARKETING');
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
+    }
+
+    public function test_published_subtask_uses_the_package_from_its_parent_and_only_charges_once(): void
+    {
+        $package = (string) Str::ulid();
+        $key = '_mosh_private_customer_package_'.$package;
+        Setting::create(['id' => $key, 'version' => 1, 'value' => [
+            'id' => $package, 'customerId' => 'CLIENT', 'name' => 'Page', 'number' => 'PKG-01',
+            'budget' => '200.00', 'currency' => 'EUR', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'createdAt' => now()->toIso8601String(),
+        ]]);
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data' => ['customerPackageId' => $package, 'packageItemType' => 'reel'] + $parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('review')->assertOk();
+        $this->signIn('MARKETING');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->signIn('FIRAS');
+        $this->detail()->assertOk()->assertJsonPath('data.currency', 'EUR');
+        $this->command('publish', ['spentAmount' => '199.99'])->assertOk();
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.packageBudget.remainingAmount', '0.01');
+        $this->command('complete')->assertOk();
+        $this->assertSame('199.99', Setting::findOrFail($key)->value['spentAmount']);
+        $this->assertSame('in_progress', $parent->fresh()->status);
     }
 
     public function test_older_subtask_form_preserves_an_explicit_key_account(): void
@@ -266,7 +304,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
         $this->signIn('FIRAS');
         $this->assertInbox(true);
-        $this->detail()->assertOk()->assertJsonPath('data.actions', []);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['publish', 'publish_return']);
         $this->command('return', ['employeeId' => 'E-KEY'])->assertForbidden();
         $this->finishPublication('FIRAS', true);
     }

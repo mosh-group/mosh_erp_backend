@@ -157,7 +157,8 @@ final class SocialMainFlowTest extends TestCase
 
     private function loginAs(string $name): void
     {
-        $this->actingAs(User::findOrFail('U-'.$name))->withSession(['auth_version' => 1, 'last_activity' => time()]);
+        $user = User::findOrFail('U-'.$name);
+        $this->actingAs($user)->withSession(['auth_version' => $user->auth_version, 'last_activity' => time()]);
     }
 
     private function task(): Task
@@ -301,15 +302,149 @@ final class SocialMainFlowTest extends TestCase
         $this->patchTask(['employeeState' => 'received'])->assertOk();
         $this->patchTask(['employeeState' => 'working'])->assertOk();
         $this->travel(3)->seconds();
-        $this->patchTask(['employeeState' => 'submitted'])->assertOk();
+        $this->patchTask(['employeeState' => 'submitted'])->assertConflict();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.currency', 'AED')
+            ->assertJsonPath('data.actions', ['publish', 'publish_return']);
+        $this->command('publish', ['spentAmount' => '12.5'])->assertOk();
+        $this->assertStage('published', 'E-NEW');
+        $this->loginAs('NEW');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.spentAmount', '12.50')
+            ->assertJsonPath('data.packageBudget.remainingAmount', '37.50')->assertJsonPath('data.actions', ['complete']);
+        $this->getJson('/api/r19/notifications')->assertOk()
+            ->assertJsonFragment(['title' => 'تم النشر: Post', 'body' => 'مبلغ التمويل: 12.50 AED. أكّد الإنهاء لإغلاق المهمة.']);
+        $this->command('complete')->assertOk();
         $this->assertDatabaseCount('tasks', 1);
         $published = $this->task()->data;
+        $this->assertSame('completed', $published['status']);
+        $this->assertSame('NEW', $published['completedBy']);
         $this->assertSame('finished', $published['employeeState']);
         $this->assertSame($packageId, $published['customerPackageId']);
         $this->assertSame('TASK/00042', $published['taskNo']);
         $this->assertSame('reel', $published['packageItemType']);
         $this->assertSame($original['workChat'], $published['workChat']);
         $this->assertSame($original['attachments'], $published['attachments']);
+    }
+
+    public function test_publication_and_owner_confirmation_are_distinct_and_debit_the_package_exactly_once(): void
+    {
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'December', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 2, 'story' => 0],
+            'budget' => '1000', 'currency' => 'USD', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->assertJsonPath('data.remainingAmount', '1000.00')->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'reel']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertOk();
+        $this->loginAs('OTHER');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('SHARIF');
+        $this->command('publish', ['spentAmount' => '3'])->assertNotFound();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.packageBudget.remainingAmount', '1000.00');
+        $this->getJson('/api/customer-packages/'.$package)->assertForbidden();
+        $this->command('publish')->assertUnprocessable();
+        $this->command('publish', ['spentAmount' => '300', 'currency' => 'EUR'])->assertUnprocessable();
+        foreach (['-3','2.001','3e5','1,000','1000000000000'] as $invalid) {
+            $this->command('publish', ['spentAmount' => $invalid])->assertUnprocessable();
+        }
+        $input = ['spentAmount' => '300', 'currency' => 'USD', 'version' => $this->task()->version,
+            'requestId' => (string) Str::uuid()];
+        User::whereKey('U-OTHER')->update(['active' => false]);
+        $this->command('publish', $input)->assertConflict(); // Roll back the debit on a failed handoff.
+        User::findOrFail('U-OTHER')->update(['active' => true, 'data' => [
+            'taskScope' => 'mine', 'globalOverrides' => ['personalTaskCompleted' => true],
+            'moduleOverrides' => ['marketing' => ['view' => false, 'details' => false]],
+        ]]);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.packageBudget.spentAmount', '0.00');
+        $this->command('publish', $input)->assertOk();
+        $this->command('publish', $input)->assertOk();
+        $this->assertStage('published', 'E-OTHER');
+        $this->command('complete')->assertNotFound();
+        $this->loginAs('KEY');
+        $this->command('complete')->assertNotFound();
+        $this->loginAs('MANAGER');
+        $this->command('complete')->assertForbidden();
+        $this->patchTask(['status' => 'completed', 'employeeState' => 'finished'])->assertConflict();
+        $this->getJson('/api/customer-packages/'.$package)->assertOk()->assertJsonPath('data.counts.reel.done', 0)
+            ->assertJsonPath('data.budget', '1000.00')->assertJsonPath('data.spentAmount', '300.00')
+            ->assertJsonPath('data.remainingAmount', '700.00');
+        $this->loginAs('OTHER');
+        $this->getJson('/api/bootstrap?section=marketing&tasks=mine')->assertOk()
+            ->assertJsonPath('data.state.salesTasks.0.socialFlow.stage', 'published');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonFragment(['title' => 'تم النشر: Post']);
+        $this->command('complete', ['spentAmount' => '500'])->assertUnprocessable();
+        $this->command('complete', ['version' => $input['version']])->assertConflict();
+        $this->command('complete')->assertOk();
+        $this->assertSame('completed', $this->task()->status);
+        $this->getJson('/api/task-views/completed')->assertOk()->assertJsonPath('data.0.id', self::ID);
+        $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
+        $this->loginAs('MANAGER');
+        $this->getJson('/api/customer-packages')->assertOk()->assertJsonPath('data.items.0.remainingAmount', '700.00')
+            ->assertJsonPath('data.items.0.counts.reel.done', 1);
+        $this->postJson('/api/tasks', [
+            'id' => '43', 'title' => 'Second reel', 'customer' => 'Client', 'customerId' => 'CLIENT',
+            'customerPackageId' => $package, 'packageItemType' => 'reel', 'department' => self::MARKETING,
+            'status' => 'in_progress', 'employeeState' => 'new',
+        ])->assertCreated();
+        $action = fn (string $command, array $data = []) => $this->postJson('/api/r34/social-subtasks/43', [
+            'command' => $command, 'requestId' => (string) Str::uuid(), 'version' => Task::findOrFail('43')->version,
+        ] + $data)->assertOk();
+        $action('distribute', ['employeeIds' => ['E-KEY']]);
+        $this->loginAs('KEY');
+        $action('review');
+        $this->loginAs('MANAGER');
+        $action('approve', ['employeeId' => 'E-SHARIF']);
+        $this->loginAs('SHARIF');
+        $action('publish', ['spentAmount' => '750.05']);
+        $this->loginAs('KEY');
+        $this->getJson('/api/r34/social-subtasks/43')->assertOk()->assertJsonPath('data.packageBudget.remainingAmount', '-50.05');
+        $action('complete');
+        $this->loginAs('SALES');
+        $this->getJson('/api/customer-packages/'.$package)->assertOk()
+            ->assertJsonPath('data.remainingAmount', '-50.05')->assertJsonPath('data.spentAmount', '1050.05')
+            ->assertJsonPath('data.counts.reel.done', 2);
+        $this->assertDatabaseCount('tasks', 2);
+        $this->assertDatabaseCount('invoices', 0);
+    }
+
+    public function test_publishing_problem_goes_back_to_requester_without_spend_and_requires_new_approval(): void
+    {
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'Page', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
+            'budget' => '150', 'currency' => 'USD', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'post']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish_return', ['note' => '  '])->assertUnprocessable();
+        $this->command('publish_return', ['note' => 'القياس', 'spentAmount' => '70'])->assertUnprocessable();
+        $this->command('publish_return', ['note' => 'القياس غير مناسب'])->assertOk();
+        $this->assertStage('key_account', 'E-KEY');
+        $this->assertArrayNotHasKey('approvedBy', $this->task()->data['socialFlow']);
+        $this->loginAs('KEY');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.handoffNote', 'القياس غير مناسب');
+        $this->getJson('/api/r19/notifications')->assertOk()
+            ->assertJsonFragment(['title' => 'إرجاع من النشر: Post', 'body' => 'سبب الإرجاع: القياس غير مناسب']);
+        $this->command('complete')->assertForbidden();
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assignDesigner();
+        $this->finishDesign('KEY');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $this->loginAs('SHARIF');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.packageBudget.remainingAmount', '150.00');
+        $this->command('publish', ['spentAmount' => '0'])->assertOk();
+        $this->assertStage('published', 'E-KEY');
+        $this->assertDatabaseCount('tasks', 1);
     }
 
     public function test_package_and_subtask_distribution_follow_hr_profiles_even_when_department_indexes_are_stale(): void
@@ -637,14 +772,18 @@ final class SocialMainFlowTest extends TestCase
         $this->patchTask(['employeeState' => 'received'])->assertOk();
         $this->patchTask(['employeeState' => 'working'])->assertOk();
         $this->travel(3)->seconds();
-        $this->patchTask(['employeeState' => 'submitted'])->assertOk();
+        $this->command('publish', ['spentAmount' => '0', 'currency' => 'AED'])->assertOk();
+        $this->assertStage('published', 'E-OTHER');
+        $this->loginAs('OTHER');
+        $this->command('complete')->assertOk();
         $task = $this->task();
         $this->assertSame('المهمات', $task->department);
         $this->assertSame('finished', $task->data['employeeState']);
-        $this->assertSame('in_progress', $task->status);
+        $this->assertSame('completed', $task->status);
         $this->assertNull($task->employee_id);
         $this->assertSame($packageId, $task->data['customerPackageId']);
-        $this->assertArrayNotHasKey('socialFlow', $task->data);
+        $this->assertSame('completed', $task->data['socialFlow']['stage']);
+        $this->assertSame('0.00', $task->data['socialFlow']['spentAmount']);
         $this->assertSame($approvalHistory, array_slice($task->data['history'], 0, count($approvalHistory)));
         $this->loginAs('CENTRAL');
         $this->patchTask(['status' => 'awaiting_invoice'])->assertOk();

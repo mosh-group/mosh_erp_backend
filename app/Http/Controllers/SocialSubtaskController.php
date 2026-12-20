@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Task;
+use App\Support\CustomerPackages;
 use App\Support\SocialSubtaskFlow;
 use Illuminate\Http\Request;
 
@@ -24,12 +25,14 @@ final class SocialSubtaskController extends Controller
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([
-            'command' => 'required|in:distribute,claim,route,assign,send_manager,send_requester,accept,revise,finalize,deliver,return,review,approve',
+            'command' => 'required|in:distribute,claim,route,assign,send_manager,send_requester,accept,revise,finalize,deliver,return,review,approve,publish,publish_return,complete',
             'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute,return|prohibits:employeeId|array|list|min:1',
             'employeeIds.*' => 'required|string|max:190|distinct:strict',
             'department' => 'required_if:command,route|prohibited_unless:command,route|string|max:100',
             'employeeId' => 'required_if:command,assign,approve|prohibited_unless:command,assign,return,approve|nullable|string|max:190',
-            'note' => 'required_if:command,revise|nullable|string|max:1000',
+            'note' => 'required_if:command,revise,publish_return|nullable|string|max:1000',
+            'spentAmount' => ['required_if:command,publish', 'prohibited_unless:command,publish', 'string', CustomerPackages::AMOUNT_FORMAT],
+            'currency' => 'prohibited_unless:command,publish|in:'.CustomerPackages::CURRENCIES,
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
         ]);

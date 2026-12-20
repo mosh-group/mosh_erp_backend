@@ -14,6 +14,64 @@ final class CustomerPackages
 {
     private const PREFIX = '_mosh_private_customer_package_';
     private const TYPES = ['post', 'reel', 'story'];
+    public const CURRENCIES = 'USD,SYP,EUR,AED,SAR,LBP,JOD,TRY,EGP';
+    public const AMOUNT_FORMAT = 'regex:/^[0-9]{1,12}(?:\.[0-9]{1,2})?$/D';
+
+    public static function decimalAmount(string $amount): string
+    {
+        [$whole, $fraction] = array_pad(explode('.', $amount), 2, '');
+        return (ltrim($whole, '0') ?: '0').'.'.str_pad($fraction, 2, '0');
+    }
+
+    private static function publishingPackage(array $task): ?array
+    {
+        $seen = [];
+        while (empty($task['customerPackageId']) && !empty($task['parentTaskId'])) {
+            $parent = (string) $task['parentTaskId'];
+            abort_if(isset($seen[$parent]), 409, 'تعذّر تحديد عملة الباقة.');
+            $seen[$parent] = true;
+            $task = Task::whereKey($parent)->first(['data->customerPackageId as customerPackageId',
+                'data->parentTaskId as parentTaskId'])?->getAttributes() ?? [];
+        }
+        return empty($task['customerPackageId']) ? null : self::find($task['customerPackageId']);
+    }
+
+    private static function balance(array $package): ?array
+    {
+        // Older packages can lack a currency. Never invent a balance or mix currencies.
+        $spent = (string) ($package['spentAmount'] ?? '0.00');
+        if (!in_array($package['currency'] ?? '', explode(',', self::CURRENCIES), true)
+            || !preg_match('/^[0-9]+(?:\.[0-9]{1,2})?$/D', (string) ($package['budget'] ?? ''))
+            || !preg_match('/^[0-9]+(?:\.[0-9]{1,2})?$/D', $spent)) return null;
+        return [
+            'currency' => $package['currency'], 'budget' => $package['budget'], 'spentAmount' => $spent,
+            'remainingAmount' => bcsub($package['budget'], $spent, 2),
+        ];
+    }
+
+    public static function publishingBudget(array $task): ?array
+    {
+        $package = self::publishingPackage($task);
+        return $package ? self::balance($package) : null;
+    }
+
+    /** Called only by the versioned publish command, under the same lock and transaction as the handoff. */
+    public static function recordPublication(User $actor, array $task, array $input, string $tx): array
+    {
+        $package = self::publishingPackage($task);
+        $currency = $package['currency'] ?? ($input['currency'] ?? '');
+        abort_if($currency === '' || ($input['currency'] ?? $currency) !== $currency, 422, 'تحقق من عملة التمويل.');
+        $amount = self::decimalAmount($input['spentAmount']);
+        if ($package) {
+            $before = self::balance($package);
+            abort_unless($before, 409, 'راجع ميزانية الباقة وعملتها مع مسؤول الباقات قبل تسجيل الصرف.');
+            $package['spentAmount'] = bcadd($before['spentAmount'], $amount, 2);
+            R19Store::put(self::PREFIX.$package['id'], $package, $package['_version']);
+            Audit::record($actor, 'marketing', 'customer-packages', $package['id'], 'publish', $before,
+                self::balance($package) + ['taskId' => $task['id'], 'publicationAmount' => $amount], $tx);
+        }
+        return ['spentAmount' => $amount, 'currency' => $currency];
+    }
 
     public static function permissions(User $actor): array
     {
@@ -151,14 +209,13 @@ final class CustomerPackages
             'customerId' => 'required|string|max:190',
             'targets' => 'required|array:post,reel,story|required_array_keys:post,reel,story',
             'targets.*' => 'required|integer:strict|between:0,999',
-            'budget' => ['required', 'string', 'regex:/^[0-9]{1,12}(?:\.[0-9]{1,2})?$/D'],
-            'currency' => 'required|in:USD,SYP,EUR,AED,SAR,LBP,JOD,TRY,EGP',
+            'budget' => ['required', 'string', self::AMOUNT_FORMAT],
+            'currency' => 'required|in:'.self::CURRENCIES,
             'notes' => 'nullable|string|max:3000',
             'requestId' => 'required|string',
         ])->validate();
         abort_unless(array_sum($values['targets']) > 0, 422, 'حدد محتوى واحداً على الأقل للباقة.');
-        [$whole, $fraction] = array_pad(explode('.', $values['budget']), 2, '');
-        $values['budget'] = (ltrim($whole, '0') ?: '0').'.'.str_pad($fraction, 2, '0');
+        $values['budget'] = self::decimalAmount($values['budget']);
 
         $receipt = R19Store::commit($actor, 'customer-packages:create', $values, function (string $tx) use ($actor, $values) {
             abort_unless(self::permissions($actor)['create'], 403);
@@ -293,6 +350,7 @@ final class CustomerPackages
         $items = [];
         foreach ($packages as $package) {
             unset($package['_version']);
+            $package = array_replace($package, self::balance($package) ?? []);
             $package['customer'] = $customers[$package['customerId']] ?? '';
             $package['counts'] = array_fill_keys(self::TYPES, ['created' => 0, 'done' => 0]);
             if ($viewer) $package['tasks'] = [];
