@@ -14,7 +14,8 @@ final class SocialSubtaskFlowTest extends TestCase
 
     private const API = '/api/r34/social-subtasks';
     private const ID = 'TASK/REEL';
-    private const SOCIAL = 'السوشال ميديا';
+    private const MARKETING = 'التسويق';
+    private const PUBLISHING = 'النشر';
 
     protected function beforeRefreshingDatabase(): void
     {
@@ -26,11 +27,13 @@ final class SocialSubtaskFlowTest extends TestCase
     {
         parent::setUp();
         $this->seed();
-        $managers = ['التسويق' => 'MARKETING', self::SOCIAL => 'SOCIAL', 'التصميم' => 'WALID',
+        $managers = [self::MARKETING => 'MARKETING', 'التصميم' => 'WALID',
             'التصوير' => 'PHOTO', 'المونتاج' => 'EDITING'];
         foreach ($managers as $department => $name) $this->account($name, $department, true);
-        Setting::findOrFail('department-managers')->update(['value' => array_map(fn ($name) => 'E-'.$name, $managers)]);
-        foreach (['KEY', 'OTHER', 'FIRAS', 'SHARIF', 'UNLISTED'] as $name) $this->account($name, self::SOCIAL);
+        Setting::findOrFail('department-managers')->update(['value' => [self::PUBLISHING => 'E-MARKETING'] + array_map(fn ($name) => 'E-'.$name, $managers)]);
+        foreach (['KEY', 'OTHER', 'UNLISTED'] as $name) $this->account($name, self::MARKETING);
+        foreach (['FIRAS', 'SHARIF'] as $name) $this->account($name, self::PUBLISHING);
+        $this->account('PARENT-OWNER', self::MARKETING);
         $this->account('DESIGNER', 'التصميم');
         $this->account('EDITOR', 'المونتاج');
         config([
@@ -42,10 +45,10 @@ final class SocialSubtaskFlowTest extends TestCase
         Customer::create(['id' => 'CLIENT', 'data' => ['name' => 'Client']]);
         Task::create([
             'id' => 'PARENT', 'department' => 'التسويق', 'customer_id' => 'CLIENT', 'status' => 'in_progress',
-            'employee_id' => 'E-MARKETING', 'version' => 1,
+            'employee_id' => 'E-PARENT-OWNER', 'version' => 1,
             'data' => [
                 'id' => 'PARENT', 'title' => 'Social campaign', 'department' => 'التسويق', 'customer' => 'Client',
-                'status' => 'in_progress', 'assigneeId' => 'E-MARKETING', 'employeeState' => 'received',
+                'status' => 'in_progress', 'assigneeId' => 'E-PARENT-OWNER', 'employeeState' => 'received',
             ],
         ]);
         $this->signIn('MARKETING');
@@ -78,9 +81,12 @@ final class SocialSubtaskFlowTest extends TestCase
 
     private function createTask(array $override = []): TestResponse
     {
+        if (!isset($override['department']) && !array_key_exists('parentTaskId', $override)) {
+            $override += ['socialKeyAccountIds' => [$override['assigneeId'] ?? 'E-KEY']];
+        }
         return $this->postJson('/api/tasks', $override + [
             'id' => self::ID, 'parentTaskId' => 'PARENT', 'title' => 'Reel 1', 'customer' => 'Client',
-            'department' => self::SOCIAL, 'assignmentMode' => 'direct', 'assigneeId' => 'E-KEY', 'assignee' => 'KEY',
+            'department' => self::MARKETING, 'assignmentMode' => 'direct', 'assigneeId' => 'E-KEY', 'assignee' => 'KEY',
             'status' => 'in_progress', 'employeeState' => 'new', 'history' => [['text' => 'Brief']],
             'workChat' => [['id' => 'chat-1', 'text' => 'Use the approved script']],
         ]);
@@ -152,37 +158,47 @@ final class SocialSubtaskFlowTest extends TestCase
             ->assertJsonPath('data.changes.0.data.workTiming.activeStartedAt', 0);
         $completed = $this->task();
         $this->assertSame('completed', $completed->status);
-        $this->assertSame('U-SOCIAL', $completed->data['socialFlow']['approvedBy']);
+        $this->assertSame('U-MARKETING', $completed->data['socialFlow']['approvedBy']);
         $this->assertSame('E-'.$publisher, $completed->data['workTiming']['approvedExecutions'][0]['employeeId']);
         $this->assertContains('تم النشر وإكمال المهمة الفرعية المعتمدة.', array_column($completed->data['history'], 'text'));
         $this->getJson('/api/task-views/completed')->assertOk()
             ->assertJsonPath('data.0.id', self::ID)->assertJsonPath('data.0.reviewStatus', 'approved');
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
     }
 
-    public function test_social_manager_can_distribute_the_single_incoming_subtask_to_multiple_key_accounts(): void
+    public function test_older_subtask_form_preserves_an_explicit_key_account(): void
+    {
+        $this->createTask(['department' => 'السوشال ميديا'])->assertCreated();
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
+        $this->signIn('KEY');
+        $this->assertInbox(true);
+        $this->signIn('OTHER');
+        $this->assertInbox(false);
+    }
+
+    public function test_marketing_manager_can_distribute_the_single_incoming_subtask_to_multiple_key_accounts(): void
     {
         $this->createTask(['socialKeyAccountIds' => [], 'assigneeId' => '', 'assignee' => '', 'assignmentMode' => 'manager'])
             ->assertCreated();
-        $this->assertStage('distribution', self::SOCIAL, 'E-SOCIAL');
+        $this->assertStage('distribution', self::MARKETING, 'E-MARKETING');
         $this->signIn('KEY');
         $this->assertInbox(false);
         $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertNotFound();
 
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->assertInbox(true);
         $detail = $this->detail()->assertOk()->assertJsonPath('data.actions', ['distribute']);
         $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER'], $detail->json('data.keyAccounts.*.id'));
         $this->updateTask(['employeeState' => 'working'])->assertConflict();
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
-        foreach ([[], ['E-KEY', 'E-KEY'], ['E-KEY', 'E-SHARIF']] as $invalid) {
+        foreach ([[], ['E-KEY', 'E-KEY'], ['E-KEY', 'E-SHARIF'], ['E-MARKETING'], ['E-FIRAS']] as $invalid) {
             $this->command('distribute', ['employeeIds' => $invalid])->assertUnprocessable();
         }
         $this->command('distribute', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertOk();
         $this->command('distribute', ['employeeIds' => ['E-KEY'], 'version' => $detail->json('data.version')])->assertConflict();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
         $this->assertInbox(false);
         $this->signIn('KEY');
@@ -192,14 +208,14 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertInbox(true);
         $this->command('claim')->assertOk();
 
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertForbidden();
         $this->signIn('OTHER');
         $this->command('review')->assertOk();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->assertInbox(true);
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
-        $this->assertStage('publishing', self::SOCIAL, 'E-FIRAS');
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
         $this->signIn('FIRAS');
         $this->assertInbox(true);
         $this->detail()->assertOk()->assertJsonPath('data.actions', []);
@@ -214,17 +230,17 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertInbox(true);
         $this->signIn('OTHER');
         $this->assertInbox(false);
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->detail()->assertOk()->assertJsonPath('data.actions', ['distribute']);
         $this->command('distribute', ['employeeIds' => ['E-OTHER']])->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-OTHER');
+        $this->assertStage('key_account', self::MARKETING, 'E-OTHER');
         $this->signIn('KEY');
         $this->assertInbox(false);
         $this->detail()->assertNotFound();
         $this->signIn('OTHER');
         $this->assertInbox(true);
         $this->updateTask(['employeeState' => 'received'])->assertOk();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertForbidden();
     }
 
@@ -242,7 +258,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('OTHER');
         $this->assertContains('claim', $this->detail()->assertOk()->json('data.actions'));
         $this->command('claim')->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-OTHER', 'received');
+        $this->assertStage('key_account', self::MARKETING, 'E-OTHER', 'received');
         $this->assertSame(['E-OTHER'], $this->task()->data['socialFlow']['keyAccountIds']);
         $this->signIn('KEY');
         $this->command('claim')->assertNotFound();
@@ -257,14 +273,14 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER'],
             $this->getJson(self::API.'/options')->assertOk()->json('data.keyAccounts.*.id'));
         $this->createTask(['socialKeyAccountIds' => ['E-KEY']])->assertCreated();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         $chat = $this->task()->data['workChat'];
 
         $this->signIn('KEY');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
         $details = $this->detail()->assertOk()->assertJsonPath('data.walid.id', 'E-WALID')
             ->assertJsonPath('data.keyAccountId', 'E-KEY');
-        $this->assertEqualsCanonicalizing(\App\Support\BusinessRules::departments(), $details->json('data.departments.*.name'));
+        $this->assertEqualsCanonicalizing(array_values(array_diff(\App\Support\BusinessRules::departments(), [self::PUBLISHING])), $details->json('data.departments.*.name'));
         $this->assertEqualsCanonicalizing(['route', 'review'], $details->json('data.actions'));
         $this->updateTask(['employeeState' => 'working'])->assertOk();
         $this->travel(2)->minutes();
@@ -282,7 +298,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('DESIGNER');
         $this->detail()->assertOk()->assertJsonPath('data.actions', ['return']);
         $this->command('return', ['employeeId' => 'E-OTHER'])->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-OTHER');
+        $this->assertStage('key_account', self::MARKETING, 'E-OTHER');
         $this->signIn('OTHER');
         $this->command('route', ['department' => 'المونتاج', 'employeeId' => 'E-EDITOR'])->assertOk();
         $this->assertStage('production', 'المونتاج', 'E-EDITOR');
@@ -290,17 +306,17 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
         $this->signIn('KEY');
         $this->command('review')->assertOk();
-        $this->assertStage('approval', self::SOCIAL, 'E-SOCIAL');
+        $this->assertStage('approval', self::MARKETING, 'E-MARKETING');
 
-        $this->signIn('MARKETING');
+        $this->signIn('UNLISTED');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertNotFound();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $details = $this->detail()->assertOk();
         $this->assertEqualsCanonicalizing(['E-FIRAS', 'E-SHARIF'], $details->json('data.publishers.*.id'));
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
-        $this->assertStage('publishing', self::SOCIAL, 'E-SHARIF');
+        $this->assertStage('publishing', self::PUBLISHING, 'E-SHARIF');
         $saved = $this->task();
-        $this->assertSame('U-SOCIAL', $saved->data['socialFlow']['approvedBy']);
+        $this->assertSame('U-MARKETING', $saved->data['socialFlow']['approvedBy']);
         $this->assertSame('E-SHARIF', $saved->data['socialFlow']['publisherId']);
         $this->assertSame('CLIENT', $saved->customer_id);
         $this->assertSame($chat, $saved->data['workChat']);
@@ -319,6 +335,12 @@ final class SocialSubtaskFlowTest extends TestCase
     {
         $this->createTask()->assertCreated();
         foreach (\App\Support\BusinessRules::departments() as $index => $department) {
+            if ($department === self::PUBLISHING) {
+                $this->signIn('KEY');
+                $this->command('route', ['department' => $department, 'employeeId' => 'E-FIRAS'])->assertUnprocessable();
+                $this->command('route', ['department' => $department])->assertUnprocessable();
+                continue;
+            }
             $name = 'RECIPIENT'.$index;
             $this->account($name, $department);
             $this->signIn('KEY');
@@ -328,7 +350,7 @@ final class SocialSubtaskFlowTest extends TestCase
             $this->assertInbox(true);
             $this->detail()->assertOk()->assertJsonPath('data.actions', ['return']);
             $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
-            $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+            $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         }
     }
 
@@ -340,7 +362,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('KEY');
         $options = collect($this->detail()->assertOk()->json('data.departments'))->keyBy('name');
         $this->assertEqualsCanonicalizing(['E-SALE1', 'E-SALE2'], array_column($options['المبيعات']['employees'], 'id'));
-        $this->assertNotContains('E-FIRAS', array_column($options[self::SOCIAL]['employees'], 'id'));
+        $this->assertNotContains('E-FIRAS', array_column($options[self::MARKETING]['employees'], 'id'));
         $this->command('route', ['department' => 'unknown'])->assertUnprocessable();
         $this->command('route', ['department' => 'المبيعات', 'employeeIds' => ['E-SALE1', 'E-EDITOR']])->assertUnprocessable();
         $this->command('route', ['department' => 'المبيعات', 'employeeIds' => ['E-SALE1', 'E-SALE2']])->assertOk();
@@ -351,7 +373,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('SALE1');
         $this->assertInbox(true);
         $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         $this->signIn('KEY');
         $this->command('route', ['department' => 'التسويق'])->assertOk();
         $this->assertStage('production', 'التسويق', null);
@@ -390,15 +412,15 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('THIRD');
         $this->detail()->assertOk()->assertJsonPath('data.actions', ['return']);
         $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         $this->assertArrayNotHasKey('pendingProductionIds', $this->task()->data['socialFlow']);
         $this->assertContains('My draft', array_column($this->task()->data['workChat'], 'text'));
         $this->signIn('KEY');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
         $this->command('review')->assertOk();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
-        $this->assertStage('publishing', self::SOCIAL, 'E-FIRAS');
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
         $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
     }
 
@@ -412,7 +434,7 @@ final class SocialSubtaskFlowTest extends TestCase
             $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', $id]])->assertUnprocessable();
         }
         $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER'], 'employeeId' => 'E-WALID'])->assertUnprocessable();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
     }
 
     public function test_department_queue_walid_and_manager_revision_keep_the_gate_closed_until_approval(): void
@@ -436,16 +458,16 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('return', ['employeeId' => 'E-KEY'])->assertOk();
         $this->signIn('KEY');
         $this->command('review')->assertOk();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $original = $this->task()->version;
         $this->command('return', ['employeeId' => 'E-KEY', 'note' => 'Revise the ending'])->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         $this->signIn('KEY');
         $this->command('review')->assertOk();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->command('approve', ['employeeId' => 'E-FIRAS', 'version' => $original])->assertConflict();
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
-        $this->assertStage('publishing', self::SOCIAL, 'E-FIRAS');
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
         foreach (['title' => 'New title', 'description' => 'New version', 'customer' => '', 'assigneeId' => 'E-SHARIF'] as $key => $value) {
             $this->updateTask([$key => $value])->assertForbidden();
         }
@@ -464,20 +486,20 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('review')->assertNotFound();
         $this->signIn('KEY');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
-        $this->command('route', ['department' => self::SOCIAL, 'employeeId' => 'E-FIRAS'])->assertUnprocessable();
+        $this->command('route', ['department' => self::MARKETING, 'employeeId' => 'E-FIRAS'])->assertUnprocessable();
         $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-EDITOR'])->assertUnprocessable();
-        $this->assertStage('key_account', self::SOCIAL, 'E-KEY');
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
         $this->command('review')->assertOk();
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         foreach ([
-            ['department' => self::SOCIAL, 'assigneeId' => 'E-FIRAS', 'assignmentMode' => 'direct'],
+            ['department' => self::MARKETING, 'assigneeId' => 'E-FIRAS', 'assignmentMode' => 'direct'],
             ['socialFlow' => null], ['parentTaskId' => null], ['status' => 'completed'],
         ] as $patch) $this->assertContains($this->updateTask($patch)->status(), [403, 409]);
         $this->command('approve', ['employeeId' => 'E-UNLISTED'])->assertUnprocessable();
         User::findOrFail('U-SHARIF')->update(['active' => false]);
         $this->detail()->assertOk()->assertJsonPath('data.publishers.*.id', ['E-FIRAS']);
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertUnprocessable();
-        $this->assertStage('approval', self::SOCIAL, 'E-SOCIAL');
+        $this->assertStage('approval', self::MARKETING, 'E-MARKETING');
     }
 
     public function test_inactive_employees_and_replaced_managers_no_longer_qualify_for_their_old_role(): void
@@ -486,7 +508,8 @@ final class SocialSubtaskFlowTest extends TestCase
             $person = Employee::findOrFail($id);
             $person->update(['data' => ['active' => false] + $person->data]);
         }
-        $this->getJson(self::API.'/options')->assertOk()->assertJsonPath('data.keyAccounts.*.id', ['E-KEY']);
+        $this->assertEqualsCanonicalizing(['E-KEY'],
+            $this->getJson(self::API.'/options')->assertOk()->json('data.keyAccounts.*.id'));
         $this->createTask(['socialKeyAccountIds' => ['E-KEY', 'E-OTHER']])->assertUnprocessable();
         $this->createTask()->assertCreated();
         $this->signIn('KEY');
@@ -494,10 +517,10 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertUnprocessable();
         $this->command('review')->assertOk();
 
-        $this->account('REPLACEMENT', self::SOCIAL, true);
+        $this->account('REPLACEMENT', self::MARKETING, true);
         $managers = Setting::findOrFail('department-managers');
-        $managers->update(['value' => [self::SOCIAL => 'E-REPLACEMENT'] + $managers->value]);
-        $this->signIn('SOCIAL');
+        $managers->update(['value' => [self::MARKETING => 'E-REPLACEMENT'] + $managers->value]);
+        $this->signIn('MARKETING');
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertForbidden();
         $this->signIn('REPLACEMENT');
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
@@ -513,18 +536,18 @@ final class SocialSubtaskFlowTest extends TestCase
             ['action' => 'update', 'resource' => 'tasks', 'id' => 'PARENT', 'version' => 1, 'data' => ['history' => [$entry]]],
             ['action' => 'create', 'resource' => 'tasks', 'id' => $id, 'data' => [
                 'id' => $id, 'taskNo' => sprintf('TASK/%05d', $id), 'title' => $title, 'parentTaskId' => 'PARENT',
-                'department' => self::SOCIAL, 'customer' => 'Client', 'assignmentMode' => 'manager',
+                'department' => self::MARKETING, 'customer' => 'Client', 'assignmentMode' => 'manager',
                 'assignee' => '', 'assigneeId' => '', 'socialKeyAccountIds' => [], 'employeeState' => 'new',
                 'status' => 'in_progress', 'salesOrderId' => null, 'salesOrderNo' => '',
             ]],
         ]];
         $headers = ['Idempotency-Key' => 'social-subtask-'.$id];
         $receipt = $this->postJson('/api/transactions', $body, $headers)->assertOk()
-            ->assertJsonPath('data.changes.1.outcome', 'task_created')->json('data.transactionId');
+            ->assertJsonPath('data.changes.1.data.socialFlow.stage', 'distribution')->json('data.transactionId');
         $this->postJson('/api/transactions', $body, $headers)->assertOk()->assertJsonPath('data.transactionId', $receipt);
         $this->assertCount(1, Task::findOrFail('PARENT')->data['history']);
         $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
-        $this->signIn('SOCIAL');
+        $this->signIn('MARKETING');
         $this->getJson(self::API.'/'.$id)->assertOk()->assertJsonPath('data.actions', ['distribute']);
     }
 
@@ -534,13 +557,13 @@ final class SocialSubtaskFlowTest extends TestCase
             ['action' => 'update', 'resource' => 'tasks', 'id' => 'PARENT', 'version' => 1,
                 'data' => ['history' => [['text' => 'Reel 1 created']]]],
             ['action' => 'create', 'resource' => 'tasks', 'id' => self::ID, 'data' => [
-                'title' => 'Reel 1', 'parentTaskId' => 'PARENT', 'department' => self::SOCIAL, 'customer' => 'Client',
+                'title' => 'Reel 1', 'parentTaskId' => 'PARENT', 'department' => self::MARKETING, 'customer' => 'Client',
                 'assigneeId' => 'E-KEY', 'assignmentMode' => 'direct', 'socialKeyAccountIds' => ['E-KEY', 'E-OTHER'],
             ]],
         ];
         $this->postJson('/api/transactions', ['operations' => $operations], ['Idempotency-Key' => 'social-batch'])
-            ->assertOk()->assertJsonPath('data.changes.1.id', self::ID)->assertJsonPath('data.changes.1.data', null)
-            ->assertJsonPath('data.changes.1.outcome', 'task_created');
+            ->assertOk()->assertJsonPath('data.changes.1.id', self::ID)->assertJsonPath('data.changes.1.data.socialFlow.stage', 'key_account')
+            ->assertJsonPath('data.changes.1.data.socialFlow.keyAccountIds', ['E-KEY', 'E-OTHER']);
         $this->signIn('OTHER');
         $this->command('route', ['department' => 'التصميم'])->assertOk();
         $this->assertStage('production', 'التصميم', null);
@@ -553,7 +576,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->updateTask(['employeeState' => 'submitted'])->assertConflict();
         $this->command('return', ['employeeId' => 'E-FIRAS'])->assertUnprocessable();
         $this->command('return', ['employeeId' => 'E-OTHER'])->assertOk();
-        $this->assertStage('key_account', self::SOCIAL, 'E-OTHER');
+        $this->assertStage('key_account', self::MARKETING, 'E-OTHER');
     }
 
     public function test_only_the_social_root_enters_manager_distribution_not_an_ordinary_subtask(): void
@@ -561,10 +584,10 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->createTask(['department' => 'التسويق', 'assignee' => 'MARKETING', 'assigneeId' => 'E-MARKETING'])
             ->assertCreated();
         $this->assertArrayNotHasKey('socialFlow', $this->task()->data);
-        $this->signIn('SOCIAL');
-        $this->createTask(['id' => 'MAIN', 'parentTaskId' => null])->assertCreated();
+        $this->signIn('MARKETING');
+        $this->createTask(['id' => 'MAIN', 'parentTaskId' => null, 'socialMediaTask' => true])->assertCreated();
         $main = Task::findOrFail('MAIN');
         $this->assertSame('distribution', $main->data['socialFlow']['stage']);
-        $this->assertSame('E-SOCIAL', $main->employee_id);
+        $this->assertSame('E-MARKETING', $main->employee_id);
     }
 }

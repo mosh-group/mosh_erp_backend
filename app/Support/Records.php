@@ -64,7 +64,10 @@ class Records
         if ($retainedInvoiceCustomer && is_array($new['finance21'] ?? null)) {
             $new['finance21']['partyId'] = $retainedInvoiceCustomer;
         }
-        if ($resource === 'tasks' && $old === null) $new['creatorId'] = (string) $actor->id;
+        if ($resource === 'tasks' && $old === null) {
+            $new['creatorId'] = (string) $actor->id;
+            SocialDepartments::normalizeCreation($new);
+        }
         if ($resource === 'services') \App\Services\R34\TaskServices::normalizeCatalogPricing($new);
         if (!$old && $resource === 'hr-requests' && ProfilePhotoChange::isRequest($new) && blank($new['reason'] ?? null)) {
             $new['reason'] = 'تغيير صورة الحساب الشخصي';

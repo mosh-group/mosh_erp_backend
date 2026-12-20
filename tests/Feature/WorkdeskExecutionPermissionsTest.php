@@ -308,9 +308,9 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
 
     public function test_sharif_personal_publishing_task_completes_on_submission_without_table_access(): void
     {
-        $worker = $this->account('SHARIF', ['status' => false, 'approve' => false], 'السوشال ميديا');
-        $firas = $this->account('FIRAS', department: 'السوشال ميديا');
-        $other = $this->account('OTHER-PUBLISHER', department: 'السوشال ميديا');
+        $worker = $this->account('SHARIF', ['status' => false, 'approve' => false], 'النشر');
+        $firas = $this->account('FIRAS', department: 'النشر');
+        $other = $this->account('OTHER-PUBLISHER', department: 'النشر');
         $differentDepartment = $this->account('DIFFERENT-DEPARTMENT');
         config([
             'mosh.publishing_calendar_accounts' => [$firas->id => $firas->employee_id],

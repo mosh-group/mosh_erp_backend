@@ -317,6 +317,7 @@ final class CustomerPackages
             if ($done) $items[$id]['counts'][$type]['done']++;
             if (!$viewer) continue;
 
+            $task['department'] = $row->department;
             $canOpen = RecordAccess::readable($viewer, 'tasks', $task, 'details');
             $items[$id]['tasks'][] = [
                 'id' => (string) $row->id,

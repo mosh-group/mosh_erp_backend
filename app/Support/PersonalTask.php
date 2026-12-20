@@ -36,7 +36,7 @@ final class PersonalTask
     public static function canPublish(User $actor): bool
     {
         $employee = self::publishingEmployee($actor);
-        return $employee && User::departmentApp((string) ($employee->data['department'] ?? '')) === 'social';
+        return $employee && ($employee->data['department'] ?? '') === SocialSubtaskFlow::PUBLISHING;
     }
 
     public static function create(User $actor, array $input): array
@@ -53,8 +53,8 @@ final class PersonalTask
             abort_unless($employee && R19HrAccess::activeEmployee($employee) && empty($employee->data['archivedAt'])
                 && empty($employee->data['deletedAt'])
                 && $department !== '', 403, 'اربط الحساب بملف موظف نشط ومُحدد القسم أولاً.');
-            abort_if($kind === self::PUBLISHING && User::departmentApp($department) !== 'social', 403,
-                'مهمة النشر الشخصية متاحة لموظفي قسم السوشال ميديا.');
+            abort_if($kind === self::PUBLISHING && $department !== SocialSubtaskFlow::PUBLISHING, 403,
+                'مهمة النشر الشخصية متاحة لموظفي قسم النشر.');
 
             $id = (string) TaskIdReservations::reserve($actor, 1)['first'];
             $operation = [

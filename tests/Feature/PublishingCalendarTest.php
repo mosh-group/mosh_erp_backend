@@ -29,8 +29,8 @@ final class PublishingCalendarTest extends TestCase
     private function account(string $id, bool $root = false): User
     {
         $employee = Employee::create([
-            'id' => 'E-'.$id, 'status' => 'active', 'department' => 'السوشال ميديا',
-            'data' => ['name' => $id, 'department' => 'السوشال ميديا', 'employmentStatus' => 'active', 'active' => true],
+            'id' => 'E-'.$id, 'status' => 'active', 'department' => 'النشر',
+            'data' => ['name' => $id, 'department' => 'النشر', 'employmentStatus' => 'active', 'active' => true],
         ]);
         return User::create([
             'id' => 'U-'.$id, 'name' => $id, 'username' => strtolower($id), 'password' => 'Calendar-fixture-pass-123!',

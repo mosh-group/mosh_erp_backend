@@ -39,7 +39,7 @@ class AccountController extends Controller
         if (!AccountAccess::coversAllDepartments($actor) && !AccountAccess::canCreateEmployeesAcrossDepartments($actor)) {
             $department = AccountAccess::department($actor);
             if ($department === '') return $this->ok([]);
-            $employees->where('department', $department);
+            \App\Support\SocialDepartments::staffIn($employees, $department);
         }
 
         return $this->ok($employees->orderBy('id')->get()->map(static fn (Employee $employee) => [

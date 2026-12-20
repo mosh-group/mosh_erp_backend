@@ -16,7 +16,7 @@ final class KeyAccountTaskController extends Controller
     {
         $input = $request->validate([
             'command' => 'required|in:route,send,approve',
-            'destination' => 'required_if:command,route|prohibited_unless:command,route|in:design,photo,publishing',
+            'destination' => 'required_if:command,route|prohibited_unless:command,route|in:design,photo',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
         ]);

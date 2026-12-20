@@ -27,15 +27,15 @@ final class TaskReadQuery
                 && RecordAccess::taskDepartmentAccess($user, $department, $action) !== 'none');
             if ($departments) {
                 $owners->orWhere(fn ($queue) => $queue->where('status', 'in_progress')
-                    ->whereIn('department', $departments)
+                    ->whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $departments)
                     ->where('data->socialFlow->stage', 'production')
                     ->whereJsonContains('data->socialFlow->pendingProductionIds', (string) $user->employee_id));
             }
         }
-        if (KeyAccountTaskFlow::employee($user)?->data['department'] !== 'السوشال ميديا'
-            || RecordAccess::taskDepartmentAccess($user, 'السوشال ميديا', $action) === 'none') return;
+        if (!SocialSubtaskFlow::canReceiveSocialTasks($user)
+            || ($action !== 'details' && RecordAccess::taskDepartmentAccess($user, SocialSubtaskFlow::MARKETING, $action) === 'none')) return;
         $owners->orWhere(fn ($queue) => $queue->where('status', 'in_progress')
-            ->where('department', 'السوشال ميديا')
+            ->whereRaw(SocialDepartments::taskColumn().' = ?', [SocialSubtaskFlow::MARKETING])
             ->where(fn ($eligible) => $eligible->where(fn ($unclaimed) => $unclaimed
                 ->where('data->employeeState', 'new')
                 ->where('data->socialFlow->stage', 'key_account')
@@ -509,6 +509,14 @@ final class TaskReadQuery
     }
 
     private function scalar(string $field, string $column = 'data'): string
+    {
+        if ($field === 'department' && $column === 'data') {
+            return SocialDepartments::taskColumn($this->rawScalar('department', $column), $this->taskOwner());
+        }
+        return $this->rawScalar($field, $column);
+    }
+
+    private function rawScalar(string $field, string $column): string
     {
         $json = "JSON_EXTRACT($column, '$.\"$field\"')";
         if ($this->mysql) {

@@ -13,6 +13,11 @@ final class DepartmentManagers
         foreach (is_array($input) || is_object($input) ? $input : [] as $department => $id) {
             if (is_string($department) && is_scalar($id) && trim((string)$id) !== '') $out[$department] = (string)$id;
         }
+        foreach (SocialDepartments::FORMER as $former) {
+            if (!isset($out[$former])) continue;
+            $out[SocialSubtaskFlow::PUBLISHING] ??= $out[$former];
+            unset($out[$former]);
+        }
         return $out;
     }
     public static function replace(array $map, string $department, string $managerId, string $expectedId): array
@@ -88,10 +93,25 @@ final class DepartmentManagers
         return Setting::memoizedRead('@acting-manager-actions', fn () => Role::find('role_manager')?->data['scopeActions'] ?? []);
     }
 
-    public static function view(): array
+    public static function view(?User $viewer = null): array
     {
         $coverage = self::coverage();
+        // HR identifies the approver by their login display name. Keep the
+        // employee's personnel record and the ID used for routing unchanged.
+        $names = [];
+        if ($viewer && !$viewer->must_change && RecordAccess::settings($viewer, 'department-managers')) {
+            $departments = [SocialSubtaskFlow::MARKETING, SocialSubtaskFlow::PUBLISHING];
+            $ids = array_intersect_key($coverage['primary'], array_flip($departments));
+            if ($ids) {
+                $accounts = User::whereIn('employee_id', array_values($ids))->where('active', true)
+                    ->get(['employee_id', 'name'])->groupBy('employee_id');
+                foreach ($accounts as $id => $users) {
+                    if ($users->count() === 1) $names[$id] = $users->first()->name;
+                }
+            }
+        }
         return [
+            'managerDisplayNames'=>(object)$names,
             'backups'=>(object)$coverage['backups'], 'effective'=>(object)$coverage['effective'],
             'acting'=>(object)$coverage['acting'], 'actions'=>(object)($coverage['acting'] ? self::actions() : []),
         ];
@@ -121,7 +141,7 @@ final class DepartmentManagers
             return ['department'=>$department];
         });
         abort_unless(RecordAccess::settings($actor, 'department-managers'), 403);
-        return self::view();
+        return self::view($actor);
     }
 
     public static function assign(User $actor, array $input): array
@@ -163,7 +183,7 @@ final class DepartmentManagers
                     Audit::record($actor, 'hr', 'employees', (string)$employee->id, 'hierarchy', $old, $employee->document(), $tx);
                     $changes[] = ['resource' => 'employees', 'id' => (string)$employee->id, 'data' => RecordAccess::document($actor, 'employees', $employee->document())];
                 }
-                foreach (Task::whereIn('department', $updatedDepartments)->get() as $task) {
+                foreach (Task::whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $updatedDepartments)->get() as $task) {
                     $data = $task->data;
                     if (($data['status'] ?? '') !== 'in_progress' || ($data['employeeState'] ?? '') !== 'submitted' || ($data['assignmentMode'] ?? '') === 'manager_self') continue;
                     $name = $manager?->data['name'] ?? '';
@@ -196,6 +216,6 @@ final class DepartmentManagers
             $changes[] = $change;
         }
         $result['changes'] = $changes;
-        return $result + ['coverage'=>self::view()];
+        return $result + ['coverage'=>self::view($actor)];
     }
 }

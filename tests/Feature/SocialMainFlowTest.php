@@ -3,7 +3,11 @@
 namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Setting, Task, User};
+use App\Support\{AccountAccess, DepartmentManagers, SocialSubtaskFlow, TaskReadQuery};
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -13,7 +17,8 @@ final class SocialMainFlowTest extends TestCase
 {
     use RefreshDatabase;
 
-    private const SOCIAL = 'السوشال ميديا';
+    private const MARKETING = 'التسويق';
+    private const PUBLISHING = 'النشر';
     private const ID = '42';
     private const FLOW = '/api/r34/social-subtasks/'.self::ID;
     private const LEGACY = '/api/r34/key-account/tasks';
@@ -36,15 +41,14 @@ final class SocialMainFlowTest extends TestCase
         $this->account('SECOND', 'التصميم');
         $this->account('EDITOR', 'المونتاج');
         foreach (['KEY', 'OTHER', 'FIRAS', 'SHARIF', 'UNLISTED'] as $name) {
-            $this->account($name, self::SOCIAL);
+            $this->account($name, in_array($name, ['FIRAS', 'SHARIF'], true) ? self::PUBLISHING : self::MARKETING);
         }
         // The marketing manager also runs social media, without changing their employment department.
         Setting::findOrFail('department-managers')->update(['value' => [
-            'المبيعات' => 'E-SALES', 'التسويق' => 'E-MANAGER', self::SOCIAL => 'E-MANAGER', 'المهمات' => 'E-CENTRAL',
+            'المبيعات' => 'E-SALES', self::PUBLISHING => 'E-MANAGER', self::MARKETING => 'E-MANAGER', 'المهمات' => 'E-CENTRAL',
         ]]);
         config([
-            'mosh.key_account_task_accounts' => ['U-KEY' => 'E-KEY', 'U-OTHER' => 'E-OTHER'],
-            'mosh.key_account_task_destinations.publishing.employeeId' => 'E-FIRAS',
+            'mosh.key_account_task_accounts' => ['U-KEY' => 'E-KEY', 'U-OTHER' => 'E-OTHER', 'U-NEW' => 'E-NEW', 'U-FOURTH' => 'E-FOURTH'],
             'mosh.personal_publishing_accounts' => ['U-FIRAS' => 'E-FIRAS', 'U-SHARIF' => 'E-SHARIF'],
         ]);
         $this->loginAs('SALES');
@@ -71,6 +75,84 @@ final class SocialMainFlowTest extends TestCase
         ]);
     }
 
+    public function test_predeployment_form_still_delivers_a_social_task_to_marketing_for_distribution(): void
+    {
+        $this->useFormerDepartment();
+        $this->postJson('/api/tasks', [
+            'id' => self::ID, 'title' => 'Older form', 'customer' => 'Client', 'customerId' => 'CLIENT',
+            'department' => 'السوشال ميديا', 'assignmentMode' => 'manager',
+            'assigneeId' => '', 'assignee' => '', 'status' => 'in_progress', 'employeeState' => 'new',
+        ])->assertCreated();
+        $this->assertStage('distribution', 'E-MANAGER');
+        $this->loginAs('MANAGER');
+        $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER'], $this->getJson(self::FLOW)->assertOk()->json('data.keyAccounts.*.id'));
+        $this->command('distribute', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertOk();
+        $this->loginAs('OTHER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+    }
+
+    public static function rosters(): array
+    {
+        return ['current records' => [false], 'former social department' => [true]];
+    }
+
+    private function useFormerDepartment(): void
+    {
+        $old = 'السوشال ميديا';
+        foreach (['KEY', 'OTHER', 'FIRAS', 'SHARIF', 'UNLISTED'] as $name) {
+            $person = Employee::findOrFail('E-'.$name);
+            $person->update(['department' => $old, 'data' => ['department' => $old] + $person->data]);
+            User::whereKey('U-'.$name)->update(['department' => $old]);
+        }
+        $setting = Setting::findOrFail('department-managers');
+        $map = $setting->value;
+        $map[$old] = $map[self::PUBLISHING];
+        unset($map[self::PUBLISHING]);
+        $setting->update(['value' => $map]);
+    }
+
+    public function test_former_records_are_projected_for_directories_access_and_task_lists_without_writes(): void
+    {
+        $this->useFormerDepartment();
+        $old = 'السوشال ميديا';
+        foreach (['KEY', 'FIRAS'] as $owner) {
+            Task::create(['id' => $owner, 'department' => $old, 'employee_id' => 'E-'.$owner, 'status' => 'in_progress',
+                'data' => ['id' => $owner, 'department' => $old, 'assigneeId' => 'E-'.$owner, 'status' => 'in_progress',
+                    'employeeState' => 'new', 'title' => 'Legacy '.$owner]]);
+        }
+        $snapshot = static fn () => array_map(static fn ($table) => DB::table($table)->orderBy('id')->get()->toJson(),
+            ['employees', 'users', 'tasks', 'settings']);
+        $before = $snapshot();
+        $manager = User::findOrFail('U-MANAGER');
+        $managers = DepartmentManagers::effective();
+        $this->assertSame('E-MANAGER', $managers[self::PUBLISHING]);
+        $this->assertSame('E-MANAGER', $managers[self::MARKETING]);
+        $this->assertArrayNotHasKey($old, $managers);
+        $this->assertSame($old, Employee::findOrFail('E-UNLISTED')->department);
+        $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER'], array_column(SocialSubtaskFlow::keyAccounts(), 'id'));
+        $read = TaskReadQuery::forDatabase();
+        foreach (['KEY' => self::MARKETING, 'FIRAS' => self::PUBLISHING] as $name => $dept) {
+            $user = User::findOrFail('U-'.$name);
+            $this->assertSame($dept, $user->department);
+            $this->assertSame($dept, $user->employee->department);
+            $this->assertSame($dept, $user->employee->document()['department']);
+            $this->assertSame($dept, Task::findOrFail($name)->document()['department']);
+            $this->assertSame([$name], $read->visibleTo($manager, ['filter' => ['department' => $dept]])->pluck('id')->all());
+            // The employee fixture explicitly denies department listing, but allows its own inbox.
+            $this->assertSame([], $read->visibleTo($user)->pluck('id')->all());
+            $this->assertSame([$name], array_column($read->mine($user), 'id'));
+            $user->data = array_replace_recursive($user->data, ['moduleOverrides' => [User::departmentApp($dept) => ['list' => true]]]);
+            $this->assertSame([$name], $read->visibleTo($user)->pluck('id')->all());
+            $this->assertContains($user->id, AccountAccess::visibleUsers($user)->pluck('id')->all());
+            $this->assertNotContains('U-UNLISTED', AccountAccess::visibleUsers($user)->pluck('id')->all());
+        }
+        $this->assertNotContains('U-FIRAS', AccountAccess::visibleUsers(User::findOrFail('U-KEY'))->pluck('id')->all());
+        $counts = $read->summary($read->visibleTo($manager))['byDepartment'];
+        $this->assertSame(1, $counts[self::PUBLISHING]);
+        $this->assertSame(1, $counts[self::MARKETING]);
+        $this->assertSame($before, $snapshot());
+    }
+
     private function loginAs(string $name): void
     {
         $this->actingAs(User::findOrFail('U-'.$name))->withSession(['auth_version' => 1, 'last_activity' => time()]);
@@ -85,13 +167,13 @@ final class SocialMainFlowTest extends TestCase
     {
         $this->postJson('/api/tasks', $fields + [
             'id' => self::ID, 'title' => 'Post', 'customer' => 'Client', 'customerId' => 'CLIENT',
-            'department' => self::SOCIAL, 'assignmentMode' => 'manager', 'assigneeId' => '', 'assignee' => '',
+            'department' => self::MARKETING, 'socialMediaTask' => true, 'assignmentMode' => 'manager', 'assigneeId' => '', 'assignee' => '',
             'status' => 'in_progress', 'employeeState' => 'new',
         ])->assertCreated();
         $this->assertStage('distribution', 'E-MANAGER');
     }
 
-    private function assertStage(string $stage, string $recipient, string $department = self::SOCIAL): void
+    private function assertStage(string $stage, string $recipient, string $department = self::MARKETING): void
     {
         $task = $this->task();
         $this->assertNull($task->parent_id);
@@ -120,12 +202,114 @@ final class SocialMainFlowTest extends TestCase
         $response = $this->postJson(self::LEGACY.'/'.self::ID, [
             'command' => 'route', 'destination' => 'publishing', 'version' => $version, 'requestId' => (string) Str::uuid(),
         ]);
-        $this->assertContains($response->status(), [403, 404, 409]);
+        $this->assertContains($response->status(), [403, 404, 409, 422]);
         $this->assertSame($version, $this->task()->version);
     }
 
-    public function test_sales_task_goes_to_the_manager_and_only_the_manager_can_approve_a_publisher(): void
+    #[DataProvider('rosters')]
+    public function test_new_social_staff_share_one_package_reel_with_its_chat_and_file_through_publication(bool $former): void
     {
+        if ($former) $this->useFormerDepartment();
+        Storage::fake('local');
+        $this->account('FOURTH', self::MARKETING);
+        $packageId = $this->postJson('/api/customer-packages', [
+            'name' => 'December', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'budget' => '50.00', 'currency' => 'AED', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $packageId, 'packageItemType' => 'reel', 'taskNo' => 'TASK/00042']);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(3, 'data.keyAccounts');
+        $this->account('NEW', self::MARKETING);
+        $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER', 'E-FOURTH', 'E-NEW'],
+            $this->getJson(self::FLOW)->assertOk()->json('data.keyAccounts.*.id'));
+        $assignment = ['employeeIds' => ['E-KEY', 'E-OTHER', 'E-NEW'],
+            'version' => $this->task()->version, 'requestId' => (string) Str::uuid()];
+        $this->command('distribute', $assignment)->assertOk();
+        $assignedVersion = $this->task()->version;
+        $this->command('distribute', $assignment)->assertOk();
+        $this->command('distribute', ['requestId' => (string) Str::uuid()] + $assignment)->assertConflict();
+        $this->assertSame($assignedVersion, $this->task()->version);
+        $this->assertDatabaseCount('tasks', 1);
+        $this->loginAs('UNLISTED');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', false);
+        $this->getJson(self::FLOW)->assertNotFound();
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonMissing(['taskId' => self::ID]);
+        foreach (['KEY', 'OTHER', 'NEW'] as $name) {
+            $this->loginAs($name);
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(1, 'data')
+                ->assertJsonPath('data.0.id', self::ID);
+            $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(1, 'data.items')
+                ->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+        }
+        $this->loginAs('NEW');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', true)
+            ->assertJsonPath('data.canUseKeyAccountFlow', true);
+        $this->getJson(self::LEGACY)->assertOk();
+        $this->command('claim')->assertOk();
+        $this->assertStage('key_account', 'E-NEW');
+        $this->loginAs('OTHER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->command('claim')->assertNotFound();
+
+        $this->loginAs('NEW');
+        $key = $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('reel.txt', 'reel'),
+            'kind' => 'task-chat'], ['Accept' => 'application/json'])->assertCreated()->json('data.key');
+        $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'requestId' => (string) Str::uuid(),
+            'text' => 'Reel brief', 'files' => [$key]])->assertOk()->assertJsonPath('data.attachments.0.key', $key);
+        $original = $this->task()->data;
+        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertOk();
+        $this->loginAs('DESIGNER');
+        $this->command('return', ['employeeIds' => ['E-NEW']])->assertOk();
+        $this->loginAs('NEW');
+        $this->command('review')->assertOk();
+        $this->assertStage('approval', 'E-MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-NEW'])->assertUnprocessable();
+        $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
+        $this->loginAs('SHARIF');
+        $this->getJson('/api/r34/chat?taskId='.self::ID)->assertOk()
+            ->assertJsonPath('data.task.id', self::ID)->assertJsonPath('data.task.attachments.0.key', $key)
+            ->assertJsonPath('data.task.workChat.0.text', 'Reel brief');
+        $this->getJson('/api/files/'.$key)->assertOk()->assertJsonPath('data.name', 'reel.txt');
+        $this->patchTask(['employeeState' => 'received'])->assertOk();
+        $this->patchTask(['employeeState' => 'working'])->assertOk();
+        $this->travel(3)->seconds();
+        $this->patchTask(['employeeState' => 'submitted'])->assertOk();
+        $this->assertDatabaseCount('tasks', 1);
+        $published = $this->task()->data;
+        $this->assertSame('finished', $published['employeeState']);
+        $this->assertSame($packageId, $published['customerPackageId']);
+        $this->assertSame('TASK/00042', $published['taskNo']);
+        $this->assertSame('reel', $published['packageItemType']);
+        $this->assertSame($original['workChat'], $published['workChat']);
+        $this->assertSame($original['attachments'], $published['attachments']);
+    }
+
+    public function test_social_distribution_rechecks_recipients_before_saving(): void
+    {
+        $this->account('FOURTH', self::MARKETING);
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(3, 'data.keyAccounts');
+        User::whereKey('U-KEY')->update(['active' => false]);
+        User::whereKey('U-OTHER')->update(['must_change' => true]);
+        User::findOrFail('U-FOURTH')->update(['data' => ['moduleOverrides' => ['marketing' => ['details' => false]]]]);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(0, 'data.keyAccounts');
+        $this->account('NEW', self::MARKETING);
+        foreach (['KEY', 'OTHER', 'UNLISTED', 'FOURTH', 'MANAGER', 'FIRAS', 'SHARIF', 'DESIGNER'] as $name) {
+            $this->command('distribute', ['employeeIds' => ['E-'.$name]])->assertUnprocessable();
+        }
+        $this->assertStage('distribution', 'E-MANAGER');
+        $this->command('distribute', ['employeeIds' => ['E-NEW']])->assertOk();
+        $this->assertStage('key_account', 'E-NEW');
+    }
+
+    #[DataProvider('rosters')]
+    public function test_sales_task_goes_to_the_manager_and_only_the_manager_can_approve_a_publisher(bool $former): void
+    {
+        if ($former) $this->useFormerDepartment();
         $this->createMain();
         $this->loginAs('MANAGER');
         $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['distribute']);
@@ -143,7 +327,7 @@ final class SocialMainFlowTest extends TestCase
         User::whereKey('U-SHARIF')->update(['active' => false]);
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertUnprocessable();
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
-        $this->assertStage('publishing', 'E-FIRAS');
+        $this->assertStage('publishing', 'E-FIRAS', self::PUBLISHING);
         $this->assertSame('U-MANAGER', $this->task()->data['socialFlow']['approvedBy']);
     }
 
@@ -165,7 +349,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assertLegacyPublishingBlocked();
         $this->loginAs('MANAGER');
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
-        $this->assertStage('publishing', 'E-SHARIF');
+        $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
     }
 
     public function test_review_requester_can_redirect_pending_work_and_the_manager_needs_a_fresh_review(): void
@@ -207,7 +391,7 @@ final class SocialMainFlowTest extends TestCase
         $this->command('approve', $stale)->assertConflict();
         $this->assertStage('approval', 'E-MANAGER');
         $this->command('approve', $approval)->assertOk();
-        $this->assertStage('publishing', 'E-FIRAS');
+        $this->assertStage('publishing', 'E-FIRAS', self::PUBLISHING);
     }
 
     public function test_package_item_keeps_one_root_across_team_delivery_return_to_multiple_people_and_billing(): void
@@ -248,7 +432,7 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('MANAGER');
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['title' => 'مهمة بانتظار اعتماد النشر: Post']);
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
-        $this->assertStage('publishing', 'E-SHARIF');
+        $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
         $this->assertSame('U-MANAGER', $this->task()->data['socialFlow']['approvedBy']);
         $approvalHistory = $this->task()->data['history'];
         $this->loginAs('SHARIF');
@@ -275,9 +459,9 @@ final class SocialMainFlowTest extends TestCase
     private function createLegacy(string $state): void
     {
         Task::create([
-            'id' => self::ID, 'department' => self::SOCIAL, 'status' => 'in_progress', 'employee_id' => 'E-KEY',
+            'id' => self::ID, 'department' => self::MARKETING, 'status' => 'in_progress', 'employee_id' => 'E-KEY',
             'customer_id' => 'CLIENT', 'version' => 1, 'data' => [
-                'id' => 42, 'taskNo' => 'TASK/00042', 'title' => 'Legacy post', 'department' => self::SOCIAL,
+                'id' => 42, 'taskNo' => 'TASK/00042', 'title' => 'Legacy post', 'socialMediaTask' => true, 'department' => self::MARKETING,
                 'customer' => 'Client', 'customerId' => 'CLIENT', 'status' => 'in_progress', 'employeeState' => $state,
                 'assigneeId' => 'E-KEY', 'assignee' => 'KEY', 'reviewManager' => $state === 'submitted' ? 'MANAGER' : '',
                 'workChat' => [['id' => 'draft', 'text' => 'Original message']],

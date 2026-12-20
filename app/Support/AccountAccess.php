@@ -138,9 +138,9 @@ final class AccountAccess
         }
 
         return $users->where('is_root', false)->where(function (Builder $users) use ($department) {
-            $users->whereHas('employee', fn (Builder $employees) => $employees->where('department', $department))
+            $users->whereHas('employee', fn (Builder $employees) => SocialDepartments::staffIn($employees, $department))
                 ->orWhere(function (Builder $users) use ($department) {
-                    $users->where('department', $department)
+                    SocialDepartments::staffIn($users, $department, true)
                         ->whereDoesntHave('employee', fn (Builder $employees) => $employees->whereNotNull('department'));
                 });
         });

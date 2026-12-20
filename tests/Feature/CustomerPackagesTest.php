@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Customer, Employee, Task, User};
+use App\Models\{Customer, Employee, Setting, Task, User};
 use App\Services\R34\Hierarchy;
 use App\Support\R19Store;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -52,7 +52,7 @@ final class CustomerPackagesTest extends TestCase
     private function task(string $id, ?string $package = null, string $type = 'reel'): array
     {
         return [
-            'id' => $id, 'title' => 'إنتاج '.$id, 'department' => 'التسويق', 'customer' => 'شركة تجريبية',
+            'id' => $id, 'title' => 'إنتاج '.$id, 'department' => 'المبيعات', 'customer' => 'شركة تجريبية',
             'customerId' => 'client-1', 'status' => 'in_progress', 'employeeState' => 'new',
             'assignmentMode' => 'manager', 'notes' => 'نص خاص بالمهمة',
         ] + ($package ? ['customerPackageId' => $package, 'packageItemType' => $type] : []);
@@ -110,7 +110,7 @@ final class CustomerPackagesTest extends TestCase
 
     public function test_task_creator_can_create_without_browsing_packages_or_linking_deliverables(): void
     {
-        $this->login('السوشال ميديا', 'role_employee', [
+        $this->login('النشر', 'role_employee', [
             'globalOverrides' => ['createTasks' => true],
             'moduleOverrides' => ['social' => ['view' => true]],
         ]);
@@ -121,7 +121,7 @@ final class CustomerPackagesTest extends TestCase
         $this->getJson(self::API)->assertForbidden();
         $this->getJson(self::API.'/'.$id)->assertForbidden();
         $this->postJson('/api/tasks', $this->task('no-link', $id))->assertForbidden();
-        $this->login('السوشال ميديا', 'role_employee', ['globalOverrides' => ['createTasks' => false]]);
+        $this->login('النشر', 'role_employee', ['globalOverrides' => ['createTasks' => false]]);
         $this->postJson(self::API, self::PACKAGE)->assertForbidden();
         $this->login();
         $this->getJson(self::API)->assertOk()->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.id', $id);
@@ -131,11 +131,13 @@ final class CustomerPackagesTest extends TestCase
     {
         $this->login();
         $id = $this->createPackage();
-        $this->login('التسويق', 'role_manager', ['globalOverrides' => ['createTasks' => false]]);
+        $manager = $this->login('التسويق', 'role_manager', ['globalOverrides' => ['createTasks' => false]]);
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => $manager->employee_id]]);
         $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.customerPackagePermissions',
             ['view' => true, 'create' => false, 'link' => true]);
         $this->postJson(self::API, self::PACKAGE)->assertForbidden();
-        $this->postJson('/api/tasks', $this->task('private', $id))->assertCreated();
+        $this->postJson('/api/tasks', ['department' => 'التسويق'] + $this->task('private', $id))->assertCreated();
+        $this->assertSame('distribution', Task::findOrFail('private')->data['socialFlow']['stage']);
         $this->getJson(self::API.'/'.$id)->assertOk()->assertJsonPath('data.tasks.0.canOpen', true)
             ->assertJsonPath('data.tasks.0.title', 'إنتاج private')->assertJsonMissingPath('data.tasks.0.notes');
 
@@ -254,7 +256,7 @@ final class CustomerPackagesTest extends TestCase
         foreach (['script', 'shooting'] as $name) {
             $this->patchJson('/api/tasks/'.$name, ['_version' => 1, 'status' => 'completed'])->assertOk();
         }
-        $this->login('التسويق', 'role_manager', ['globalOverrides' => ['completedPackageTasksOnly' => true]]);
+        $this->login('المبيعات', 'role_manager', ['globalOverrides' => ['completedPackageTasksOnly' => true]]);
         $this->getJson('/api/task-views/company')->assertOk()->assertJsonPath('meta.total', 0);
         $this->getJson('/api/tasks/deliverable')->assertOk()->assertJsonMissingPath('data.packageReady');
         $this->patchJson('/api/tasks/deliverable', ['_version' => 1, 'status' => 'awaiting_invoice'])
