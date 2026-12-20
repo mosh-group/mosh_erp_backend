@@ -145,8 +145,7 @@ final class SocialSubtaskFlow
     {
         if (!$user || $user->employee_id !== $employee->id) return 'no_linked_account';
         if (!$user->active || $user->must_change) return 'account_unavailable';
-        if (isset(config('mosh.personal_publishing_accounts', [])[$user->id])
-            || RecordAccess::taskDepartmentAccess($user, self::MARKETING, 'details') === 'none') return 'access_denied';
+        if (isset(config('mosh.personal_publishing_accounts', [])[$user->id])) return 'publishing_account';
         return 'ready';
     }
 
@@ -155,6 +154,40 @@ final class SocialSubtaskFlow
         return $user->active && !$user->must_change && $user->employee_id && $user->employee
             && self::marketingStaff($user->employee)
             && self::marketingAvailability($user->employee, $user) === 'ready';
+    }
+
+    /** A manager's handoff opens only the selected work in My Tasks, even if the section is hidden. */
+    public static function marketingAssignment(User $user, array $task): bool
+    {
+        if (($task['department'] ?? '') !== self::MARKETING || ($task['status'] ?? '') !== 'in_progress'
+            || !empty($task['deletedAt']) || !empty($task['archivedAt'])) return false;
+        $flow = $task['socialFlow'] ?? [];
+        if (!$flow) return RecordAccess::taskOwn($user, $task) && self::legacyStage($user, $task) === 'key_account';
+        $stage = $flow['stage'] ?? '';
+        if ($stage === 'approval' || ($stage === 'key_account' && count($flow['keyAccountIds'] ?? []) > 1)) {
+            return self::inQueue($user, $task);
+        }
+        return in_array($stage, ['key_account', 'requester_review'], true)
+            && RecordAccess::taskOwn($user, $task)
+            && ($flow['keyAccountId'] ?? '') === (string) $user->employee_id
+            && self::canReceiveSocialTasks($user);
+    }
+
+    /** The old "my tasks" preset saved execution rights under the former department. */
+    public static function canExecuteMarketingAssignment(User $user): bool
+    {
+        if (!self::canReceiveSocialTasks($user)) return false;
+        if ($user->allows('marketing', 'status')) return true;
+        $overrides = $user->data['moduleOverrides'] ?? [];
+        $marketing = $overrides['marketing'] ?? [];
+        $former = $overrides['social'] ?? [];
+        if ($user->taskScope() !== 'mine' || ($former['list'] ?? null) !== false
+            || ($marketing['list'] ?? null) !== false || array_filter($marketing)) return false;
+        foreach (['view', 'running', 'details', 'status'] as $action) {
+            if (($former[$action] ?? null) !== true || ($marketing[$action] ?? null) !== false) return false;
+            unset($former[$action]);
+        }
+        return !array_filter($former);
     }
 
     private static function publishers(): array
@@ -181,7 +214,7 @@ final class SocialSubtaskFlow
                 ->get()->filter(self::marketingStaff(...));
             $groups = $staff->groupBy(fn (Employee $person) => self::marketingAvailability($person, $person->account));
             $employees = $groups->get('ready', collect())->map(self::person(...))->sortBy('name')->values()->all();
-            $availability = collect(['ready', 'access_denied', 'account_unavailable', 'no_linked_account'])
+            $availability = collect(['ready', 'publishing_account', 'account_unavailable', 'no_linked_account'])
                 ->first(fn ($key) => $groups->has($key)) ?? 'no_staff';
             return [
                 'marketingEmployees' => $employees,

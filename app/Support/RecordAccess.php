@@ -45,6 +45,7 @@ class RecordAccess
             if (in_array($action, ['list', 'details'], true) && PurchaseExecutiveReview::canReview($u, $d)) return true;
             if ($action === 'details' && PersonalTask::ownedBy($u, $d)) return true;
             $access=self::taskDepartmentAccess($u,$d['department']??null,$action);
+            if ($action === 'details' && $access === 'none') return SocialSubtaskFlow::marketingAssignment($u, $d);
             return $access==='all'||($access==='mine'&&(self::taskOwn($u,$d)
                 || (in_array($action, ['list','details'], true) && isset($d['socialFlow']) && SocialSubtaskFlow::inQueue($u,$d))));
         }
@@ -97,13 +98,28 @@ class RecordAccess
         return $u->allows($module,$action) || $u->globalPermission('viewAllTasks') ? 'all' : 'mine';
     }
 
+    private static function usesAssignedExecution(User $user, array $task): bool
+    {
+        if (PersonalTask::ownedBy($user, $task)) return true;
+        if (($task['department'] ?? '') !== SocialSubtaskFlow::MARKETING) return false;
+        return ($task['socialFlow']['stage'] ?? 'key_account') === 'key_account'
+            && count($task['socialFlow']['keyAccountIds'] ?? []) <= 1
+            && self::taskOwn($user, $task) && SocialSubtaskFlow::marketingAssignment($user, $task)
+            && SocialSubtaskFlow::canExecuteMarketingAssignment($user);
+    }
+
+    public static function canChangeTaskState(User $user, array $task): bool
+    {
+        return $user->allows(self::module('tasks', $task), 'status') || self::usesAssignedExecution($user, $task);
+    }
+
     public static function canExecuteTaskFromDetails(User $user, array $task): bool
     {
         $employeeId = (string) $user->employee_id;
         return $employeeId !== '' && $employeeId === (string) ($task['assigneeId'] ?? '')
             && !$user->must_change
             && self::readable($user, 'tasks', $task, 'details')
-            && (PersonalTask::ownedBy($user, $task) || $user->allows(self::module('tasks', $task), 'status'));
+            && self::canChangeTaskState($user, $task);
     }
 
     private static function isTaskExecutionUpdate(array $before, array $after, array $changed): bool
@@ -283,7 +299,7 @@ class RecordAccess
             $chatCommand = $action === 'edit' && \App\Services\R34\CommandContext::permits('chat', (string) $d['id']);
             if ($old && PurchaseExecutiveReview::canReview($u, $old) && !$chatCommand
                 && self::taskDepartmentAccess($u, $d['department'] ?? null) !== 'all') abort(403);
-            if ($action === 'edit' && !$chatCommand && PersonalTask::ownedBy($u, $d)
+            if ($action === 'edit' && !$chatCommand && self::usesAssignedExecution($u, $d)
                 && self::isTaskExecutionUpdate($old, $new, $changed)) return;
             if (!self::readable($u, $resource, $d, $chatCommand ? 'details' : 'list')) {
                 abort_unless(!$chatCommand && $action === 'edit' && $old !== null
