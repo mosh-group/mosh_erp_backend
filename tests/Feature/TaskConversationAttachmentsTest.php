@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, FileLink, StoredFile, Task, User};
+use App\Models\{Employee, FileLink, Role, StoredFile, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -169,6 +169,15 @@ final class TaskConversationAttachmentsTest extends TestCase
         $this->postJson(self::CHAT.'/send', $draft)->assertForbidden();
 
         $this->signInAs($viewer);
+        $this->getJson(self::CHAT.'?taskId='.$task->id)->assertForbidden();
+        $this->postJson(self::CHAT.'/send', $draft)->assertForbidden();
+
+        // A separate read-only role still has its own explicit contract.
+        Role::create(['id' => 'chat-observer', 'name' => 'Chat observer', 'data' => [
+            'scope' => 'custom', 'taskScope' => 'department', 'modules' => ['design' => ['details' => true]],
+        ]]);
+        $viewer->update(['role_id' => 'chat-observer', 'data' => []]);
+        $this->signInAs($viewer->fresh());
         $this->getJson(self::CHAT.'?taskId='.$task->id)->assertOk()
             ->assertJsonPath('data.canPost', false)->assertJsonPath('data.canAttach', false);
         $this->postJson(self::CHAT.'/send', $draft)->assertForbidden();
