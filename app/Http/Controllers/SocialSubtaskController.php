@@ -11,7 +11,7 @@ final class SocialSubtaskController extends Controller
     public function options(Request $request)
     {
         abort_unless(SocialSubtaskFlow::canCreate($request->user()), 403);
-        return $this->ok(['keyAccounts' => SocialSubtaskFlow::keyAccounts()])->header('Cache-Control', 'private, no-store');
+        return $this->ok(SocialSubtaskFlow::marketingDirectory())->header('Cache-Control', 'private, no-store');
     }
 
     public function show(Request $request, string $task)
