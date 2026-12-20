@@ -263,6 +263,121 @@ final class CustomerPackagesTest extends TestCase
             ->assertJsonPath('data.tasks.0.department', 'المهمات')->assertJsonPath('data.tasks.0.status', 'in_progress');
     }
 
+    private function generalManager(): User
+    {
+        $manager = $this->login();
+        R19Store::put(Hierarchy::KEY, ['generalManagerId' => $manager->employee_id], 0);
+        return $manager;
+    }
+
+    private function confirmation(string $id): array
+    {
+        $key = $this->getJson(self::API.'/'.$id)->assertOk()->json('data.archivePreview.key');
+        return ['previewKey' => $key, 'reason' => 'إيقاف الباقة', 'requestId' => 'archive-'.$id];
+    }
+
+    public function test_only_current_general_manager_can_archive_even_an_empty_package(): void
+    {
+        $manager = $this->generalManager();
+        $id = $this->createPackage();
+        $url = self::API.'/'.$id;
+        $input = $this->confirmation($id);
+        $this->postJson($url.'/archive', ['requestId' => 'no-preview'])->assertUnprocessable();
+        $other = $this->login();
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.archivePreview');
+        $this->postJson($url.'/archive', $input)->assertForbidden();
+        $this->login('تكنولوجيا المعلومات', 'app_programmer');
+        $this->postJson($url.'/archive', $input)->assertForbidden();
+        $this->actingAs($manager);
+        $this->postJson($url.'/archive', $input)->assertOk()->assertJsonPath('data.archived', true);
+        $this->postJson($url.'/archive', $input)->assertOk();
+        $this->getJson($url)->assertNotFound();
+        $this->getJson(self::API)->assertOk()->assertJsonCount(0, 'data.items');
+        $this->getJson(self::API.'?archived=1')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.archive.roots', 0);
+        $this->getJson($url.'?archived=1')->assertOk()->assertJsonMissingPath('data.archivePreview')
+            ->assertJsonPath('data.archive.by', $manager->name)->assertJsonPath('data.archive.reason', $input['reason']);
+        $this->assertSame(1, \App\Models\AuditEvent::where('resource', 'customer-packages')->where('action', 'archive')->count());
+        $this->postJson('/api/tasks', $this->task('late', $id))->assertConflict();
+        $this->assertDatabaseCount('customers', 2);
+        $this->login('التصميم', 'role_employee');
+        $this->getJson(self::API.'?archived=1')->assertForbidden();
+        $this->getJson($url.'?archived=1')->assertForbidden();
+    }
+
+    public function test_package_archive_keeps_chat_files_and_cancels_the_entire_tree_including_review(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('local');
+        $this->generalManager();
+        $id = $this->createPackage();
+        $url = self::API.'/'.$id;
+        $this->batch([
+            $this->task('root', $id), $this->task('second', $id, 'post'),
+            ['parentTaskId' => 'root'] + $this->task('child'),
+            ['parentTaskId' => 'child'] + $this->task('leaf'),
+            $this->task('separate'),
+        ], 'package-family')->assertOk();
+        $key = $this->post('/api/files', [
+            'file' => \Illuminate\Http\UploadedFile::fake()->createWithContent('work.txt', 'saved file'),
+            'kind' => 'task-chat',
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data.key');
+        $this->postJson('/api/r34/chat/send', ['taskId' => 'root', 'text' => 'رسالة محفوظة', 'files' => [$key],
+            'requestId' => 'package-archive-chat'])->assertOk();
+        $before = Task::findOrFail('root')->data;
+        $tree = Task::findOrFail('child');
+        $tree->update(['data' => ['employeeState' => 'submitted'] + $tree->data]);
+        $leaf = Task::findOrFail('leaf');
+        $leaf->update(['data' => ['employeeState' => 'working', 'workTiming' => [
+            'activeStartedAt' => now()->subMinutes(3)->getTimestampMs(), 'totalMs' => 1000,
+        ]] + $leaf->data]);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.archivePreview.roots', 2)
+            ->assertJsonPath('data.archivePreview.branches', 2)->assertJsonPath('data.archivePreview.review', 1);
+        $this->postJson($url.'/archive', $this->confirmation($id))->assertOk();
+        foreach (['root', 'second', 'child', 'leaf'] as $taskId) {
+            $task = Task::findOrFail($taskId);
+            $this->assertSame('cancelled', $task->status);
+            $this->assertSame($id, $task->data['cancellation']['packageId']);
+            $this->postJson('/api/r34/cancelled-tasks/restore', ['taskId' => $taskId, 'reason' => 'استرجاع',
+                '_version' => $task->version, 'requestId' => 'restore-'.$taskId])->assertConflict();
+        }
+        $this->assertSame('submitted', $tree->fresh()->data['cancellation']['priorEmployeeState']);
+        $this->assertSame(0, $leaf->fresh()->data['workTiming']['activeStartedAt']);
+        $this->assertGreaterThanOrEqual(181000, $leaf->fresh()->data['workTiming']['totalMs']);
+        $after = Task::findOrFail('root')->data;
+        $this->assertSame($before['attachments'], $after['attachments']);
+        $this->assertSame($before['workChat'], $after['workChat']);
+        $this->assertSame('in_progress', Task::findOrFail('separate')->status);
+        $this->getJson('/api/r34/cancelled-tasks')->assertOk()->assertJsonCount(4, 'data.items')
+            ->assertJsonPath('data.items.0.canRestore', false);
+        $this->getJson('/api/files/'.rawurlencode($key))->assertOk();
+    }
+
+    public function test_package_archive_rechecks_the_preview_and_rolls_back_if_a_task_is_billed(): void
+    {
+        $this->generalManager();
+        $id = $this->createPackage();
+        $url = self::API.'/'.$id.'/archive';
+        $this->postJson('/api/tasks', $this->task('root', $id))->assertCreated();
+        $stale = $this->confirmation($id);
+        $this->postJson('/api/tasks', ['parentTaskId' => 'root'] + $this->task('71'))->assertCreated();
+        $this->postJson($url, $stale)->assertConflict();
+        $input = $this->confirmation($id);
+        $this->patchJson('/api/tasks/71', ['_version' => 1, 'title' => 'اسم جديد'])->assertOk();
+        $this->postJson($url, $input)->assertConflict();
+        $root = Task::findOrFail('root');
+        $original = $root->data;
+        $root->update(['data' => ['finance21ExternalInvoice' => 'external-ref'] + $original]);
+        $this->postJson($url, $this->confirmation($id))->assertConflict();
+        $this->assertSame('in_progress', Task::findOrFail('71')->status);
+        $root->update(['data' => $original]);
+        \App\Models\Invoice::create(['id' => 'draft', 'data' => ['finance21' => ['taskIds' => [71]]]]);
+        $this->postJson($url, $this->confirmation($id))->assertConflict();
+        $this->assertDatabaseCount('invoices', 1);
+        $this->assertSame(0, Task::where('status', 'cancelled')->count());
+        $this->getJson(self::API)->assertOk()->assertJsonCount(1, 'data.items');
+        $this->getJson(self::API.'?archived=1')->assertOk()->assertJsonCount(0, 'data.items');
+    }
+
     public function test_cancelled_work_releases_a_slot_and_restore_cannot_overbook_it(): void
     {
         $actor = $this->login();

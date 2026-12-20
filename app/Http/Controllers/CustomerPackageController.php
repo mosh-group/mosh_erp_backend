@@ -9,12 +9,18 @@ final class CustomerPackageController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        return $this->ok(CustomerPackages::index($request->user()))->header('Cache-Control', 'private, no-store');
+        return $this->ok(CustomerPackages::index($request->user(), $request->boolean('archived')))->header('Cache-Control', 'private, no-store');
     }
 
     public function show(Request $request, string $id): JsonResponse
     {
-        return $this->ok(CustomerPackages::show($request->user(), $id))->header('Cache-Control', 'private, no-store');
+        return $this->ok(CustomerPackages::show($request->user(), $id, $request->boolean('archived')))->header('Cache-Control', 'private, no-store');
+    }
+
+    public function archive(Request $request, string $id): JsonResponse
+    {
+        return $this->ok(CustomerPackages::archive($request->user(), $id, $request->all()))
+            ->header('Cache-Control', 'private, no-store');
     }
 
     public function store(Request $request): JsonResponse

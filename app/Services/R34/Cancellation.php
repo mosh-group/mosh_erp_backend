@@ -49,7 +49,7 @@ final class Cancellation
             && empty($employee->data['deletedAt']) && R19HrAccess::activeEmployee($employee) ? $account : null;
     }
 
-    private static function isGeneralManager(User $actor): bool
+    public static function isGeneralManager(User $actor): bool
     {
         return (string) self::approver((string) Hierarchy::get()['generalManagerId'])?->id === (string) $actor->id;
     }
@@ -340,6 +340,35 @@ final class Cancellation
         return self::project($actor, $request, $approvers);
     }
 
+    /** Called under the package command's business lock, descendants before parents. */
+    public static function archivePackageTasks(User $actor, string $packageId, array $tasks, string $reason, string $tx): void
+    {
+        abort_unless(self::isGeneralManager($actor), 403);
+        $ids = [];
+        foreach ($tasks as $row) {
+            $task = Task::findOrFail($row->id);
+            $data = $task->document();
+            abort_unless(RecordAccess::readable($actor, 'tasks', $data, 'details'), 403);
+            abort_unless($task->version === $row->version && empty($data['deletedAt'])
+                && !self::cancelled($data) && ($data['customerPackageId'] ?? $packageId) === $packageId,
+                409, 'تغيّر ارتباط إحدى المهام. حدّث الباقة أولاً.');
+            abort_if(in_array($task->status, ['invoiced', 'archived_invoiced'], true)
+                || !empty($data['finance21InvoiceId']) || !empty($data['finance21ExternalInvoice']),
+                409, 'إحدى مهام الباقة مرتبطة بفاتورة. لم تُؤرشف الباقة أو أي من مهامها.');
+            self::archiveTask($actor, $task, 'customer-package', [
+                'reason' => $reason, 'packageId' => $packageId,
+                'requestedBy' => $actor->name, 'requestedById' => (string) $actor->id,
+            ], $tx);
+            $ids[$task->id] = true;
+        }
+        if (!$ids) return;
+        foreach (R19Store::prefixed(self::PREFIX) as $request) {
+            if (isset($ids[$request['taskId']]) && self::pending($request)) {
+                self::saveDecision($actor, $request, 'invalidated', $tx);
+            }
+        }
+    }
+
     private static function archiveTask(User $actor, Task $task, string $method, array $request, string $tx): void
     {
         $previous = $task->document();
@@ -351,9 +380,10 @@ final class Cancellation
             'executedBy' => $actor->name, 'executedById' => (string) $actor->id,
             'at' => $at, 'method' => $method, 'priorStatus' => $previous['status'],
             'priorEmployeeState' => $state,
-        ] + Arr::only($request, ['executiveName', 'executiveUserId']);
+        ] + Arr::only($request, ['executiveName', 'executiveUserId', 'packageId']);
+        $pause = $state === 'working' || ($method === 'customer-package' && $state === 'submitted');
         self::writeTask($actor, $task, 'cancel-task', [
-            'status' => 'cancelled', 'employeeState' => $state === 'working' ? 'paused' : $state,
+            'status' => 'cancelled', 'employeeState' => $pause ? 'paused' : $state,
             'cancellation' => $cancellation, 'archivedAt' => $at, 'archivedBy' => $actor->name,
             'history' => array_merge($previous['history'] ?? [], [['text' => 'أُلغيت المهمة وأُرشفت. السبب: '.$request['reason']]]),
         ], $tx);
@@ -412,6 +442,7 @@ final class Cancellation
             $data = $task->document();
             abort_unless((int) $input['_version'] === $task->version, 409, 'تغيرت المهمة. حدّثها قبل الاستعادة.');
             abort_unless(self::cancelled($data), 409, 'هذه المهمة ليست ملغاة.');
+            abort_if(isset($data['cancellation']['packageId']), 409, 'لا يمكن استعادة مهمة منفردة من باقة مؤرشفة.');
             $parentId = ($data['parentTaskId'] ?? '') ?: $task->parent_id;
             if ($parentId) {
                 $parent = Task::find($parentId);
@@ -448,6 +479,7 @@ final class Cancellation
         $items = [];
         foreach (Task::whereIn('status', ['cancelled', 'canceled'])->orderBy('updated_at', 'desc')->get() as $task) {
             $data = $task->document();
+            if (isset($data['cancellation']['packageId'])) $data['canRestore'] = false;
             if (empty($data['deletedAt']) && RecordAccess::readable($actor, 'tasks', $data, 'details')) $items[] = $data;
         }
         return ['items' => RecordAccess::taskDocuments($actor, $items), 'readOnly' => true, 'canRestore' => self::isGeneralManager($actor)];
