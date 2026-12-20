@@ -2,6 +2,7 @@
 namespace Tests\Feature;
 
 use App\Models\{Announcement, Employee, Setting, Task, User};
+use App\Support\R19Notifications;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
@@ -32,10 +33,13 @@ final class R19NotificationTest extends TestCase
 
     private function taskRow(): Task
     {
-        return Task::create(['id' => 'NT1', 'employee_id' => 'NE1', 'department' => 'التصميم', 'status' => 'in_progress',
+        $task = Task::create(['id' => 'NT1', 'employee_id' => 'NE1', 'department' => 'التصميم', 'status' => 'in_progress',
             'data' => ['id' => 'NT1', 'title' => 'طلب تصميم', 'department' => 'التصميم', 'assigneeId' => 'NE1',
                 'assignee' => 'موظف 1', 'status' => 'in_progress', 'employeeState' => 'new',
                 'createdAt' => '2026-10-01T08:00:00+03:00', 'workChat' => [], 'workTiming' => ['totalMs' => 0, 'activeStartedAt' => 0]]]);
+        // Direct fixture inserts bypass Records::change, which records the assignment at write time.
+        R19Notifications::observeTaskChange(User::findOrFail('NU2'), null, $task->fresh()->document());
+        return $task;
     }
 
     public function test_pending_approval_notifies_only_department_manager_once_per_submission(): void

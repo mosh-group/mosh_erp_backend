@@ -37,6 +37,7 @@ final class SocialMainFlowTest extends TestCase
         $this->account('SALES', 'المبيعات', true);
         $this->account('MANAGER', 'التسويق', true);
         $this->account('CENTRAL', 'المهمات', true);
+        $this->account('DESIGN', 'التصميم', true);
         $this->account('DESIGNER', 'التصميم');
         $this->account('SECOND', 'التصميم');
         $this->account('EDITOR', 'المونتاج');
@@ -45,10 +46,11 @@ final class SocialMainFlowTest extends TestCase
         }
         // The marketing manager also runs social media, without changing their employment department.
         Setting::findOrFail('department-managers')->update(['value' => [
+            'التصميم' => 'E-DESIGN',
             'المبيعات' => 'E-SALES', self::PUBLISHING => 'E-MANAGER', self::MARKETING => 'E-MANAGER', 'المهمات' => 'E-CENTRAL',
         ]]);
         config([
-            'mosh.key_account_task_accounts' => ['U-KEY' => 'E-KEY', 'U-OTHER' => 'E-OTHER', 'U-NEW' => 'E-NEW', 'U-FOURTH' => 'E-FOURTH'],
+            'mosh.key_account_task_accounts' => ['U-KEY' => 'E-KEY', 'U-OTHER' => 'E-OTHER'],
             'mosh.personal_publishing_accounts' => ['U-FIRAS' => 'E-FIRAS', 'U-SHARIF' => 'E-SHARIF'],
         ]);
         $this->loginAs('SALES');
@@ -196,6 +198,27 @@ final class SocialMainFlowTest extends TestCase
         return $this->patchJson('/api/tasks/'.self::ID, ['_version' => $this->task()->version] + $fields);
     }
 
+    private function assignDesigner(): void
+    {
+        $this->loginAs('DESIGN');
+        $this->command('assign', ['employeeId' => 'E-DESIGNER'])->assertOk();
+        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        $this->loginAs('DESIGNER');
+    }
+
+    private function finishDesign(string $requester): void
+    {
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('requester_review', 'E-'.$requester);
+        $this->loginAs($requester);
+        $this->command('accept')->assertOk();
+        $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
+        $this->loginAs('DESIGN');
+        $this->command('finalize')->assertOk();
+        $this->assertStage('key_account', 'E-'.$requester);
+        $this->loginAs($requester);
+    }
+
     private function assertLegacyPublishingBlocked(): void
     {
         $version = $this->task()->version;
@@ -218,9 +241,11 @@ final class SocialMainFlowTest extends TestCase
         ])->assertCreated()->json('data.id');
         $this->loginAs('MANAGER');
         $this->createMain(['customerPackageId' => $packageId, 'packageItemType' => 'reel', 'taskNo' => 'TASK/00042']);
-        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(3, 'data.keyAccounts');
+        $team = ['E-KEY', 'E-OTHER', 'E-FOURTH'];
+        if (!$former) $team[] = 'E-UNLISTED';
+        $this->assertEqualsCanonicalizing($team, $this->getJson(self::FLOW)->assertOk()->json('data.keyAccounts.*.id'));
         $this->account('NEW', self::MARKETING);
-        $this->assertEqualsCanonicalizing(['E-KEY', 'E-OTHER', 'E-FOURTH', 'E-NEW'],
+        $this->assertEqualsCanonicalizing([...$team, 'E-NEW'],
             $this->getJson(self::FLOW)->assertOk()->json('data.keyAccounts.*.id'));
         $assignment = ['employeeIds' => ['E-KEY', 'E-OTHER', 'E-NEW'],
             'version' => $this->task()->version, 'requestId' => (string) Str::uuid()];
@@ -231,7 +256,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame($assignedVersion, $this->task()->version);
         $this->assertDatabaseCount('tasks', 1);
         $this->loginAs('UNLISTED');
-        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', false);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', !$former);
         $this->getJson(self::FLOW)->assertNotFound();
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonMissing(['taskId' => self::ID]);
         foreach (['KEY', 'OTHER', 'NEW'] as $name) {
@@ -243,8 +268,8 @@ final class SocialMainFlowTest extends TestCase
         }
         $this->loginAs('NEW');
         $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', true)
-            ->assertJsonPath('data.canUseKeyAccountFlow', true);
-        $this->getJson(self::LEGACY)->assertOk();
+            ->assertJsonPath('data.canUseKeyAccountFlow', false);
+        $this->getJson(self::LEGACY)->assertForbidden();
         $this->command('claim')->assertOk();
         $this->assertStage('key_account', 'E-NEW');
         $this->loginAs('OTHER');
@@ -257,10 +282,10 @@ final class SocialMainFlowTest extends TestCase
         $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'requestId' => (string) Str::uuid(),
             'text' => 'Reel brief', 'files' => [$key]])->assertOk()->assertJsonPath('data.attachments.0.key', $key);
         $original = $this->task()->data;
-        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertOk();
-        $this->loginAs('DESIGNER');
-        $this->command('return', ['employeeIds' => ['E-NEW']])->assertOk();
-        $this->loginAs('NEW');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
+        $this->assignDesigner();
+        $this->finishDesign('NEW');
         $this->command('review')->assertOk();
         $this->assertStage('approval', 'E-MANAGER');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
@@ -292,7 +317,10 @@ final class SocialMainFlowTest extends TestCase
         $this->account('FOURTH', self::MARKETING);
         $this->createMain();
         $this->loginAs('MANAGER');
-        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(3, 'data.keyAccounts');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(4, 'data.keyAccounts');
+        // HR moved this employee after the manager opened the form. The login still says Marketing.
+        $moved = Employee::findOrFail('E-UNLISTED');
+        $moved->update(['department' => 'التصميم', 'data' => ['department' => 'التصميم'] + $moved->data]);
         User::whereKey('U-KEY')->update(['active' => false]);
         User::whereKey('U-OTHER')->update(['must_change' => true]);
         User::findOrFail('U-FOURTH')->update(['data' => ['moduleOverrides' => ['marketing' => ['details' => false]]]]);
@@ -304,6 +332,32 @@ final class SocialMainFlowTest extends TestCase
         $this->assertStage('distribution', 'E-MANAGER');
         $this->command('distribute', ['employeeIds' => ['E-NEW']])->assertOk();
         $this->assertStage('key_account', 'E-NEW');
+    }
+
+    public function test_distribution_uses_current_hr_department_even_if_no_client_approval_accounts_exist(): void
+    {
+        config(['mosh.key_account_task_accounts' => []]);
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $moved = Employee::findOrFail('E-DESIGNER');
+        $moved->update(['department' => self::MARKETING, 'data' => ['department' => self::MARKETING] + $moved->data]);
+        foreach (['KEY' => 'archivedAt', 'OTHER' => 'deletedAt'] as $name => $field) {
+            $person = Employee::findOrFail('E-'.$name);
+            $person->update(['data' => [$field => now()->toIso8601String()] + $person->data]);
+        }
+        $this->assertEqualsCanonicalizing(['E-DESIGNER', 'E-UNLISTED'],
+            $this->getJson(self::FLOW)->assertOk()->json('data.keyAccounts.*.id'));
+        $this->command('distribute', ['employeeIds' => ['E-DESIGNER']])->assertOk();
+        $this->loginAs('DESIGNER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+        $this->command('route', ['department' => self::PUBLISHING, 'employeeId' => 'E-FIRAS'])->assertUnprocessable();
+        $this->assertStage('key_account', 'E-DESIGNER');
+        $this->command('review')->assertOk();
+        $this->assertStage('approval', 'E-MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->assertStage('publishing', 'E-FIRAS', self::PUBLISHING);
     }
 
     #[DataProvider('rosters')]
@@ -369,18 +423,16 @@ final class SocialMainFlowTest extends TestCase
         $this->getJson(self::FLOW)->assertNotFound();
 
         $this->loginAs('KEY');
-        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertOk();
-        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
         $this->loginAs('MANAGER');
         $approval = ['employeeId' => 'E-FIRAS'];
         $stale = $approval + ['version' => $pendingVersion];
         $this->assertContains($this->command('approve', $stale)->status(), [404, 409]);
-        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
-        $this->loginAs('SECOND');
-        $this->command('deliver')->assertOk();
-        $this->loginAs('DESIGNER');
-        $this->command('return', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
+        $this->assignDesigner();
+        $this->finishDesign('KEY');
         $this->loginAs('MANAGER');
         $this->command('approve', $approval)->assertForbidden();
         $this->assertStage('key_account', 'E-KEY');
@@ -394,7 +446,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assertStage('publishing', 'E-FIRAS', self::PUBLISHING);
     }
 
-    public function test_package_item_keeps_one_root_across_team_delivery_return_to_multiple_people_and_billing(): void
+    public function test_package_item_keeps_one_root_from_department_assignment_through_revisions_approval_and_billing(): void
     {
         $packageId = $this->postJson('/api/customer-packages', [
             'name' => 'Social plan', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
@@ -406,28 +458,54 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('OTHER');
         $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-EDITOR']])->assertUnprocessable();
         $this->assertStage('key_account', 'E-KEY');
-        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertOk();
-        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
-        $this->loginAs('SECOND');
+        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertUnprocessable();
+        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertUnprocessable();
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
+        $this->assignDesigner();
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['title' => 'Post']);
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['send_requester', 'send_manager']);
         $this->command('review')->assertForbidden();
         $this->command('return', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertForbidden();
-        $this->command('deliver')->assertOk();
-        $this->loginAs('DESIGNER');
-        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['return']);
-        $this->command('review')->assertForbidden();
-        $this->command('return', ['employeeIds' => ['E-KEY', 'E-SHARIF']])->assertUnprocessable();
-        $this->command('return', ['employeeIds' => ['E-KEY', 'E-KEY']])->assertUnprocessable();
+        $this->command('send_manager')->assertOk();
+        $this->assertStage('production_review', 'E-DESIGN', 'التصميم');
+        $this->loginAs('DESIGN');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['send_requester', 'revise']);
+        $this->command('finalize')->assertForbidden();
+        $this->command('revise')->assertUnprocessable();
+        $this->command('revise', ['note' => 'Change the layout'])->assertOk();
         $this->assertStage('production', 'E-DESIGNER', 'التصميم');
-        $this->command('return', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertOk();
-        $this->assertStage('key_account', 'E-KEY');
-        foreach (['KEY', 'OTHER'] as $name) {
-            $this->loginAs($name);
-            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['title' => 'Post']);
-            $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
-            $this->assertContains('review', $this->getJson(self::FLOW)->assertOk()->json('data.actions'));
-        }
+        $this->assertSame('Change the layout', $this->task()->data['socialFlow']['revisionNote']);
+        $this->loginAs('DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('requester_review', 'E-OTHER');
+        $this->loginAs('KEY');
+        $this->command('accept')->assertNotFound();
+        $this->loginAs('OTHER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['accept', 'revise']);
+        $this->command('review')->assertForbidden();
+        $this->command('revise', ['note' => '  '])->assertUnprocessable();
+        $this->command('revise', ['note' => 'Use the new logo'])->assertOk();
+        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        $this->assertSame('Use the new logo', $this->task()->data['socialFlow']['revisionNote']);
+        $this->loginAs('DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->loginAs('OTHER');
+        $this->command('accept')->assertOk();
+        $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
+        $this->loginAs('DESIGN');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['finalize', 'revise']);
+        $this->command('revise', ['note' => 'Fix the margins'])->assertOk();
+        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        $this->loginAs('DESIGNER');
+        $this->finishDesign('OTHER');
+        $this->assertSame(['E-OTHER'], $this->task()->data['socialFlow']['keyAccountIds']);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['title' => 'Post']);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+        $this->loginAs('KEY');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->loginAs('OTHER');
         $this->command('review')->assertOk();
         $this->loginAs('MANAGER');
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['title' => 'مهمة بانتظار اعتماد النشر: Post']);
@@ -471,10 +549,13 @@ final class SocialMainFlowTest extends TestCase
 
     public function test_only_the_assigned_key_account_or_manager_can_act_on_an_existing_submission(): void
     {
+        config(['mosh.key_account_task_accounts' => []]);
         $this->createLegacy('submitted');
+        $this->loginAs('KEY');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.stage', 'key_account');
         $this->loginAs('OTHER');
         $this->getJson(self::FLOW)->assertNotFound();
-        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertNotFound();
+        $this->command('route', ['department' => 'التصميم'])->assertNotFound();
         $this->loginAs('MANAGER');
         $actions = $this->getJson(self::FLOW)->assertOk()->json('data.actions');
         $this->assertEqualsCanonicalizing(['approve', 'return'], $actions);
@@ -484,6 +565,20 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame('new', $this->task()->data['employeeState']);
         $this->assertEmpty($this->task()->data['reviewManager'] ?? '');
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertForbidden();
+    }
+
+    public function test_old_unassigned_social_task_uses_the_marketing_roster_before_publishing(): void
+    {
+        $this->createLegacy('new');
+        $row = $this->task();
+        $row->update(['employee_id' => null, 'data' => ['assigneeId' => '', 'assignee' => '', 'assignmentMode' => 'manager'] + $row->data]);
+        $this->loginAs('MANAGER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['distribute'])
+            ->assertJsonFragment(['id' => 'E-UNLISTED']);
+        $this->patchTask(['department' => self::PUBLISHING])->assertForbidden();
+        $this->patchTask(['department' => 'التصميم', 'assigneeId' => 'E-DESIGNER'])->assertForbidden();
+        $this->command('distribute', ['employeeIds' => ['E-UNLISTED']])->assertOk();
+        $this->assertStage('key_account', 'E-UNLISTED');
     }
 
     public static function legacyStates(): array
@@ -503,11 +598,11 @@ final class SocialMainFlowTest extends TestCase
         $this->assertContains('route', $actions);
         $this->assertContains('review', $actions);
         $this->assertArrayNotHasKey('socialFlow', $this->task()->data);
-        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER', 'version' => 2])->assertConflict();
+        $this->command('route', ['department' => 'التصميم', 'version' => 2])->assertConflict();
         $this->assertSame($state, $this->task()->data['employeeState']);
         $this->assertArrayNotHasKey('socialFlow', $this->task()->data);
-        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertOk();
-        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
         $task = $this->task();
         $this->assertSame('new', $task->data['employeeState']);
         $this->assertEmpty($task->data['reviewManager'] ?? '');

@@ -142,8 +142,10 @@ final class R19Notifications
         if (!$activeChange || ($self && !$pendingDistribution)) {
             return;
         }
-        if ($assignment && self::isUrgentTask($task)) {
-            // The existing urgent source already has a notice for this assignment.
+        $handoff = $assignment ? self::productionHandoff($previous, $task) : null;
+        $urgent = $assignment && self::isUrgentTask($task);
+        if ($urgent && !$handoff) {
+            // Ordinary urgent assignments already have a notice in sourceRows.
             return;
         }
         if (!$assignment && (!self::materialTaskChange($previous ?? [], $task)
@@ -166,8 +168,8 @@ final class R19Notifications
         }
         $title = (string) (($task['title'] ?? '') ?: ($task['service'] ?? 'مهمة'));
         // Keep one assignment alert per handoff, with the manager's actual next action.
-        [$prefix, $message] = match ($assignment ? ($task['socialFlow']['stage'] ?? '') : '') {
-            'distribution' => ['مهمة بانتظار التوزيع: ', 'اختر موظفي الكي أكاونت من التسويق لتوزيع المهمة عليهم.'],
+        [$prefix, $message] = $handoff ?? match ($assignment ? ($task['socialFlow']['stage'] ?? '') : '') {
+            'distribution' => ['مهمة بانتظار التوزيع: ', 'اختر موظفاً أو أكثر من قسم التسويق لاستلام المهمة.'],
             'approval' => ['مهمة بانتظار اعتماد النشر: ', 'راجع المهمة واختر مسؤول النشر عند الاعتماد.'],
             default => $assignment ? ['مهمة جديدة: ', 'تم إسناد المهمة إليك.']
                 : ['تحديث مهمة: ', 'تم تعديل تفاصيل المهمة المسندة إليك.'],
@@ -177,11 +179,32 @@ final class R19Notifications
             'eventSource' => self::ROUTINE_TASK_NOTICE_SOURCE,
             'title' => $prefix.$title, 'body' => $message,
             'recipientIds' => [$assignee],
-            'source' => $actor->name, 'sourceId' => '', 'details' => '', 'urgent' => false,
+            'source' => $actor->name, 'sourceId' => '', 'details' => '', 'urgent' => $urgent,
             'createdAt' => (string) ($task['updatedAt'] ?? now()->toIso8601String()),
         ];
 
         R19Store::put($key, $box, $box['_version']);
+    }
+
+    private static function productionHandoff(?array $previous, array $task): ?array
+    {
+        $flow = $task['socialFlow'] ?? [];
+        $stage = $flow['stage'] ?? '';
+        if ($stage === 'production' && !empty($flow['producerId']) && $flow['producerId'] === self::assignee($task)) {
+            return ($flow['revisionNote'] ?? '') !== ''
+                ? ['مطلوب تعديل: ', 'راجع ملاحظات التعديل في المهمة ثم أعد العمل للمراجعة.']
+                : ['مهمة جديدة للتنفيذ: ', 'بعد التنفيذ أرسل العمل لموظف التسويق الذي طلبه أو لمدير قسمك للمراجعة.'];
+        }
+        return match ($stage) {
+            'production_assignment' => ['مهمة بانتظار التوزيع: ', 'اختر موظفاً من قسمك لتنفيذ طلب التسويق.'],
+            'production_review' => ['مهمة بانتظار مراجعة القسم: ', 'راجع العمل وأرسله لموظف التسويق الذي طلبه أو أعده للمنفّذ للتعديل.'],
+            'requester_review' => ['مهمة بانتظار موافقتك: ', 'راجع العمل وأرسله لمدير القسم المنفّذ للاعتماد النهائي أو اطلب تعديلاً من المنفّذ.'],
+            'production_approval' => ['مهمة بانتظار التسليم النهائي: ', 'وافق موظف التسويق على العمل. اعتمده وسلّمه للتسويق أو أعده للمنفّذ للتعديل.'],
+            'key_account' => ($previous['socialFlow']['stage'] ?? '') === 'production_approval'
+                ? ['تم التسليم للتسويق: ', 'اعتمد مدير القسم المنفّذ العمل وسلّمه إليك. أكمل المهمة ثم أرسلها لمدير التسويق لاعتماد النشر.']
+                : null,
+            default => null,
+        };
     }
 
     private static function assignee(array $task): string
@@ -708,7 +731,12 @@ final class R19Notifications
     {
         $items = is_array($before['items'] ?? null) ? $before['items'] : [];
         $waiting = [];
+        $urgentHandoffs = [];
         foreach ($items as $id => $notice) {
+            if (($notice['taskEvent'] ?? '') === 'assignment' && !empty($notice['urgent'])
+                && ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE) {
+                $urgentHandoffs[$notice['taskId']] = TaskExecutionClock::epoch($notice['createdAt']);
+            }
             if (($notice['type'] ?? '') === self::PACKAGE_DISTRIBUTION) {
                 unset($items[$id]);
                 continue;
@@ -718,6 +746,12 @@ final class R19Notifications
             if (in_array(self::owner($user), $notice['recipientIds'] ?? [], true)) $waiting[$notice['taskId']] = $notice;
         }
         foreach (self::sourceRows($user, $waiting) as $id => $notice) {
+            // An urgent handoff already includes the action. A later priority change is a new event.
+            if (($notice['taskEvent'] ?? '') === 'urgent' && isset($urgentHandoffs[$notice['taskId']])
+                && TaskExecutionClock::epoch($notice['createdAt']) <= $urgentHandoffs[$notice['taskId']]) {
+                unset($items[$id]);
+                continue;
+            }
             $existing = $before['items'][$id] ?? [];
             // Keep the explicit receipt on text changes and future refreshes.
             $items[$id] = array_merge($existing, $notice);
