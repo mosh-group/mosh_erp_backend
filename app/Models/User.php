@@ -16,6 +16,17 @@ class User extends LaravelUser implements Authenticatable
     protected $keyType = 'string';
     protected $guarded = [];
     protected $hidden = ['password','remember_token','failed_attempts','locked_until','auth_version'];
+    protected static function booted(): void
+    {
+        static::updating(function (self $user) {
+            if ($user->isDirty('active') && !$user->isDirty('auth_version')) {
+                $user->auth_version = (int) $user->auth_version + 1;
+            }
+            if ($user->isDirty(['auth_version', 'password', 'must_change'])) {
+                $user->setRememberToken(null);
+            }
+        });
+    }
     protected function casts(): array
     {
         return ['data'=>'array','active'=>'boolean','is_root'=>'boolean','must_change'=>'boolean',

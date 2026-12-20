@@ -54,7 +54,13 @@ class BackendAuditTest extends TestCase
     private function reservation(string $wh,array $extra=[]): array {return array_replace(['id'=>'RES','logisticsId'=>'LOG','itemId'=>'ITEM','warehouseId'=>$wh,'qty'=>1,'start'=>'2026-10-01T09:00:00','end'=>'2026-10-01T12:00:00','status'=>'reserved'],$extra);}
 
     public function test_b01_explicit_read_denials_and_details_apply_to_admin_and_bootstrap(): void {
-        $u=$this->actor([],['data'=>['moduleOverrides'=>['sales'=>['list'=>false,'details'=>false]]]],'all');$this->as($u);
+        // A Sales denial alone does not revoke a separate customer-directory grant.
+        $overrides=['sales'=>['list'=>false,'details'=>false],'accounting'=>['view'=>false],'social'=>['view'=>false]];
+        $u=$this->actor([],['data'=>['moduleOverrides'=>$overrides]],'all');$this->as($u);
+        $this->getJson('/api/customers')->assertOk()->assertJsonPath('data.0.id','CLIENT');
+        $this->getJson('/api/customers/CLIENT')->assertOk()->assertJsonPath('data.id','CLIENT');
+        $overrides['marketing']=['view'=>false];
+        $u->update(['data'=>['moduleOverrides'=>$overrides]]);$this->as($u);
         $this->getJson('/api/customers')->assertOk()->assertJsonCount(0,'data');
         $this->getJson('/api/customers/CLIENT')->assertNotFound();
         $this->getJson('/api/bootstrap')->assertOk()->assertJsonCount(0,'data.state.customers');
@@ -93,7 +99,12 @@ class BackendAuditTest extends TestCase
         $u=$this->actor([],[],'all');$this->as($u);
         $tx=$this->batch([['resource'=>'customers','action'=>'create','data'=>['id'=>'UNDO','name'=>'Undo']]])->assertOk()->json('data.transactionId');
         $this->as($this->root);$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertForbidden();
-        $this->as($u);$first=$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertOk()->json();
+        // Undoing a creation requires permission to remove the customer.
+        $this->as($u);$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-denied-123'])->assertForbidden();
+        $this->assertDatabaseHas('customers',['id'=>'UNDO']);
+        $u->update(['data'=>['globalOverrides'=>['editCustomers'=>true]]]);$this->as($u);
+        $first=$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertOk()->json();
+        $this->assertDatabaseMissing('customers',['id'=>'UNDO']);
         $second=$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertOk()->json();$this->assertSame($first,$second);
         $this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-other'])->assertConflict();
     }
@@ -104,10 +115,15 @@ class BackendAuditTest extends TestCase
     public function test_b11_file_names_size_and_linked_owner_access(): void {
         Storage::fake('local');
         $this->post('/api/files',['file'=>UploadedFile::fake()->createWithContent('shell.php','plain text')],['Accept'=>'application/json'])->assertUnprocessable();
-        $this->post('/api/files',['file'=>UploadedFile::fake()->create('large.txt',25601,'text/plain')],['Accept'=>'application/json'])->assertStatus(413);
+        // R34 removed the 25 MiB application cap. PHP upload errors still return 413.
+        $tooLarge=new UploadedFile('', 'over-limit.txt', 'text/plain', UPLOAD_ERR_INI_SIZE, true);
+        $this->post('/api/files',['file'=>$tooLarge],['Accept'=>'application/json'])->assertStatus(413);
+        $this->post('/api/files',['file'=>UploadedFile::fake()->create('large.txt',25601,'text/plain')],['Accept'=>'application/json'])
+            ->assertCreated()->assertJsonPath('data.size',25601*1024);
         $u=$this->actor(['hr'=>['edit'=>true,'details'=>true,'list'=>true]]);$this->employee('PRIVATE');$this->as($u);
         $this->post('/api/files',['file'=>UploadedFile::fake()->createWithContent('file.txt','content'),'key'=>'PRIVATE-FILE'],['Accept'=>'application/json'])->assertCreated();
         $this->change('employees','PRIVATE',['documents'=>[['key'=>'PRIVATE-FILE','name'=>'file.txt']]])->assertOk();
+        $this->getJson('/api/files/PRIVATE-FILE')->assertOk()->assertJsonPath('data.key','PRIVATE-FILE');
         $u->update(['data'=>['moduleOverrides'=>['hr'=>['details'=>false]]]]);$this->as($u);$this->getJson('/api/files/PRIVATE-FILE')->assertNotFound();
     }
     public function test_b12_missing_file_keys_abort_the_entire_save(): void {
@@ -127,10 +143,19 @@ class BackendAuditTest extends TestCase
         $this->getJson('/api/reports/trial-balance?currency=USD&q=absent')->assertOk()->assertJsonCount(0,'data.rows');
         $this->getJson('/api/reports/party-statement?currency=USD&q=Alpha')->assertOk()->assertJsonCount(2,'data.rows');
     }
-    public function test_b15_financial_customer_fields_require_accounting_access(): void {
+    public function test_b15_financial_customer_fields_and_customer_edit_permissions(): void {
         $u=$this->actor(['sales'=>['edit'=>true]]);$this->as($u);
         $this->change('customers','CLIENT',['currency'=>'EUR','paymentDays'=>30])->assertForbidden();
+        $this->change('customers','CLIENT',['phone'=>'123'])->assertForbidden();
+        $u->update(['data'=>['moduleOverrides'=>['accounting'=>['view'=>true,'list'=>true,'edit'=>true]]]]);$this->as($u);
+        $this->change('customers','CLIENT',['currency'=>'EUR','paymentDays'=>30])->assertOk();
+        $this->change('customers','CLIENT',['phone'=>'123'])->assertForbidden();
+        $this->change('customers','CLIENT',['paymentDays'=>60,'phone'=>'123'])->assertForbidden();
+        $u->update(['data'=>['globalOverrides'=>['editCustomers'=>true]]]);$this->as($u);
         $this->change('customers','CLIENT',['phone'=>'123'])->assertOk();
+        $client=Customer::findOrFail('CLIENT');
+        $this->assertSame('123',$client->data['phone']);
+        $this->assertSame(30,$client->data['paymentDays']);
     }
     public function test_b16_salesperson_team_must_exist(): void {
         $this->postJson('/api/salespeople',['name'=>'Rep','salesTeam'=>'missing'])->assertUnprocessable();

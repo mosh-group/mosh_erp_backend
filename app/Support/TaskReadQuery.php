@@ -22,7 +22,7 @@ final class TaskReadQuery
     private static function includeSocialQueue(Builder|QueryBuilder $owners, User $user, string $action = 'list'): void
     {
         if ($user->active && !$user->must_change && $user->employee) {
-            $departments = array_filter(SocialSubtaskFlow::PRODUCTION, fn ($department) =>
+            $departments = array_filter(SocialSubtaskFlow::productionDepartments($user), fn ($department) =>
                 BusinessRules::taskEmployeeEligible($user->employee, $department)
                 && RecordAccess::taskDepartmentAccess($user, $department, $action) !== 'none');
             if ($departments) {
