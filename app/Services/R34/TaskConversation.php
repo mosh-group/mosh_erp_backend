@@ -1,7 +1,7 @@
 <?php
 namespace App\Services\R34;
 use App\Models\{Task,User,StoredFile};
-use App\Support\{R19Store,Records,RecordAccess};
+use App\Support\{R19Store,Records,RecordAccess,SocialSubtaskFlow};
 use Illuminate\Support\Facades\{Validator,Storage};
 use Illuminate\Support\Str;
 final class TaskConversation
@@ -12,7 +12,7 @@ final class TaskConversation
     {
         if (in_array($task['status'] ?? '', self::FROZEN_STATUSES, true)) return false;
         if ($actor->root()) return true;
-        if (RecordAccess::taskOwn($actor, $task)) {
+        if (RecordAccess::taskOwn($actor, $task) || SocialSubtaskFlow::productionMember($actor, $task)) {
             return !in_array($task['status'] ?? '', ['awaiting_invoice', 'no_invoice'], true);
         }
 
@@ -23,6 +23,7 @@ final class TaskConversation
     public static function canAttach(User $actor, array $task): bool
     {
         return RecordAccess::taskOwn($actor, $task)
+            || SocialSubtaskFlow::productionMember($actor, $task)
             || $actor->allows(RecordAccess::module('tasks', $task), 'attachments');
     }
 

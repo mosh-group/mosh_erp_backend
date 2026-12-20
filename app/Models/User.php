@@ -49,11 +49,13 @@ class User extends LaravelUser implements Authenticatable
     public function allows(string $module, string $action='view'): bool
     {
         if (!$this->active) return false;
-        if ($this->root() || $module === 'dashboard') return true;
-        // The handbook is company-wide. Keep individual access restrictions.
-        if ($module === 'instructions' && $action === 'view') {
-            return data_get($this->data, 'moduleOverrides.instructions.view') !== false;
+        if ($module === 'instructions') {
+            if ($action === 'view') return true;
+            if (in_array($action, ['create', 'edit', 'delete'], true)) {
+                return \App\Support\R19HrAccess::canManageHandbook($this);
+            }
         }
+        if ($this->root() || $module === 'dashboard') return true;
         $role=$this->role?->data ?? [];
         $base=(bool)data_get($role,'modules.'.$module.'.'.$action,false);
         if ($module==='social' && $this->legacySocialAccess() && $action==='view') $base=true;

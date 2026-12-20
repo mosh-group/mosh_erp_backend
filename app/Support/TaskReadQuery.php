@@ -18,18 +18,32 @@ final class TaskReadQuery
         return new self(in_array((new Task)->getConnection()->getDriverName(), ['mysql', 'mariadb'], true));
     }
 
-    // A shared social subtask is one row. The additional recipients can see it
-    // only until a key account takes it or hands it off. This grants no write rights.
+    // Key Accounts share the queue until claim. Production staff leave it individually.
     private static function includeSocialQueue(Builder|QueryBuilder $owners, User $user, string $action = 'list'): void
     {
+        if ($user->active && !$user->must_change && $user->employee) {
+            $departments = array_filter(SocialSubtaskFlow::PRODUCTION, fn ($department) =>
+                BusinessRules::taskEmployeeEligible($user->employee, $department)
+                && RecordAccess::taskDepartmentAccess($user, $department, $action) !== 'none');
+            if ($departments) {
+                $owners->orWhere(fn ($queue) => $queue->where('status', 'in_progress')
+                    ->whereIn('department', $departments)
+                    ->where('data->socialFlow->stage', 'production')
+                    ->whereJsonContains('data->socialFlow->pendingProductionIds', (string) $user->employee_id));
+            }
+        }
         if (KeyAccountTaskFlow::employee($user)?->data['department'] !== 'السوشال ميديا'
             || RecordAccess::taskDepartmentAccess($user, 'السوشال ميديا', $action) === 'none') return;
         $owners->orWhere(fn ($queue) => $queue->where('status', 'in_progress')
             ->where('department', 'السوشال ميديا')
-            ->where('data->employeeState', 'new')
-            ->where('data->socialFlow->stage', 'key_account')
-            ->whereJsonLength('data->socialFlow->keyAccountIds', '>', 1)
-            ->whereJsonContains('data->socialFlow->keyAccountIds', (string) $user->employee_id));
+            ->where(fn ($eligible) => $eligible->where(fn ($unclaimed) => $unclaimed
+                ->where('data->employeeState', 'new')
+                ->where('data->socialFlow->stage', 'key_account')
+                ->whereJsonLength('data->socialFlow->keyAccountIds', '>', 1)
+                ->whereJsonContains('data->socialFlow->keyAccountIds', (string) $user->employee_id))
+                ->orWhere(fn ($review) => $review->whereNull('parent_id')
+                    ->where('data->socialFlow->stage', 'approval')
+                    ->where('data->socialFlow->keyAccountId', (string) $user->employee_id))));
     }
 
     public static function assignedInbox(Builder|QueryBuilder $query, User $user): Builder|QueryBuilder

@@ -173,6 +173,7 @@ class RecordAccess
     public static function taskDocuments(User $u, array $documents): array {
         $executive = null;
         foreach ($documents as &$document) {
+            if ($stage = SocialSubtaskFlow::legacyStage($u, $document)) $document['legacySocialStage'] = $stage;
             if (!PurchaseExecutiveReview::isPending($document)) continue;
             $executive ??= PurchaseExecutiveReview::name();
             $document['purchaseExecutiveReview'] = true;
@@ -291,6 +292,8 @@ class RecordAccess
             }
             if ($action==='delete') { abort_unless($u->globalPermission('deleteTasks') && $u->allows($module,'delete'),403); return; }
             $worker=['employeeState','status','workTiming','workChat','attachments','notes','completedAt','completedBy','returnedForRevision','reviewManager'];
+            if ($chatCommand && SocialSubtaskFlow::productionMember($u, $old ?? [])
+                && !array_diff($changed, ['workChat', 'attachments'])) return;
             if (self::taskOwn($u,$d) && !array_diff($changed,$worker)) {
                 if (array_intersect($changed,['employeeState','status','workTiming','returnedForRevision'])) abort_unless($u->allows($module,'status'),403);
                 if (in_array('attachments',$changed,true)) {

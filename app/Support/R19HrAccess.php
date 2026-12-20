@@ -20,8 +20,7 @@ final class R19HrAccess
 
     public static function canManageHandbook(User $actor): bool
     {
-        return !$actor->must_change && $actor->allows('instructions', 'view')
-            && self::hr($actor, 'view') && self::hr($actor, 'edit');
+        return AccountAccess::allowedActiveEmployee($actor, config('mosh.handbook_editor_accounts', [])) !== null;
     }
 
     public static function admin(User $actor): bool { return $actor->active && $actor->administration(); }

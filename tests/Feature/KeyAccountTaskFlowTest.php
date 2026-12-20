@@ -128,9 +128,30 @@ final class KeyAccountTaskFlowTest extends TestCase
         $this->getJson(self::API)->assertOk()->assertJsonPath('data.pendingCount', 1);
     }
 
-    public function test_recording_approval_sends_the_same_task_to_publishing(): void
+    private function socialManager(): User
+    {
+        $manager = $this->account('MANAGER');
+        Setting::findOrFail('department-managers')->update(['value' => ['السوشال ميديا' => $manager->employee_id]]);
+        config(['mosh.personal_publishing_accounts' => ['U-PUBLISHER' => 'E-PUBLISHER']]);
+        return $manager;
+    }
+
+    public function test_non_social_client_approval_keeps_the_existing_publishing_route(): void
+    {
+        $owner = $this->account('KEY', 'التسويق');
+        $publisher = $this->account('PUBLISHER');
+        $task = $this->task('MARKETING', $owner);
+        $this->signInAs($owner);
+        $this->command($task, 'send', 'marketing-send-client')->assertOk();
+        $this->command($task->fresh(), 'approve', 'marketing-approve-client')->assertOk();
+        $this->assertSame($publisher->employee_id, $task->fresh()->employee_id);
+        $this->assertArrayNotHasKey('socialFlow', $task->fresh()->data);
+    }
+
+    public function test_social_client_approval_requires_manager_approval_before_publishing(): void
     {
         $owner = $this->account('KEY');
+        $manager = $this->socialManager();
         $publisher = $this->account('PUBLISHER');
         $startedAt = now()->subMinutes(4)->getTimestampMs();
         $task = $this->task('PUBLISH', $owner, [
@@ -153,6 +174,16 @@ final class KeyAccountTaskFlowTest extends TestCase
 
         $this->command($pending, 'approve', 'key-approve-client')->assertOk();
         $this->command($pending, 'approve', 'key-approve-client')->assertOk();
+        $review = $task->fresh();
+        $this->assertSame($manager->employee_id, $review->employee_id);
+        $this->assertSame('approval', $review->data['socialFlow']['stage']);
+        $this->assertSame('approved', $review->data['keyAccountFlow']['status']);
+        $this->signInAs($manager);
+        $this->postJson('/api/r34/social-subtasks/'.rawurlencode($review->id), [
+            'command' => 'approve', 'employeeId' => $publisher->employee_id,
+            'version' => $review->version, 'requestId' => 'social-manager-approval',
+        ])->assertOk();
+        $this->signInAs($owner);
         $published = $task->fresh();
         $this->assertSame($publisher->employee_id, $published->employee_id);
         $this->assertSame('new', $published->data['employeeState']);
@@ -171,6 +202,7 @@ final class KeyAccountTaskFlowTest extends TestCase
 
     public function test_reminders_are_private_and_refresh_the_count_after_an_hour(): void
     {
+        $this->socialManager();
         $owner = $this->account('KEY');
         $other = $this->account('OTHER');
         $this->account('PUBLISHER');
