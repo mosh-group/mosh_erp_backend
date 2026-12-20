@@ -127,6 +127,7 @@ final class TaskReadQueryTest extends TestCase
     {
         $this->seed();
         $this->authenticate($this->account('read-root', 'root'));
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canOpenTasksSection', true);
         $this->task('normal', ['title' => 'تصميم ألف']);
         $this->task('urgent', ['title' => 'تصميم ياء', 'priority' => 'urgent']);
         $this->task('normal-legacy', ['title' => 'تصميم باء', 'isUrgent' => false, 'urgent' => true]);
@@ -143,11 +144,28 @@ final class TaskReadQueryTest extends TestCase
         $this->assertMatchesRegularExpression('/from ["\x60]tasks["\x60].*limit 1/s', $sql);
     }
 
+    public function test_an_all_tasks_scope_does_not_make_an_account_the_primary_admin(): void
+    {
+        $this->seed();
+        $user = $this->account('other-admin', 'all', [
+            'canOpenTasksSection' => true, 'canTrackCompanyTasks' => true,
+            'globalOverrides' => ['viewAllTasks' => true],
+            'moduleOverrides' => ['tasks' => ['view' => true, 'list' => true]],
+        ]);
+        $user->update(['role_id' => 'role_admin']);
+        $this->authenticate($user->fresh());
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canOpenTasksSection', false)
+            ->assertJsonPath('data.canTrackCompanyTasks', false);
+        $this->getJson('/api/tasks?view=main')->assertForbidden();
+        $this->getJson('/api/task-views/company')->assertForbidden();
+    }
+
     public function test_customer_options_and_paging_respect_each_task_lists_permissions(): void
     {
         $this->seed();
         $manager = $this->account('client-filter', 'department', [
-            'moduleOverrides' => ['design' => ['view' => false]],
+            'globalOverrides' => ['viewAllTasks' => true],
+            'moduleOverrides' => ['tasks' => ['view' => true, 'list' => true], 'design' => ['view' => false]],
         ]);
         Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => $manager->employee_id]]);
         $this->authenticate($manager);
@@ -158,6 +176,10 @@ final class TaskReadQueryTest extends TestCase
         $this->task('deleted', ['customer' => 'محذوف', 'deletedAt' => '2026-10-03']);
         $this->task('legacy', ['customer' => '']);
         $this->getJson('/api/task-views/summary?customer='.urlencode('موش'))->assertOk()->assertJsonPath('data.total', 2);
+        $this->getJson('/api/tasks?view=main&includeCustomers=1')->assertForbidden();
+        $this->getJson('/api/task-views/company?includeCustomers=1')->assertForbidden();
+
+        config(['mosh.general_task_accounts' => [$manager->id => $manager->employee_id]]);
         foreach (['/api/tasks?view=main&perPage=1', '/api/task-views/company?perPage=1'] as $path) {
             $query = $path.'&customer='.urlencode('موش');
             $response = $this->getJson($query.'&includeCustomers=1&page=2')
@@ -223,6 +245,8 @@ final class TaskReadQueryTest extends TestCase
         $this->task('nested-sibling', ['parentTaskId' => 'approved-service']);
 
         $this->authenticate($manager);
+        $this->getJson('/api/task-views/company')->assertForbidden();
+        config(['mosh.general_task_accounts' => [$manager->id => $manager->employee_id]]);
         $list = $this->getJson('/api/task-views/company')->assertOk()->assertJsonPath('meta.total', 2)
             ->assertJsonMissingPath('data.0.description')->assertJsonMissingPath('data.1.description');
         $this->assertEqualsCanonicalizing(['approved-service', 'legacy-service'], array_column($list->json('data'), 'id'));
@@ -234,6 +258,8 @@ final class TaskReadQueryTest extends TestCase
         $this->getJson('/api/tasks/normal-task')->assertOk();
 
         $this->authenticate($otherManager);
+        $this->getJson('/api/task-views/company?q=normal-task')->assertForbidden();
+        config(['mosh.general_task_accounts' => [$otherManager->id => $otherManager->employee_id]]);
         $this->getJson('/api/task-views/company?q=normal-task')->assertOk()
             ->assertJsonPath('data.0.id', 'normal-task');
     }

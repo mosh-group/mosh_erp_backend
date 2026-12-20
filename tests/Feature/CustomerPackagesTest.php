@@ -256,8 +256,11 @@ final class CustomerPackagesTest extends TestCase
         foreach (['script', 'shooting'] as $name) {
             $this->patchJson('/api/tasks/'.$name, ['_version' => 1, 'status' => 'completed'])->assertOk();
         }
-        $this->login('المبيعات', 'role_manager', ['globalOverrides' => ['completedPackageTasksOnly' => true]]);
+        $manager = $this->login('المبيعات', 'role_manager', ['globalOverrides' => ['completedPackageTasksOnly' => true]]);
+        $this->getJson('/api/task-views/company')->assertForbidden();
+        config(['mosh.general_task_accounts' => [$manager->id => $manager->employee_id]]);
         $this->getJson('/api/task-views/company')->assertOk()->assertJsonPath('meta.total', 0);
+        config(['mosh.general_task_accounts' => []]);
         $this->getJson('/api/tasks/deliverable')->assertOk()->assertJsonMissingPath('data.packageReady');
         $this->patchJson('/api/tasks/deliverable', ['_version' => 1, 'status' => 'awaiting_invoice'])
             ->assertOk()->assertJsonPath('data.outcome', 'follow_up');

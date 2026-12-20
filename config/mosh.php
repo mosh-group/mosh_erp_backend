@@ -4,6 +4,8 @@ return [
     'allow_setup' => env('MOSH_ALLOW_SETUP', true),
     'demo_data' => env('MOSH_DEMO_DATA', false),
     'max_file_bytes' => null, // R34: attachment size is constrained by actual storage/runtime only.
+    // Only the primary admin sees the general board. No delegated account/employee pairs.
+    'general_task_accounts' => [],
     // Work handbook editors must match both the account and its linked employee.
     'handbook_editor_accounts' => [
         'USR-01M86Y28NJ9H4CE509RA38J3HW' => 'EMP-01M86Y28NF220FMA5BJ52MT488',

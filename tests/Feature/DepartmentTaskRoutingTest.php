@@ -63,6 +63,19 @@ final class DepartmentTaskRoutingTest extends TestCase
             ['Idempotency-Key' => (string) Str::uuid()]);
     }
 
+    public function test_department_distribution_is_independent_of_the_general_tasks_section(): void
+    {
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canOpenTasksSection', false)
+            ->assertJsonPath('data.canTrackCompanyTasks', false);
+        $this->getJson('/api/tasks?view=main')->assertForbidden();
+        $this->getJson('/api/task-views/company')->assertForbidden();
+
+        $this->postJson('/api/tasks', $this->task('LOCAL'))->assertCreated();
+        $this->patchJson('/api/tasks/LOCAL', ['_version' => 1, 'assigneeId' => 'design',
+            'assignmentMode' => 'manager_assigned'])->assertOk()->assertJsonPath('data.assigneeId', 'design');
+        $this->getJson('/api/tasks/LOCAL')->assertOk()->assertJsonPath('data.assigneeId', 'design');
+    }
+
     public function test_distribution_notice_is_immediate_read_once_and_renewed_only_after_reentry(): void
     {
         $inbox = '/api/r19/notifications';

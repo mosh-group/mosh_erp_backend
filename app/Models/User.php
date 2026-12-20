@@ -111,21 +111,24 @@ class User extends LaravelUser implements Authenticatable
         return $this->allows('sales', 'create') || $this->allows('marketing', 'create');
     }
 
+    /** Separate the standalone board from department management and task actions. */
+    public function canOpenTasksSection(): bool
+    {
+        if (!$this->active || $this->must_change) return false;
+        return $this->root() || $this->canTrackCompanyTasks();
+    }
+
     public function canTrackCompanyTasks(): bool
     {
-        if (!$this->active || $this->root() || $this->must_change || !$this->employee_id
+        // Only explicitly delegated accounts use the limited company summary.
+        if ($this->root() || !$this->employee_id
             || data_get($this->data, 'globalOverrides.viewAllTasks') === false
             || data_get($this->data, 'moduleOverrides.tasks.view') === false
             || data_get($this->data, 'moduleOverrides.tasks.list') === false) {
             return false;
         }
 
-        $departmentManager = $this->role_id === 'role_manager'
-            || in_array((string) $this->employee_id, \App\Support\DepartmentManagers::effective(), true);
-        $employee = $departmentManager ? $this->employee : null;
-
-        return $employee && empty($employee->data['archivedAt'])
-            && \App\Support\R19HrAccess::activeEmployee($employee);
+        return \App\Support\AccountAccess::allowedActiveEmployee($this, config('mosh.general_task_accounts', [])) !== null;
     }
 
     public function taskScope(): string
@@ -193,6 +196,7 @@ class User extends LaravelUser implements Authenticatable
         return array_merge($this->data??[], ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
+            'canOpenTasksSection'=>$this->canOpenTasksSection(),
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'taskCreationDepartments'=>null, // Standard creation mode, including on older clients.
             'canBillSalesTasks'=>$this->canBillSalesTasks(),

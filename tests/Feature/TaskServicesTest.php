@@ -81,7 +81,11 @@ final class TaskServicesTest extends TestCase
         $this->getJson(self::API.'?taskId=FOREIGN')->assertForbidden();
         $this->getJson(self::API.'?taskId=CLOSED')->assertForbidden();
 
+        $this->getJson('/api/task-views/company')->assertForbidden();
+        config(['mosh.general_task_accounts' => [$actor->id => $actor->employee_id]]);
         $list = $this->getJson('/api/task-views/company')->assertOk()->json('data');
+        config(['mosh.general_task_accounts' => []]);
+        $this->getJson('/api/task-views/company')->assertForbidden();
         $rows = array_column($list, null, 'id');
         $this->assertTrue($rows['OWN-NEW']['canManageTaskServices']);
         $this->assertTrue($rows['OWN-LEGACY']['canManageTaskServices']);
