@@ -721,6 +721,14 @@ final class SocialMainFlowTest extends TestCase
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('assign', ['employeeIds' => ['E-SECOND']])->assertOk();
+        $this->assertStage('production', 'E-SECOND', 'التصميم');
+        $this->loginAs('DESIGNER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->loginAs('SECOND');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
+        $this->command('send_manager')->assertOk();
+        $this->loginAs('DESIGN');
         $this->command('send_requester')->assertOk();
         $this->assertStage('key_account', 'E-OTHER');
         $this->assertSame($packageId, $this->task()->data['customerPackageId']);

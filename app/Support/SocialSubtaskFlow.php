@@ -480,7 +480,8 @@ final class SocialSubtaskFlow
                 : ($assigned && self::canReceiveSocialTasks($actor) ? ['route', 'review'] : []),
             'production_assignment' => self::manager($actor, $task['department']) ? ['assign'] : [],
             'production' => self::productionActions($actor, $task, $assigned),
-            'production_review' => self::manager($actor, $task['department']) ? ['send_requester', 'revise'] : [],
+            'production_review' => self::manager($actor, $task['department'])
+                ? ['send_requester', !empty($task['socialFlow']['directProduction']) ? 'assign' : 'revise'] : [],
             'requester_review' => $assigned && $task['department'] === self::MARKETING
                 && ($task['socialFlow']['keyAccountId'] ?? '') === (string) $actor->employee_id
                 && self::canReceiveSocialTasks($actor) ? ['accept', 'revise'] : [],
@@ -609,8 +610,9 @@ final class SocialSubtaskFlow
                 break;
             case 'assign':
                 $department = $task['department'];
-                if (array_key_exists('employeeIds', $input)) {
-                    $ids = $input['employeeIds'];
+                $reassigning = $flow['stage'] === 'production_review' && !empty($flow['directProduction']);
+                if (array_key_exists('employeeIds', $input) || $reassigning) {
+                    $ids = $input['employeeIds'] ?? [$id];
                     $recipients = implode('، ', self::selectedProductionNames($department, $ids));
                     $requester = self::requesterId($flow);
                     $id = $ids[0];
@@ -620,7 +622,8 @@ final class SocialSubtaskFlow
                         'assignedBy' => (string) $actor->id];
                     if (count($ids) > 1) $flow['pendingProductionIds'] = $ids;
                     else $flow['producerId'] = $id;
-                    $text = 'وزّع مدير قسم '.$department.' المهمة على المنفّذين';
+                    $text = ($reassigning ? 'أعاد مدير قسم ' : 'وزّع مدير قسم ').$department.
+                        ($reassigning ? ' توزيع المهمة على المنفّذين' : ' المهمة على المنفّذين');
                     break;
                 }
                 abort_unless(isset(self::productionEmployees($department, $id)[$id]),

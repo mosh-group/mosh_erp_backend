@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Setting, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
@@ -505,7 +507,7 @@ final class SocialSubtaskFlowTest extends TestCase
             $this->assertInbox(false);
             $this->signIn($manager);
             $this->assertInbox(true);
-            $this->detail()->assertOk()->assertJsonPath('data.actions', ['send_requester', 'revise']);
+            $this->detail()->assertOk()->assertJsonPath('data.actions', ['send_requester', 'assign']);
             $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
             $this->command('send_requester')->assertOk();
             $this->assertInbox(false);
@@ -591,7 +593,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
     }
 
-    public function test_only_the_last_contributor_can_return_to_the_current_department_manager_then_receive_revisions(): void
+    public function test_only_the_last_contributor_can_return_to_the_current_department_manager_who_can_choose_another_employee(): void
     {
         $this->account('SECOND', 'التصميم');
         $this->account('NEWLEAD', 'التصميم', true);
@@ -632,9 +634,13 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('NEWLEAD');
         $this->assertInbox(true);
         $this->detail()->assertOk()->assertJsonPath('data.producerName', 'SECOND')->assertJsonPath('data.handoffNote', 'Ready for review');
-        $this->command('revise', ['note' => 'Change the colours'])->assertOk();
-        $this->assertStage('production', 'التصميم', 'E-SECOND');
+        $this->command('revise', ['note' => 'Change the colours'])->assertForbidden();
+        $this->command('assign', ['employeeId' => 'E-DESIGNER', 'note' => 'Change the colours'])->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-DESIGNER');
+        $this->assertSame(['E-DESIGNER'], $this->task()->data['socialFlow']['productionIds']);
         $this->signIn('SECOND');
+        $this->assertInbox(false);
+        $this->signIn('DESIGNER');
         $this->assertInbox(true);
         $this->command('send_manager')->assertOk();
         $this->signIn('NEWLEAD');
@@ -646,6 +652,68 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertSame('CLIENT', $this->task()->customer_id);
         $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
         $this->assertSame($accounts, User::orderBy('id')->get()->map->getRawOriginal()->all());
+    }
+
+    public function test_review_reassignment_selects_a_new_team_and_preserves_the_original_requester_and_task_content(): void
+    {
+        Storage::fake('local');
+        $this->account('SECOND', 'التصميم');
+        $this->account('THIRD', 'التصميم');
+        $this->account('INACTIVE', 'التصميم');
+        User::whereKey('U-INACTIVE')->update(['active' => false]);
+        $this->createTask(['socialKeyAccountIds' => ['E-KEY', 'E-OTHER']])->assertCreated();
+        $this->signIn('OTHER');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->signIn('WALID');
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertOk();
+        $this->signIn('DESIGNER');
+        $key = $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('layout.txt', 'Approved artwork'),
+            'kind' => 'task-chat'], ['Accept' => 'application/json'])->assertCreated()->json('data.key');
+        $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'text' => 'Artwork before reassignment',
+            'files' => [$key], 'requestId' => 'reassignment-file'])->assertOk();
+        $original = $this->task()->data;
+        $this->command('send_manager')->assertOk();
+        $this->command('assign', ['employeeIds' => ['E-SECOND']])->assertNotFound();
+        $this->signIn('WALID');
+        $data = $this->detail()->assertOk()->assertJsonPath('data.actions', ['send_requester', 'assign'])
+            ->assertJsonPath('data.canAssignTeam', true)->json('data');
+        $this->assertEqualsCanonicalizing(['E-DESIGNER', 'E-SECOND', 'E-THIRD'], array_column($data['employees'], 'id'));
+        $before = $this->task()->getRawOriginal();
+        foreach ([[], ['E-SECOND', 'E-SECOND'], ['E-PHOTOGRAPHER'], ['E-INACTIVE'], ['E-WALID'], ['E-SECOND', 'E-INACTIVE']] as $ids) {
+            $this->command('assign', ['employeeIds' => $ids])->assertUnprocessable();
+            $this->assertSame($before, $this->task()->getRawOriginal());
+        }
+        $this->command('assign')->assertUnprocessable();
+        $this->assertSame($before, $this->task()->getRawOriginal());
+        $assignment = ['employeeIds' => ['E-SECOND', 'E-THIRD'], 'note' => 'Split the remaining design work',
+            'version' => $this->task()->version, 'requestId' => 'manager-review-reassign'];
+        $this->command('assign', $assignment)->assertOk();
+        $this->command('assign', $assignment)->assertOk();
+        $this->assertSame($assignment['version'] + 1, $this->task()->version);
+        $this->assertStage('production', 'التصميم', 'E-SECOND');
+        $this->assertSame(['E-SECOND', 'E-THIRD'], $this->task()->data['socialFlow']['pendingProductionIds']);
+        $this->assertArrayNotHasKey('producerId', $this->task()->data['socialFlow']);
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertForbidden();
+        $this->signIn('DESIGNER');
+        $this->assertInbox(false);
+        $this->command('send_manager')->assertNotFound();
+        foreach (['SECOND', 'THIRD'] as $name) {
+            $this->signIn($name);
+            $this->assertInbox(true);
+            $this->detail()->assertOk()->assertJsonPath('data.handoffNote', $assignment['note']);
+            $this->getJson('/api/files/'.$key)->assertOk()->assertJsonPath('data.name', 'layout.txt');
+        }
+        $this->signIn('SECOND');
+        $this->command('deliver')->assertOk();
+        $this->signIn('THIRD');
+        $this->command('deliver')->assertOk();
+        $this->assertStage('key_account', self::MARKETING, 'E-OTHER');
+        $this->signIn('OTHER');
+        $this->assertInbox(true);
+        $this->assertSame($original['workChat'], $this->task()->data['workChat']);
+        $this->assertSame($original['attachments'], $this->task()->data['attachments']);
+        $this->assertSame('CLIENT', $this->task()->customer_id);
+        $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
     }
 
     public function test_manager_revalidates_team_members_without_changing_accounts_and_sender_sees_no_employee_roster(): void
