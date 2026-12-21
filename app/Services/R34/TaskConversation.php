@@ -56,6 +56,7 @@ final class TaskConversation
         abort_if($text===''&&!$keys&&!$links,422,'اكتب رسالة أو أضف ملفاً أو رابطاً للإرسال.');
         R19Store::commit($a,'r34:chat:send:'.$id,$in,function($tx)use($a,$id,$text,$keys,$links){
             $t=self::task($a,$id);$d=$t->document();$messages=$d['workChat']??[];$attachments=$d['attachments']??[];
+            $first = count($messages);
             if ($keys) abort_unless(self::canAttach($a,$d),403,'لا تملك صلاحية إرفاق الملفات.');
             $at=now()->toIso8601String();$meta=['byId'=>(string)$a->id,'by'=>$a->name,'time'=>$at,'createdAt'=>$at];
             if($text!=='')$messages[]=$meta+['id'=>'MSG/'.Str::ulid(),'kind'=>'text','text'=>$text];
@@ -70,6 +71,7 @@ final class TaskConversation
                 if(!collect($attachments)->contains(fn($x)=>($x['key']??'')===$key))$attachments[]=$attachment;
                 $messages[]=$meta+['id'=>'MEDIA/'.Str::ulid(),'kind'=>'media','attachmentKey'=>$key,'mediaType'=>$file->mime,'name'=>$file->name,'size'=>(int)$file->size];
             }
+            TaskChatReceipts::track($t, $a, $messages, $first);
             CommandContext::run('chat',$id,fn()=>Records::change($a,['resource'=>'tasks','action'=>'update','id'=>$id,'version'=>$t->version,'data'=>['workChat'=>$messages,'attachments'=>$attachments]],$tx));
             return ['id'=>$id];
         });
@@ -98,6 +100,7 @@ final class TaskConversation
                 $m['revisions']=$revs;$m['text']=$text;$m['editedAt']=$at;$m['editedBy']=$a->name;$m['editedById']=(string)$a->id;
             }
             $m['revision']=(int)($m['revision']??0)+1;$messages[$index]=$m;
+            TaskChatReceipts::revise($t->id, $m);
             CommandContext::run('chat',$id,fn()=>Records::change($a,['resource'=>'tasks','action'=>'update','id'=>$id,'version'=>$t->version,'data'=>['workChat'=>$messages,'attachments'=>$attachments]],$tx));
             return ['id'=>$id];
         });
