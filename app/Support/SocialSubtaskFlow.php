@@ -91,7 +91,7 @@ final class SocialSubtaskFlow
         return $task;
     }
 
-    /** The manager already approved this exact assignment before it reached the publisher. */
+    /** Publishing actions require manager approval and the current publishing assignee. */
     private static function canReportPublication(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
@@ -488,7 +488,7 @@ final class SocialSubtaskFlow
             'production_approval' => self::manager($actor, $task['department']) ? ['finalize', 'revise'] : [],
             'approval' => self::manager($actor, self::MARKETING) ? ['return', 'approve']
                 : (self::inQueue($actor, $task) ? ['route'] : []),
-            'publishing' => self::canReportPublication($actor, $task) ? ['publish', 'publish_return'] : [],
+            'publishing' => self::canReportPublication($actor, $task) ? ['publish', 'publish_transfer', 'publish_return'] : [],
             'published' => $assigned && self::marketingAssignment($actor, $task)
                 && !empty($task['socialFlow']['publishedAt']) ? ['complete'] : [],
             default => [],
@@ -508,6 +508,10 @@ final class SocialSubtaskFlow
             + $task['socialFlow'];
         if (array_intersect(['return', 'distribute'], $actions)) $data = array_replace($data, self::marketingDirectory());
         if (in_array('approve', $actions, true)) $data['publishers'] = self::publishers();
+        if (in_array('publish_transfer', $actions, true)) {
+            $data['publishers'] = array_values(array_filter(self::publishers(),
+                fn (array $person) => $person['id'] !== (string) $actor->employee_id));
+        }
         if (array_intersect(['publish', 'complete'], $actions)) {
             $budget = CustomerPackages::publishingBudget($task);
             if ($budget) {
@@ -714,6 +718,14 @@ final class SocialSubtaskFlow
                 $flow['approvedBy'] = (string) $actor->id;
                 $flow['publisherId'] = $id;
                 $text = 'اعتمد مدير التسويق المهمة وأرسلها للنشر';
+                break;
+            case 'publish_transfer':
+                $department = self::PUBLISHING;
+                abort_unless($id !== (string) $actor->employee_id
+                    && in_array($id, array_column(self::publishers(), 'id'), true),
+                    422, 'اختر موظف نشر آخر متاحاً من القائمة.');
+                $flow['publisherId'] = $id;
+                $text = 'حوّل موظف النشر المهمة إلى زميل في قسم النشر';
                 break;
             case 'publish_return':
                 $id = self::requesterId($flow);
