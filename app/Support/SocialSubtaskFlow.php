@@ -283,28 +283,9 @@ final class SocialSubtaskFlow
         });
     }
 
-    /** Direct handoffs expose only eligible recipients, but never hide an execution department. */
-    private static function directProductionDirectory(): array
-    {
-        return Setting::readOnlySnapshot(function () {
-            $departments = array_diff(BusinessRules::departments(), [self::MARKETING, self::PUBLISHING]);
-            $directory = array_fill_keys($departments, []);
-            $accounts = User::with(['employee', 'role'])->where('active', true)->where('must_change', false)->get();
-            foreach ($accounts as $account) {
-                $person = $account->employee;
-                $department = $person?->data['department'] ?? '';
-                if (!$person || !array_key_exists($department, $directory)
-                    || !BusinessRules::taskEmployeeEligible($person, $department)
-                    || RecordAccess::taskDepartmentAccess($account, $department, 'details') === 'none') continue;
-                $directory[$department][$person->id] = self::person($person);
-            }
-            return array_map(fn ($people) => array_values($people), $directory);
-        });
-    }
-
     private static function selectedProductionNames(string $department, array $ids): array
     {
-        $names = array_column(self::directProductionDirectory()[$department] ?? [], 'name', 'id');
+        $names = array_column(self::productionEmployees($department), 'name', 'id');
         abort_if(!$ids || count($ids) > count($names) || array_diff($ids, array_keys($names)),
             422, 'اختر موظفاً أو أكثر من قائمة الموظفين المتاحين في القسم المحدد.');
         return array_map(fn (string $id) => $names[$id], $ids);
@@ -529,12 +510,17 @@ final class SocialSubtaskFlow
         }
         if (in_array('route', $actions, true)) {
             $data['departments'] = [];
-            foreach (self::directProductionDirectory() as $name => $employees) {
-                $data['departments'][] = ['name' => $name, 'employees' => $employees];
+            $managers = self::productionManagers();
+            $people = Employee::whereKey(array_values($managers))->get()->keyBy('id');
+            foreach (array_diff(BusinessRules::departments(), [self::MARKETING, self::PUBLISHING]) as $name) {
+                $manager = $people->get($managers[$name] ?? '');
+                $data['departments'][] = ['name' => $name, 'employees' => [],
+                    'manager' => $manager ? self::person($manager) : null];
             }
         }
         if (in_array('assign', $actions, true)) {
             $data['employees'] = array_values(self::productionEmployees($task['department']));
+            $data['canAssignTeam'] = true;
         }
         if (array_intersect($actions, ['assign', 'send_manager', 'send_requester', 'accept', 'revise', 'finalize'])) {
             $data['productionDepartment'] ??= $task['department'];
@@ -608,27 +594,29 @@ final class SocialSubtaskFlow
                 break;
             case 'route':
                 $department = $input['department'];
+                $id = self::productionManagers($department)[$department] ?? '';
+                abort_if($id === '', 422, 'لا يوجد مدير متاح لاستلام المهمة في القسم المحدد. راجع تعيين مدير القسم وحالة حسابه.');
+                $requester = self::requesterId($flow);
+                $flow = ['stage' => 'production_assignment', 'keyAccountId' => $requester, 'keyAccountIds' => [$requester],
+                    'productionDepartment' => $department];
+                $text = 'حُوّلت إلى مدير قسم '.$department.' لتوزيعها';
+                break;
+            case 'assign':
+                $department = $task['department'];
                 if (array_key_exists('employeeIds', $input)) {
                     $ids = $input['employeeIds'];
                     $recipients = implode('، ', self::selectedProductionNames($department, $ids));
                     $requester = self::requesterId($flow);
                     $id = $ids[0];
+                    // Keep the established return-to-requester behavior for a manager-selected team.
                     $flow = ['stage' => 'production', 'keyAccountId' => $requester, 'keyAccountIds' => [$requester],
-                        'productionDepartment' => $department, 'directProduction' => true, 'productionIds' => $ids];
+                        'productionDepartment' => $department, 'directProduction' => true, 'productionIds' => $ids,
+                        'assignedBy' => (string) $actor->id];
                     if (count($ids) > 1) $flow['pendingProductionIds'] = $ids;
                     else $flow['producerId'] = $id;
-                    $text = 'حُوّلت مباشرة إلى موظفي قسم '.$department.' للتنفيذ';
+                    $text = 'وزّع مدير قسم '.$department.' المهمة على المنفّذين';
                     break;
                 }
-                // Keep already-open older clients on their existing manager-assignment path.
-                $id = self::productionManagers($department)[$department] ?? '';
-                abort_if($id === '', 422, 'اختر قسماً له مدير متاح لاستلام المهمة.');
-                $flow['stage'] = 'production_assignment';
-                $flow['productionDepartment'] = $department;
-                $text = 'حُوّلت إلى مدير قسم '.$department.' لتوزيعها';
-                break;
-            case 'assign':
-                $department = $task['department'];
                 abort_unless(isset(self::productionEmployees($department, $id)[$id]),
                     422, 'اختر موظفاً متاحاً من قسم '.$department.'.');
                 $flow['stage'] = 'production';

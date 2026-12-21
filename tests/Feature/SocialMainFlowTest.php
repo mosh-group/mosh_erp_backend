@@ -799,7 +799,7 @@ final class SocialMainFlowTest extends TestCase
     }
 
     #[DataProvider('directTaskKinds')]
-    public function test_direct_team_returns_the_same_main_task_with_chat_and_files_before_manager_approval(bool $package): void
+    public function test_department_manager_assigns_a_team_that_returns_the_same_task_with_chat_and_files(bool $package): void
     {
         Storage::fake('local');
         $fields = [];
@@ -820,7 +820,15 @@ final class SocialMainFlowTest extends TestCase
             'text' => 'Approved brief', 'files' => [$key]])->assertOk();
         $original = $this->task()->data;
         $accounts = User::all()->map->getRawOriginal()->all();
-        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertOk();
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
+        $this->loginAs('DESIGNER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertNotFound();
+        $this->loginAs('DESIGN');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertOk();
         $this->assertStage('production', 'E-DESIGNER', 'التصميم');
         foreach (['DESIGNER', 'SECOND'] as $name) {
             $this->loginAs($name);
