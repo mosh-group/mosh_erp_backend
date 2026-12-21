@@ -701,6 +701,38 @@ final class SocialMainFlowTest extends TestCase
         $this->assertStage('publishing', 'E-FIRAS', self::PUBLISHING);
     }
 
+    public function test_package_worker_can_return_the_same_item_to_the_department_manager_without_publishing_approval(): void
+    {
+        $packageId = $this->postJson('/api/customer-packages', [
+            'name' => 'Manager review plan', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
+            'budget' => '50.00', 'currency' => 'AED', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $packageId, 'packageItemType' => 'post']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertOk();
+        $this->loginAs('OTHER');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->loginAs('DESIGN');
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertOk();
+        $this->loginAs('DESIGNER');
+        $this->command('send_manager')->assertOk();
+        $this->assertStage('production_review', 'E-DESIGN', 'التصميم');
+        $this->loginAs('DESIGN');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('key_account', 'E-OTHER');
+        $this->assertSame($packageId, $this->task()->data['customerPackageId']);
+        $this->assertSame(1, Task::where('data->customerPackageId', $packageId)->count());
+        $this->assertLegacyPublishingBlocked();
+        $this->loginAs('OTHER');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
+    }
+
     public function test_package_item_keeps_one_root_from_department_assignment_through_revisions_approval_and_billing(): void
     {
         $packageId = $this->postJson('/api/customer-packages', [

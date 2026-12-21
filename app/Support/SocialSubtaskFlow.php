@@ -446,8 +446,14 @@ final class SocialSubtaskFlow
     {
         $flow = $task['socialFlow'];
         if (!empty($flow['directProduction'])) {
-            if (!empty($flow['pendingProductionIds'])) return self::productionMember($actor, $task) ? ['deliver'] : [];
-            return $assigned && ($flow['producerId'] ?? '') === (string) $actor->employee_id ? ['send_requester'] : [];
+            $managerAction = self::manager($actor, $task['department']) ? [] : ['send_manager'];
+            if (!empty($flow['pendingProductionIds'])) {
+                if (!self::productionMember($actor, $task)) return [];
+                // Only the final contributor can hand the whole task to the department manager.
+                return count($flow['pendingProductionIds']) === 1 ? ['deliver', ...$managerAction] : ['deliver'];
+            }
+            return $assigned && ($flow['producerId'] ?? '') === (string) $actor->employee_id
+                ? ['send_requester', ...$managerAction] : [];
         }
         // Keep earlier shared assignments intact until the last contributor submits the work.
         if (!empty($flow['pendingProductionIds'])) {
@@ -626,7 +632,7 @@ final class SocialSubtaskFlow
                 break;
             case 'send_manager':
             case 'send_requester':
-                if (!empty($flow['directProduction'])) {
+                if ($command === 'send_requester' && !empty($flow['directProduction'])) {
                     $id = self::requesterId($flow);
                     $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
                     $text = 'أُنجز التنفيذ وأُعيدت المهمة إلى موظف التسويق صاحب الطلب';
