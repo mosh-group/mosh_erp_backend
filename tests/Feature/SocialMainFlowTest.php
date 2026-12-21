@@ -713,7 +713,7 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('OTHER');
         $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-EDITOR']])->assertUnprocessable();
         $this->assertStage('key_account', 'E-KEY');
-        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertUnprocessable();
+        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-DESIGNER']])->assertUnprocessable();
         $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertUnprocessable();
         $this->command('route', ['department' => 'التصميم'])->assertOk();
         $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
@@ -791,6 +791,60 @@ final class SocialMainFlowTest extends TestCase
         $this->getJson('/api/customer-packages/'.$packageId)->assertOk()->assertJsonCount(1, 'data.tasks')
             ->assertJsonPath('data.counts.post', ['created' => 1, 'done' => 1]);
         $this->assertDatabaseCount('invoices', 0);
+    }
+
+    public static function directTaskKinds(): array
+    {
+        return ['social service' => [false], 'package item' => [true]];
+    }
+
+    #[DataProvider('directTaskKinds')]
+    public function test_direct_team_returns_the_same_main_task_with_chat_and_files_before_manager_approval(bool $package): void
+    {
+        Storage::fake('local');
+        $fields = [];
+        if ($package) {
+            $packageId = $this->postJson('/api/customer-packages', [
+                'name' => 'Direct production', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
+                'budget' => '50.00', 'currency' => 'AED', 'requestId' => (string) Str::uuid(),
+            ])->assertCreated()->json('data.id');
+            $fields = ['customerPackageId' => $packageId, 'packageItemType' => 'post'];
+        }
+        $this->loginAs('MANAGER');
+        $this->createMain($fields);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $key = $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('artwork.txt', 'artwork'),
+            'kind' => 'task-chat'], ['Accept' => 'application/json'])->assertCreated()->json('data.key');
+        $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'requestId' => (string) Str::uuid(),
+            'text' => 'Approved brief', 'files' => [$key]])->assertOk();
+        $original = $this->task()->data;
+        $accounts = User::all()->map->getRawOriginal()->all();
+        $this->command('route', ['department' => 'التصميم', 'employeeIds' => ['E-DESIGNER', 'E-SECOND']])->assertOk();
+        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        foreach (['DESIGNER', 'SECOND'] as $name) {
+            $this->loginAs($name);
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
+            $this->getJson('/api/communication/counts')->assertOk()->assertJsonPath('data.assignedTasks.0.id', self::ID);
+            $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+            $this->getJson('/api/r34/chat?taskId='.self::ID)->assertOk()->assertJsonPath('data.task.attachments.0.key', $key);
+            $this->getJson('/api/files/'.$key)->assertOk();
+            $this->command('deliver')->assertOk();
+        }
+        $this->assertStage('key_account', 'E-KEY');
+        $this->assertSame(1, Task::count());
+        $this->assertSame($original['workChat'], $this->task()->data['workChat']);
+        $this->assertSame($original['attachments'], $this->task()->data['attachments']);
+        if ($package) $this->assertSame($packageId, $this->task()->data['customerPackageId']);
+        $this->loginAs('KEY');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
+        $this->getJson('/api/files/'.$key)->assertOk();
+        $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
+        $this->assertSame($accounts, User::all()->map->getRawOriginal()->all());
     }
 
     private function createLegacy(string $state): void
