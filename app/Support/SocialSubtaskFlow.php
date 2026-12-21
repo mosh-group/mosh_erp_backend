@@ -283,6 +283,33 @@ final class SocialSubtaskFlow
         });
     }
 
+    /** Direct handoffs expose only eligible recipients, but never hide an execution department. */
+    private static function directProductionDirectory(): array
+    {
+        return Setting::readOnlySnapshot(function () {
+            $departments = array_diff(BusinessRules::departments(), [self::MARKETING, self::PUBLISHING]);
+            $directory = array_fill_keys($departments, []);
+            $accounts = User::with(['employee', 'role'])->where('active', true)->where('must_change', false)->get();
+            foreach ($accounts as $account) {
+                $person = $account->employee;
+                $department = $person?->data['department'] ?? '';
+                if (!$person || !array_key_exists($department, $directory)
+                    || !BusinessRules::taskEmployeeEligible($person, $department)
+                    || RecordAccess::taskDepartmentAccess($account, $department, 'details') === 'none') continue;
+                $directory[$department][$person->id] = self::person($person);
+            }
+            return array_map(fn ($people) => array_values($people), $directory);
+        });
+    }
+
+    private static function selectedProductionNames(string $department, array $ids): array
+    {
+        $names = array_column(self::directProductionDirectory()[$department] ?? [], 'name', 'id');
+        abort_if(!$ids || count($ids) > count($names) || array_diff($ids, array_keys($names)),
+            422, 'اختر موظفاً أو أكثر من قائمة الموظفين المتاحين في القسم المحدد.');
+        return array_map(fn (string $id) => $names[$id], $ids);
+    }
+
     private static function requesterId(array $flow): string
     {
         $id = (string) ($flow['keyAccountId'] ?? '');
@@ -437,6 +464,10 @@ final class SocialSubtaskFlow
     private static function productionActions(User $actor, array $task, bool $assigned): array
     {
         $flow = $task['socialFlow'];
+        if (!empty($flow['directProduction'])) {
+            if (!empty($flow['pendingProductionIds'])) return self::productionMember($actor, $task) ? ['deliver'] : [];
+            return $assigned && ($flow['producerId'] ?? '') === (string) $actor->employee_id ? ['send_requester'] : [];
+        }
         // Keep earlier shared assignments intact until the last contributor submits the work.
         if (!empty($flow['pendingProductionIds'])) {
             if (!self::productionMember($actor, $task)) return [];
@@ -497,8 +528,10 @@ final class SocialSubtaskFlow
             }
         }
         if (in_array('route', $actions, true)) {
-            // Older tabs iterate employees before displaying the department manager option.
-            $data['departments'] = array_map(fn ($name) => ['name' => $name, 'employees' => []], array_keys(self::productionManagers()));
+            $data['departments'] = [];
+            foreach (self::directProductionDirectory() as $name => $employees) {
+                $data['departments'][] = ['name' => $name, 'employees' => $employees];
+            }
         }
         if (in_array('assign', $actions, true)) {
             $data['employees'] = array_values(self::productionEmployees($task['department']));
@@ -575,6 +608,19 @@ final class SocialSubtaskFlow
                 break;
             case 'route':
                 $department = $input['department'];
+                if (array_key_exists('employeeIds', $input)) {
+                    $ids = $input['employeeIds'];
+                    $recipients = implode('، ', self::selectedProductionNames($department, $ids));
+                    $requester = self::requesterId($flow);
+                    $id = $ids[0];
+                    $flow = ['stage' => 'production', 'keyAccountId' => $requester, 'keyAccountIds' => [$requester],
+                        'productionDepartment' => $department, 'directProduction' => true, 'productionIds' => $ids];
+                    if (count($ids) > 1) $flow['pendingProductionIds'] = $ids;
+                    else $flow['producerId'] = $id;
+                    $text = 'حُوّلت مباشرة إلى موظفي قسم '.$department.' للتنفيذ';
+                    break;
+                }
+                // Keep already-open older clients on their existing manager-assignment path.
                 $id = self::productionManagers($department)[$department] ?? '';
                 abort_if($id === '', 422, 'اختر قسماً له مدير متاح لاستلام المهمة.');
                 $flow['stage'] = 'production_assignment';
@@ -592,6 +638,12 @@ final class SocialSubtaskFlow
                 break;
             case 'send_manager':
             case 'send_requester':
+                if (!empty($flow['directProduction'])) {
+                    $id = self::requesterId($flow);
+                    $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
+                    $text = 'أُنجز التنفيذ وأُعيدت المهمة إلى موظف التسويق صاحب الطلب';
+                    break;
+                }
                 if ($flow['stage'] === 'production') {
                     // Adopt the owner of an in-flight assignment created before manager distribution.
                     $flow['producerId'] = (string) $actor->employee_id;
@@ -634,9 +686,15 @@ final class SocialSubtaskFlow
             case 'deliver':
                 $department = $task['department'];
                 $flow['pendingProductionIds'] = array_values(array_diff($flow['pendingProductionIds'], [(string) $actor->employee_id]));
-                $id = $flow['pendingProductionIds'][0];
                 $text = 'سلّم '.$actor->employee->data['name'].' حصته في قسم '.$department;
                 $recipients = 'المتبقي '.count($flow['pendingProductionIds']);
+                if (!$flow['pendingProductionIds'] && !empty($flow['directProduction'])) {
+                    $id = self::requesterId($flow);
+                    $department = self::MARKETING;
+                    $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
+                    $text .= '؛ اكتمل عمل جميع المنفّذين وأُعيدت المهمة إلى موظف التسويق صاحب الطلب';
+                    unset($recipients);
+                } else $id = $flow['pendingProductionIds'][0];
                 break;
             case 'return':
                 $ids = $input['employeeIds'] ?? ($id === '' ? [] : [$id]);
