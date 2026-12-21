@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use Illuminate\Http\Request;
-use App\Services\R34\{Hierarchy,Approvals,TaskConversation,Cancellation,Deadline};
+use App\Services\R34\{Hierarchy,Approvals,TaskChatReceipts,TaskConversation,Cancellation,Deadline};
 use App\Support\RecordAccess;
 final class R34WorkflowController extends Controller
 {
@@ -14,6 +14,33 @@ final class R34WorkflowController extends Controller
     public function damageExecute(Request $r,string $id){return $this->ok(Approvals::executeDamage($r->user(),$id,$r->all()));}
     public function send(Request $r){$v=$r->validate(['taskId'=>'required|string|max:190']);return $this->ok(TaskConversation::send($r->user(),$v['taskId'],$r->all()));}
     public function change(Request $r){$v=$r->validate(['taskId'=>'required|string|max:190']);return $this->ok(TaskConversation::change($r->user(),$v['taskId'],$r->all()));}
+    public function receipts(Request $request)
+    {
+        $rules = ['taskId' => 'required|string|max:190'];
+        if ($request->isMethod('POST')) {
+            foreach (['delivered', 'read'] as $field) {
+                $rules[$field] = 'sometimes|array|max:200';
+                $rules[$field.'.*.id'] = 'required|string|max:250';
+                $rules[$field.'.*.revision'] = 'required|integer|min:0';
+            }
+        }
+        $data = $request->validate($rules);
+        $result = TaskChatReceipts::sync($request->user(), $data['taskId'], $data['delivered'] ?? [], $data['read'] ?? []);
+        return $this->ok($result)->header('Cache-Control', 'private, no-store');
+    }
+
+    public function deliveries(Request $request)
+    {
+        $data = $request->validate([
+            'messages' => 'required|array|max:200',
+            'messages.*.taskId' => 'required|string|max:190',
+            'messages.*.id' => 'required|string|max:250',
+            'messages.*.revision' => 'required|integer|min:0',
+        ]);
+        TaskChatReceipts::deliver($request->user(), $data['messages']);
+        return $this->ok([]);
+    }
+
     public function chat(Request $request)
     {
         $validated = $request->validate(['taskId' => 'required|string|max:190']);

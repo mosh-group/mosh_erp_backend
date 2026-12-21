@@ -38,7 +38,7 @@ final class TaskPolicy
                 abort_unless(is_array($m)&&is_string($m['id']??null)&&trim($m['id'])!=='',422,'معرّف الرسالة مفقود.');
                 $mid=$m['id'];abort_if(isset($seen[$mid]),422,'رسالة مكررة.');$seen[$mid]=true;
                 if (isset($known[$mid])) {$out[]=$known[$mid];continue;}
-                foreach (['deletedAt','deletedBy','deletedById','deletionReason','editedAt','editedBy','editedById','revisions','revision'] as $k) unset($m[$k]);
+                foreach (['deletedAt','deletedBy','deletedById','deletionReason','editedAt','editedBy','editedById','revisions','revision','receiptTracked'] as $k) unset($m[$k]);
                 $m['byId']=(string)$actor->id;$m['by']=$actor->name;$m['time']=now()->toIso8601String();$m['createdAt']=$m['time'];
                 $out[]=$m;
             }
