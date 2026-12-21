@@ -304,7 +304,7 @@ final class SocialMainFlowTest extends TestCase
         $this->travel(3)->seconds();
         $this->patchTask(['employeeState' => 'submitted'])->assertConflict();
         $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.currency', 'AED')
-            ->assertJsonPath('data.actions', ['publish', 'publish_return']);
+            ->assertJsonPath('data.actions', ['publish', 'publish_transfer', 'publish_return']);
         $this->command('publish', ['spentAmount' => '12.5'])->assertOk();
         $this->assertStage('published', 'E-NEW');
         $this->loginAs('NEW');
@@ -323,6 +323,146 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame('reel', $published['packageItemType']);
         $this->assertSame($original['workChat'], $published['workChat']);
         $this->assertSame($original['attachments'], $published['attachments']);
+    }
+
+    #[DataProvider('rosters')]
+    public function test_publishers_can_transfer_the_same_approved_task_back_and_forth_before_publication(bool $former): void
+    {
+        Storage::fake('local');
+        if ($former) $this->useFormerDepartment();
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'Publishing transfer', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
+            'budget' => '150', 'currency' => 'USD', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'post']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $key = $this->post('/api/files', ['file' => UploadedFile::fake()->createWithContent('approved-post.txt', 'Approved content'),
+            'kind' => 'task-chat'], ['Accept' => 'application/json'])->assertCreated()->json('data.key');
+        $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'requestId' => (string) Str::uuid(),
+            'text' => 'Approved post brief', 'files' => [$key]])->assertOk();
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $approved = $this->task()->data;
+
+        foreach ([['FIRAS', 'SHARIF'], ['SHARIF', 'FIRAS']] as [$sender, $receiver]) {
+            $this->loginAs($sender);
+            $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.publishers.0.id', 'E-'.$receiver)
+                ->assertJsonCount(1, 'data.publishers')->assertJsonPath('data.packageBudget.remainingAmount', '150.00');
+            $this->patchTask(['employeeState' => 'received'])->assertOk();
+            $this->patchTask(['employeeState' => 'working'])->assertOk();
+            $this->travel(3)->seconds();
+            $input = ['employeeId' => 'E-'.$receiver, 'note' => 'Please publish the approved content',
+                'version' => $this->task()->version, 'requestId' => (string) Str::uuid()];
+            $this->command('publish_transfer', $input)->assertOk();
+            $version = $this->task()->version;
+            $this->command('publish_transfer', $input)->assertOk(); // A retry never moves it a second time.
+            $this->assertSame($version, $this->task()->version);
+            $this->assertStage('publishing', 'E-'.$receiver, self::PUBLISHING);
+            $data = $this->task()->data;
+            $this->assertSame('new', $data['employeeState']);
+            $this->assertSame('E-'.$receiver, $data['socialFlow']['publisherId']);
+            foreach (['approvedBy', 'approvedAt', 'keyAccountId', 'keyAccountIds'] as $field) {
+                $this->assertSame($approved['socialFlow'][$field], $data['socialFlow'][$field]);
+            }
+            foreach (['title', 'description', 'customer', 'customerId', 'customerPackageId', 'packageItemType', 'workChat', 'attachments'] as $field) {
+                $this->assertSame($approved[$field] ?? null, $data[$field] ?? null, $field);
+            }
+            $this->assertArrayNotHasKey('publishedAt', $data['socialFlow']);
+            $this->assertArrayNotHasKey('spentAmount', $data['socialFlow']);
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+            $this->command('publish', ['spentAmount' => '0'])->assertNotFound();
+            $this->command('publish_transfer', ['employeeId' => 'E-'.$sender])->assertNotFound();
+
+            $this->loginAs($receiver);
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+            $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+            $this->getJson('/api/r34/chat?taskId='.self::ID)->assertOk()
+                ->assertJsonPath('data.task.workChat.0.text', 'Approved post brief');
+            $this->getJson('/api/files/'.$key)->assertOk()->assertJsonPath('data.name', 'approved-post.txt');
+            $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['publish', 'publish_transfer', 'publish_return'])
+                ->assertJsonPath('data.packageBudget.remainingAmount', '150.00');
+            $this->command('publish_transfer', ['employeeId' => 'E-'.$sender, 'version' => $input['version']])->assertConflict();
+        }
+        $this->command('publish', ['spentAmount' => '12.5'])->assertOk();
+        $this->assertStage('published', 'E-KEY');
+        $this->loginAs('KEY');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.publisherName', 'FIRAS')
+            ->assertJsonPath('data.spentAmount', '12.50')->assertJsonPath('data.packageBudget.remainingAmount', '137.50');
+        $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertForbidden();
+        $this->command('complete')->assertOk();
+        $this->assertDatabaseCount('tasks', 1);
+        $this->assertSame('completed', $this->task()->data['status']);
+    }
+
+    public function test_publication_transfer_rejects_multiple_invalid_self_and_unapproved_recipients_without_changes(): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('publish_transfer', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('publish_transfer', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('SHARIF');
+        $this->command('publish_transfer', ['employeeId' => 'E-FIRAS'])->assertNotFound();
+        $this->loginAs('FIRAS');
+        $before = $this->task()->getRawOriginal();
+        foreach ([[], ['employeeId' => ''], ['employeeId' => null], ['employeeId' => 'E-FIRAS'],
+            ['employeeId' => 'E-KEY'], ['employeeId' => 'E-DESIGNER'], ['employeeId' => 'missing'],
+            ['employeeIds' => ['E-SHARIF']], ['employeeId' => ['E-SHARIF']],
+            ['employeeId' => 'E-SHARIF', 'employeeIds' => ['E-SHARIF']],
+            ['employeeId' => 'E-SHARIF', 'department' => 'التصميم'],
+            ['employeeId' => 'E-SHARIF', 'spentAmount' => '12'],
+            ['employeeId' => 'E-SHARIF', 'currency' => 'USD']] as $input) {
+            $this->command('publish_transfer', $input)->assertUnprocessable();
+            $this->assertSame($before, $this->task()->getRawOriginal());
+        }
+        foreach (['approvedAt', 'approvedBy'] as $field) {
+            $data = $this->task()->data;
+            $saved = $data;
+            unset($data['socialFlow'][$field]);
+            $this->task()->update(['data' => $data]);
+            $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', []);
+            $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertForbidden();
+            $this->task()->update(['data' => $saved]);
+        }
+    }
+
+    public static function unavailablePublishers(): array
+    {
+        return array_map(fn ($value) => [$value], ['disabled', 'password_change', 'archived', 'other_department', 'no_access']);
+    }
+
+    #[DataProvider('unavailablePublishers')]
+    public function test_publication_transfer_rechecks_the_recipient_after_the_dialog_was_opened(string $reason): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.publishers.0.id', 'E-SHARIF');
+        $receiver = User::findOrFail('U-SHARIF');
+        $employee = $receiver->employee;
+        match ($reason) {
+            'disabled' => $receiver->update(['active' => false]),
+            'password_change' => $receiver->update(['must_change' => true]),
+            'archived' => $employee->update(['data' => ['archivedAt' => now()->toIso8601String()] + $employee->data]),
+            'other_department' => $employee->update(['department' => 'التصميم', 'data' => ['department' => 'التصميم'] + $employee->data]),
+            'no_access' => $receiver->update(['data' => array_replace_recursive($receiver->data, ['moduleOverrides' => ['social' => ['details' => false]]])]),
+        };
+        $before = $this->task()->getRawOriginal();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.publishers', []);
+        $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertUnprocessable();
+        $this->assertSame($before, $this->task()->getRawOriginal());
     }
 
     public function test_publication_and_owner_confirmation_are_distinct_and_debit_the_package_exactly_once(): void
@@ -423,6 +563,8 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('MANAGER');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
         $this->loginAs('FIRAS');
+        $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $this->loginAs('SHARIF');
         $this->command('publish_return', ['note' => '  '])->assertUnprocessable();
         $this->command('publish_return', ['note' => 'القياس', 'spentAmount' => '70'])->assertUnprocessable();
         $this->command('publish_return', ['note' => 'القياس غير مناسب'])->assertOk();

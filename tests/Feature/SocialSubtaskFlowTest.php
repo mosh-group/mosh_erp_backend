@@ -306,9 +306,15 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
         $this->signIn('FIRAS');
         $this->assertInbox(true);
-        $this->detail()->assertOk()->assertJsonPath('data.actions', ['publish', 'publish_return']);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['publish', 'publish_transfer', 'publish_return']);
         $this->command('return', ['employeeId' => 'E-KEY'])->assertForbidden();
-        $this->finishPublication('FIRAS', true);
+        $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $this->assertInbox(false);
+        $this->assertStage('publishing', self::PUBLISHING, 'E-SHARIF');
+        $this->signIn('SHARIF');
+        $this->assertInbox(true);
+        $this->detail()->assertOk()->assertJsonPath('data.publishers.0.id', 'E-FIRAS');
+        $this->finishPublication('SHARIF', true);
     }
 
     public function test_manager_can_replace_marketing_selection_only_while_unclaimed(): void
