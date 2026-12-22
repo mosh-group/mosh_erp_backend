@@ -1018,6 +1018,40 @@ final class SocialMainFlowTest extends TestCase
         $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
     }
 
+    public function test_rerouting_to_marketing_goes_to_its_manager_before_distribution_or_return(): void
+    {
+        $this->loginAs('MANAGER');
+        $this->createMain();
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->loginAs('DESIGN');
+        $this->command('reroute', ['department' => self::MARKETING, 'note' => 'أعيدوا توزيع المهمة'])->assertOk();
+        $this->assertStage('distribution', 'E-MANAGER');
+        $this->loginAs('MANAGER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['distribute', 'return_for_info', 'reroute'])
+            ->assertJsonPath('data.senderId', 'E-DESIGN')->assertJsonPath('data.senderDepartment', 'التصميم')
+            ->assertJsonPath('data.senderName', 'DESIGN')->assertJsonPath('data.keyAccountId', 'E-KEY');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('reroute', ['department' => self::PUBLISHING])->assertUnprocessable();
+        $this->command('return_for_info')->assertUnprocessable();
+        $this->command('return_for_info', ['note' => 'حدّدوا الملف المطلوب'])->assertOk();
+        $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
+        $this->loginAs('DESIGN');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.returnedForInfo', true)
+            ->assertJsonPath('data.handoffNote', 'حدّدوا الملف المطلوب');
+        $this->command('reroute', ['department' => self::MARKETING])->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds' => ['E-OTHER']])->assertOk();
+        $this->assertStage('key_account', 'E-OTHER');
+        $this->loginAs('OTHER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route', 'review'])
+            ->assertJsonMissingPath('data.returnedForInfo');
+        $this->command('review')->assertOk();
+        $this->assertStage('approval', 'E-MANAGER');
+        $this->assertDatabaseCount('tasks', 1);
+    }
+
     public function test_package_item_keeps_one_root_from_department_assignment_through_revisions_approval_and_billing(): void
     {
         $packageId = $this->postJson('/api/customer-packages', [
@@ -1138,6 +1172,17 @@ final class SocialMainFlowTest extends TestCase
         $original = $this->task()->data;
         $accounts = User::all()->map->getRawOriginal()->all();
         $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->loginAs('DESIGN');
+        $this->command('return_for_info', ['note' => 'يرجى تحديد المقاس'])->assertOk();
+        $this->assertStage('key_account', 'E-KEY');
+        $this->loginAs('KEY');
+        $this->getJson('/api/files/'.$key)->assertOk();
+        $corrected = $this->task()->data;
+        $this->assertSame($original['attachments'], $corrected['attachments']);
+        $this->assertSame($original['workChat'], array_slice($corrected['workChat'], 0, -1));
+        $this->assertSame('يرجى تحديد المقاس', $corrected['workChat'][array_key_last($corrected['workChat'])]['text']);
+        if ($package) $this->assertSame($packageId, $corrected['customerPackageId']);
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
         $this->assertStage('production_assignment', 'E-DESIGN', 'التصميم');
         $this->loginAs('DESIGNER');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
@@ -1158,7 +1203,7 @@ final class SocialMainFlowTest extends TestCase
         }
         $this->assertStage('key_account', 'E-KEY');
         $this->assertSame(1, Task::count());
-        $this->assertSame($original['workChat'], $this->task()->data['workChat']);
+        $this->assertSame($corrected['workChat'], $this->task()->data['workChat']);
         $this->assertSame($original['attachments'], $this->task()->data['attachments']);
         if ($package) $this->assertSame($packageId, $this->task()->data['customerPackageId']);
         $this->loginAs('KEY');

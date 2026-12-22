@@ -5,6 +5,7 @@ namespace App\Support;
 use App\Models\{Employee, Setting, Task, User};
 use App\Services\R34\CommandContext;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 
 /** Keep the same task and conversation from intake through publishing. */
 final class SocialSubtaskFlow
@@ -252,11 +253,18 @@ final class SocialSubtaskFlow
         return array_intersect(BusinessRules::departments(), [$account->employee->data['department'] ?? '', ...$managed]);
     }
 
-    /** Marketing selects a department, never an individual. Resolve the current HR manager again at each handoff. */
-    private static function productionManagers(?string $target = null): array
+    private static function routingDepartments(?string $from): array
     {
-        return Setting::readOnlySnapshot(function () use ($target) {
-            $departments = array_diff(BusinessRules::departments(), [self::MARKETING, self::PUBLISHING]);
+        // A redirect can go to Marketing for redistribution, never directly to publishing.
+        $exclude = $from === null ? [self::MARKETING] : [$from, 'المهمات', 'الخدمات الإدارية'];
+        return array_diff(BusinessRules::departments(), [self::PUBLISHING, ...$exclude]);
+    }
+
+    /** Resolve the current HR manager again at each handoff. */
+    private static function productionManagers(?string $target = null, ?string $from = null): array
+    {
+        return Setting::readOnlySnapshot(function () use ($target, $from) {
+            $departments = self::routingDepartments($from);
             if ($target !== null) $departments = array_intersect($departments, [$target]);
             $ids = array_intersect_key(DepartmentManagers::effective(), array_flip($departments));
             $accounts = User::with(['employee', 'role'])->whereIn('employee_id', array_values($ids))
@@ -463,6 +471,21 @@ final class SocialSubtaskFlow
         $task['socialFlow'] = ['stage' => 'key_account', 'keyAccountId' => $ids[0], 'keyAccountIds' => $ids];
     }
 
+    /** Applies only before distribution, including older unassigned production queues. */
+    private static function assignmentActions(User $actor, array $task): array
+    {
+        if (!self::manager($actor, $task['department'])) return [];
+        $flow = $task['socialFlow'];
+        $marketing = $flow['stage'] === 'distribution';
+        $actions = [$marketing ? 'distribute' : 'assign'];
+        if (empty($flow['keyAccountId']) || ($marketing && empty($flow['senderId']))
+            || !empty($flow['producerId']) || !empty($flow['pendingProductionIds']) || !empty($flow['directProduction'])
+            || ($flow['productionDepartment'] ?? $task['department']) !== $task['department']) return $actions;
+        if (($flow['senderId'] ?? $flow['keyAccountId']) !== (string) $actor->employee_id) $actions[] = 'return_for_info';
+        $actions[] = 'reroute';
+        return $actions;
+    }
+
     private static function productionActions(User $actor, array $task, bool $assigned): array
     {
         $flow = $task['socialFlow'];
@@ -481,7 +504,7 @@ final class SocialSubtaskFlow
             if (!self::productionMember($actor, $task)) return [];
             if (count($flow['pendingProductionIds']) > 1) return ['deliver'];
         } elseif (empty($task['assigneeId'])) {
-            return self::manager($actor, $task['department']) ? ['assign'] : [];
+            return self::assignmentActions($actor, $task);
         } elseif (!$assigned || ($flow['producerId'] ?? $task['assigneeId']) !== (string) $actor->employee_id) {
             return [];
         }
@@ -499,7 +522,7 @@ final class SocialSubtaskFlow
         $actions = match ($task['socialFlow']['stage']) {
             'key_account' => self::inQueue($actor, $task) ? ['claim', 'route', 'review']
                 : ($assigned && self::canReceiveSocialTasks($actor) ? ['route', 'review'] : []),
-            'production_assignment' => self::manager($actor, $task['department']) ? ['assign'] : [],
+            'production_assignment' => self::assignmentActions($actor, $task),
             'production' => self::productionActions($actor, $task, $assigned),
             'production_review' => self::manager($actor, $task['department'])
                 ? ['send_requester', !empty($task['socialFlow']['directProduction']) ? 'assign' : 'revise'] : [],
@@ -514,7 +537,9 @@ final class SocialSubtaskFlow
                 && !empty($task['socialFlow']['publishedAt']) ? ['complete'] : [],
             default => [],
         };
-        if (in_array($task['socialFlow']['stage'], ['distribution', 'key_account'], true)
+        if ($task['socialFlow']['stage'] === 'distribution' && $task['department'] === self::MARKETING
+            && ($task['employeeState'] ?? '') === 'new') return self::assignmentActions($actor, $task);
+        if ($task['socialFlow']['stage'] === 'key_account'
             && ($task['employeeState'] ?? '') === 'new' && self::manager($actor, self::MARKETING)) {
             $actions[] = 'distribute';
         }
@@ -544,12 +569,14 @@ final class SocialSubtaskFlow
                 $data['currency'] = $budget['currency'];
             }
         }
-        if (in_array('route', $actions, true)) {
+        if (array_intersect(['route', 'reroute'], $actions)) {
+            $from = in_array('reroute', $actions, true) ? $task['department'] : null;
             $data['departments'] = [];
-            $managers = self::productionManagers();
+            $managers = self::productionManagers(from: $from);
             $people = Employee::whereKey(array_values($managers))->get()->keyBy('id');
-            foreach (array_diff(BusinessRules::departments(), [self::MARKETING, self::PUBLISHING]) as $name) {
+            foreach (self::routingDepartments($from) as $name) {
                 $manager = $people->get($managers[$name] ?? '');
+                if ($from !== null && !$manager) continue;
                 $data['departments'][] = ['name' => $name, 'employees' => [],
                     'manager' => $manager ? self::person($manager) : null];
             }
@@ -558,12 +585,14 @@ final class SocialSubtaskFlow
             $data['employees'] = array_values(self::productionEmployees($task['department']));
             $data['canAssignTeam'] = true;
         }
-        if (array_intersect($actions, ['assign', 'send_manager', 'send_requester', 'accept', 'revise', 'finalize'])) {
-            $data['productionDepartment'] ??= $task['department'];
+        if (array_intersect($actions, ['assign', 'reroute', 'send_manager', 'send_requester', 'accept', 'revise', 'finalize'])) {
+            if ($data['stage'] !== 'distribution') $data['productionDepartment'] ??= $task['department'];
             $requester = $data['keyAccountId'] ?? '';
+            $sender = $data['senderId'] ?? $requester;
             $producer = $data['producerId'] ?? ($data['stage'] === 'production' ? $task['assigneeId'] ?? '' : '');
-            $names = Employee::whereKey([$requester, $producer])->get(['id', 'data'])->pluck('data.name', 'id');
+            $names = Employee::whereKey([$requester, $producer, $sender])->get(['id', 'data'])->pluck('data.name', 'id');
             $data['requesterName'] = $names->get($requester, '');
+            if (in_array('return_for_info', $actions, true)) $data['senderName'] = $names->get($sender, '');
             $data['producerName'] = $names->get($producer, '');
         }
         return $data;
@@ -637,6 +666,35 @@ final class SocialSubtaskFlow
                     'productionDepartment' => $department];
                 $text = 'حُوّلت إلى مدير قسم '.$department.' لتوزيعها';
                 break;
+            case 'return_for_info':
+            case 'reroute':
+                $return = $command === 'return_for_info';
+                // The first sender is the requester. Later manager-to-manager hops must
+                // not replace the original requester who will review the finished work.
+                if ($return && empty($flow['senderId'])) {
+                    $id = self::requesterId($flow);
+                    $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
+                } else {
+                    $department = $return ? $flow['senderDepartment'] : $input['department'];
+                    if ($return) {
+                        $id = self::productionManagerId($department);
+                        abort_unless($id === $flow['senderId'], 409,
+                            'تغيّر مدير القسم المرسل. اختر تحويل المهمة لقسمه لتصل إلى المدير الحالي.');
+                    } else {
+                        $id = self::productionManagers($department, $task['department'])[$department] ?? '';
+                        abort_if($id === '', 422, 'اختر قسماً آخر له مدير متاح للتوزيع.');
+                    }
+                    $flow = [
+                        'stage' => $department === self::MARKETING ? 'distribution' : 'production_assignment',
+                        'keyAccountId' => $flow['keyAccountId'], 'keyAccountIds' => [$flow['keyAccountId']],
+                        'senderId' => (string) $actor->employee_id, 'senderDepartment' => $task['department'],
+                    ];
+                    if ($department !== self::MARKETING) $flow['productionDepartment'] = $department;
+                }
+                if ($return) $flow['returnedForInfo'] = true;
+                $text = $return ? 'أعاد مدير قسم '.$task['department'].' المهمة للمرسل لاستكمال المعلومات قبل التوزيع'
+                    : 'حوّل مدير قسم '.$task['department'].' المهمة لمدير قسم '.$department.' للتوزيع';
+                break;
             case 'assign':
                 $department = $task['department'];
                 $reassigning = $flow['stage'] === 'production_review' && !empty($flow['directProduction']);
@@ -657,6 +715,7 @@ final class SocialSubtaskFlow
                 }
                 abort_unless(isset(self::productionEmployees($department, $id)[$id]),
                     422, 'اختر موظفاً متاحاً من قسم '.$department.'.');
+                unset($flow['senderId'], $flow['senderDepartment'], $flow['returnedForInfo']);
                 $flow['stage'] = 'production';
                 $flow['productionDepartment'] = $department;
                 $flow['producerId'] = $id;
@@ -731,6 +790,7 @@ final class SocialSubtaskFlow
                 break;
             case 'review':
                 $id = (string) self::marketingManager()->id;
+                unset($flow['returnedForInfo']);
                 $flow['stage'] = 'approval';
                 $text = 'أُرسلت إلى مدير التسويق لاعتماد النشر';
                 break;
@@ -796,12 +856,21 @@ final class SocialSubtaskFlow
             $text = 'سُحب طلب المراجعة السابق و'.$text;
         }
         $history = $text.' — '.($recipients ?? ($name ?: 'مدير القسم')).($note !== '' ? "\n".$note : '');
-        return [
+        $patch = [
             'department' => $department, 'assigneeId' => $id, 'assignee' => $name,
             'assignmentMode' => $id === '' ? 'manager' : 'direct',
             'employeeState' => $command === 'claim' ? 'received' : 'new',
             'returnedForRevision' => false, 'reviewManager' => '', 'socialFlow' => $flow,
             'history' => [...($task['history'] ?? []), ['text' => $history]],
         ];
+        if (in_array($command, ['return_for_info', 'reroute'], true) && $note !== '') {
+            $chat = $task['workChat'] ?? [];
+            $last = end($chat);
+            if (($last['byId'] ?? '') !== (string) $actor->id || !empty($last['deletedAt'])
+                || !empty($last['system']) || trim((string) ($last['text'] ?? '')) !== $note) {
+                $patch['workChat'] = [...$chat, ['id' => 'MSG/'.Str::ulid(), 'kind' => 'text', 'text' => $note]];
+            }
+        }
+        return $patch;
     }
 }

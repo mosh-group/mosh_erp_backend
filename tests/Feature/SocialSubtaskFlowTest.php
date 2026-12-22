@@ -18,6 +18,7 @@ final class SocialSubtaskFlowTest extends TestCase
     private const ID = 'TASK/REEL';
     private const MARKETING = 'التسويق';
     private const PUBLISHING = 'النشر';
+    private const MANAGER_ACTIONS = ['assign', 'return_for_info', 'reroute'];
 
     protected function beforeRefreshingDatabase(): void
     {
@@ -144,7 +145,7 @@ final class SocialSubtaskFlowTest extends TestCase
     {
         $this->assertStage('production_assignment', $department, 'E-'.$manager);
         $this->signIn($manager);
-        $this->detail()->assertOk()->assertJsonPath('data.actions', ['assign']);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', self::MANAGER_ACTIONS);
         $this->command('assign', ['employeeId' => 'E-'.$worker])->assertOk();
         $this->assertStage('production', $department, 'E-'.$worker);
         $this->signIn($worker);
@@ -434,6 +435,180 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->finishPublication('SHARIF', false);
     }
 
+    public function test_information_requests_return_to_the_actual_sender_and_preserve_each_round_once(): void
+    {
+        $this->createTask(['socialKeyAccountIds' => ['E-KEY', 'E-OTHER']])->assertCreated();
+        $this->signIn('OTHER');
+        foreach ([
+            ['التصميم', 'WALID', 'ما هي أبعاد التصميم؟'],
+            ['المونتاج', 'EDITING', 'أرسل ملف الصوت'],
+        ] as $round => [$department, $manager, $note]) {
+            $this->command('route', ['department' => $department])->assertOk();
+            $this->assertStage('production_assignment', $department, 'E-'.$manager);
+            $this->signIn($manager);
+            $this->detail()->assertOk()->assertJsonPath('data.requesterName', 'OTHER')
+                ->assertJsonMissingPath('data.returnedForInfo')->assertJsonMissingPath('data.handoffNote');
+            if ($round === 1) {
+                // A reason just posted in chat must not appear twice.
+                $this->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'text' => $note,
+                    'requestId' => (string) Str::uuid()])->assertOk();
+            }
+            $before = $this->task();
+            $request = ['requestId' => (string) Str::uuid(), 'version' => $before->version, 'note' => $note];
+            $this->command('return_for_info', $request)->assertOk()->assertJsonPath('data.id', self::ID);
+            $this->command('return_for_info', $request)->assertOk();
+            $this->assertStage('key_account', self::MARKETING, 'E-OTHER');
+            $returned = $this->task();
+            $this->assertSame($before->version + 1, $returned->version);
+            $this->assertSame('CLIENT', $returned->customer_id);
+            $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
+            $flow = $returned->data['socialFlow'];
+            $this->assertSame('E-OTHER', $flow['keyAccountId']);
+            $this->assertSame(['E-OTHER'], $flow['keyAccountIds']);
+            $this->assertTrue($flow['returnedForInfo']);
+            $this->assertSame($note, $flow['handoffNote']);
+            $this->assertArrayNotHasKey('producerId', $flow);
+            $chat = $returned->data['workChat'];
+            $this->assertSame($before->data['workChat'], array_slice($chat, 0, count($before->data['workChat'])));
+            $this->assertCount(1, array_keys(array_column($chat, 'text'), $note, true));
+            $this->assertSame('U-'.$manager, $chat[array_key_last($chat)]['byId']);
+            $history = $returned->data['history'];
+            $this->assertCount(count($before->data['history']) + 1, $history);
+            $this->assertStringContainsString($note, $history[array_key_last($history)]['text']);
+
+            $this->signIn('KEY');
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonMissing(['id' => self::ID]);
+            $this->signIn('OTHER');
+            $this->detail()->assertOk()->assertJsonPath('data.actions', ['route', 'review'])
+                ->assertJsonPath('data.returnedForInfo', true)->assertJsonPath('data.handoffNote', $note);
+            $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
+            $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment([
+                'taskId' => self::ID, 'title' => 'مهمة معادة للمتابعة: Reel 1', 'body' => 'سبب الإرجاع: '.$note,
+            ]);
+        }
+        $this->command('route', ['department' => 'التصوير'])->assertOk();
+        $this->assignWorker('التصوير', 'PHOTO', 'PHOTOGRAPHER');
+        $this->completeProduction('التصوير', 'PHOTO', 'OTHER');
+    }
+
+    public function test_return_for_info_requires_a_reason_and_the_current_manager_before_assignment(): void
+    {
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $before = $this->task()->getRawOriginal();
+        $reason = ['note' => 'المقاس مطلوب'];
+        foreach (['KEY', 'MARKETING', 'PHOTO', 'DESIGNER'] as $name) {
+            $this->signIn($name);
+            $this->assertContains($this->command('return_for_info', $reason)->status(), [403, 404], $name);
+            $this->assertContains($this->command('reroute', ['department' => 'المونتاج'])->status(), [403, 404], $name);
+        }
+        $this->signIn('WALID');
+        foreach ([[], ['department' => self::PUBLISHING], ['department' => 'التصميم'], ['department' => 'unknown'],
+            ['department' => 'المونتاج', 'employeeId' => 'E-EDITOR'],
+            ['department' => 'المونتاج', 'employeeIds' => ['E-EDITOR']]] as $fields) {
+            $this->command('reroute', $fields)->assertUnprocessable();
+        }
+        foreach ([[], ['note' => '  '], ['note' => "\u{200B}"], ['note' => str_repeat('a', 1001)],
+            $reason + ['employeeId' => 'E-OTHER'], $reason + ['employeeIds' => ['E-OTHER']],
+            $reason + ['department' => 'المونتاج']] as $fields) {
+            $this->command('return_for_info', $fields)->assertUnprocessable();
+        }
+        $this->command('return_for_info', $reason + ['version' => 1])->assertConflict();
+        User::whereKey('U-KEY')->update(['active' => false]);
+        $this->command('return_for_info', $reason)->assertConflict();
+        User::whereKey('U-KEY')->update(['active' => true]);
+        $this->assertSame($before, $this->task()->getRawOriginal());
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertOk();
+        $this->command('return_for_info', $reason)->assertForbidden();
+        $this->command('reroute', ['department' => 'المونتاج'])->assertForbidden();
+        $this->signIn('DESIGNER');
+        $this->command('return_for_info', $reason)->assertForbidden();
+        $this->command('send_manager')->assertOk();
+        $this->signIn('WALID');
+        $this->command('return_for_info', $reason)->assertForbidden();
+        $this->command('reroute', ['department' => 'المونتاج'])->assertForbidden();
+        $this->assertStage('production_review', 'التصميم', 'E-WALID');
+    }
+
+    public function test_rerouting_keeps_the_original_requester_and_returns_questions_to_the_last_sender(): void
+    {
+        $this->createTask(['socialKeyAccountIds' => ['E-KEY', 'E-OTHER']])->assertCreated();
+        $this->signIn('OTHER');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->signIn('WALID');
+        $handoff = ['department' => 'التصوير', 'note' => 'نحتاج صورة للمنتج',
+            'version' => $this->task()->version, 'requestId' => (string) Str::uuid()];
+        $this->command('reroute', $handoff)->assertOk();
+        $this->command('reroute', $handoff)->assertOk();
+        $this->assertSame($handoff['version'] + 1, $this->task()->version);
+        $this->assertStage('production_assignment', 'التصوير', 'E-PHOTO');
+        $this->signIn('PHOTO');
+        $this->detail()->assertOk()->assertJsonPath('data.actions', self::MANAGER_ACTIONS)
+            ->assertJsonPath('data.senderId', 'E-WALID')->assertJsonPath('data.senderName', 'WALID')
+            ->assertJsonPath('data.senderDepartment', 'التصميم')->assertJsonPath('data.handoffNote', $handoff['note'])
+            ->assertJsonPath('data.keyAccountId', 'E-OTHER')->assertJsonPath('data.requesterName', 'OTHER');
+        $this->command('return_for_info', ['note' => 'ما لون الخلفية؟'])->assertOk();
+        $this->assertStage('production_assignment', 'التصميم', 'E-WALID');
+        $this->signIn('WALID');
+        $this->detail()->assertOk()->assertJsonPath('data.returnedForInfo', true)
+            ->assertJsonPath('data.handoffNote', 'ما لون الخلفية؟')->assertJsonPath('data.keyAccountId', 'E-OTHER');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment([
+            'taskId' => self::ID, 'title' => 'مهمة معادة للمتابعة: Reel 1', 'body' => 'سبب الإرجاع: ما لون الخلفية؟',
+        ]);
+        $this->command('reroute', ['department' => 'التصوير'])->assertOk();
+        $this->signIn('PHOTO');
+        $this->command('reroute', ['department' => 'المونتاج'])->assertOk();
+        $this->signIn('EDITING');
+        $this->detail()->assertOk()->assertJsonPath('data.senderName', 'PHOTO')
+            ->assertJsonPath('data.requesterName', 'OTHER')->assertJsonMissingPath('data.returnedForInfo');
+        $this->assignWorker('المونتاج', 'EDITING', 'EDITOR');
+        $this->completeProduction('المونتاج', 'EDITING', 'OTHER');
+        $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
+    }
+
+    public function test_each_manager_hop_rechecks_its_destination_without_silently_changing_the_sender(): void
+    {
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->signIn('WALID');
+        $this->detail()->assertOk()->assertJsonPath('data.senderName', 'KEY');
+        $queues = array_column($this->detail()->json('data.departments'), 'manager', 'name');
+        $this->assertSame('E-PHOTO', $queues['التصوير']['id']);
+        $this->assertSame('E-MARKETING', $queues[self::MARKETING]['id']);
+        foreach (['التصميم', self::PUBLISHING, 'المهمات'] as $excluded) $this->assertArrayNotHasKey($excluded, $queues);
+        User::whereKey('U-PHOTO')->update(['active' => false]);
+        $this->command('reroute', ['department' => 'التصوير'])->assertUnprocessable();
+        $this->command('reroute', ['department' => 'المونتاج', 'note' => 'مونتاج الفيديو'])->assertOk();
+        $this->assertSame('مونتاج الفيديو', collect($this->task()->data['workChat'])->last()['text']);
+        $this->signIn('EDITING');
+        $this->account('REPLACEMENT', 'التصميم', true);
+        $setting = Setting::findOrFail('department-managers');
+        $setting->update(['value' => ['التصميم' => 'E-REPLACEMENT'] + $setting->value]);
+        $this->command('return_for_info', ['note' => 'أين الملف؟'])->assertConflict();
+        $this->assertStage('production_assignment', 'المونتاج', 'E-EDITING');
+        $this->command('reroute', ['department' => 'التصميم'])->assertOk();
+        $this->assertStage('production_assignment', 'التصميم', 'E-REPLACEMENT');
+    }
+
+    public function test_one_manager_covering_two_departments_can_redirect_but_not_return_to_self(): void
+    {
+        $setting = Setting::findOrFail('department-managers');
+        $setting->update(['value' => ['المونتاج' => 'E-WALID'] + $setting->value]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->signIn('WALID');
+        $this->command('reroute', ['department' => 'المونتاج'])->assertOk();
+        $this->assertStage('production_assignment', 'المونتاج', 'E-WALID');
+        $this->assertInbox(true);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['assign', 'reroute']);
+        $this->command('return_for_info', ['note' => 'معلومات ناقصة'])->assertForbidden();
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertUnprocessable();
+        $this->command('assign', ['employeeIds' => ['E-EDITOR']])->assertOk();
+    }
+
     public function test_each_eligible_department_can_receive_and_return_work_through_its_own_manager(): void
     {
         $this->createTask()->assertCreated();
@@ -450,6 +625,18 @@ final class SocialSubtaskFlowTest extends TestCase
             $setting = Setting::findOrFail('department-managers');
             $setting->update(['value' => [$department => 'E-'.$manager] + $setting->value]);
             $this->command('route', ['department' => $department])->assertOk();
+            $this->signIn($manager);
+            $this->command('return_for_info', ['note' => 'استفسار من '.$department])->assertOk();
+            $this->assertStage('key_account', self::MARKETING, 'E-KEY');
+            $this->signIn('KEY');
+            $this->command('route', ['department' => $department])->assertOk();
+            $other = $department === 'التصميم' ? 'التصوير' : 'التصميم';
+            $otherManager = $setting->value[$other];
+            $this->signIn($manager);
+            $this->command('reroute', ['department' => $other])->assertOk();
+            $this->assertStage('production_assignment', $other, $otherManager);
+            $this->signIn(substr($otherManager, 2));
+            $this->command('return_for_info', ['note' => 'نحتاج المرجع'])->assertOk();
             $this->assignWorker($department, $manager, $worker);
             $this->assertInbox(true);
             $this->completeProduction($department, $manager);
@@ -500,7 +687,8 @@ final class SocialSubtaskFlowTest extends TestCase
             $this->command('assign', ['employeeIds' => ['E-'.$worker]])->assertNotFound();
             $this->signIn($manager);
             $this->assertInbox(true);
-            $this->detail()->assertOk()->assertJsonPath('data.actions', ['assign'])->assertJsonPath('data.canAssignTeam', true);
+            $this->detail()->assertOk()->assertJsonPath('data.actions', self::MANAGER_ACTIONS)
+                ->assertJsonPath('data.canAssignTeam', true);
             $this->command('assign', ['employeeIds' => ['E-'.$worker]])->assertOk();
             $this->assertStage('production', $department, 'E-'.$worker);
             $this->signIn($worker);
@@ -776,6 +964,8 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertStage('production_assignment', 'التصميم', 'E-NEWLEAD');
         $this->signIn('WALID');
         $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertForbidden();
+        $this->command('return_for_info', ['note' => 'استفسار'])->assertForbidden();
+        $this->command('reroute', ['department' => 'التصوير'])->assertForbidden();
         $this->signIn('NEWLEAD');
         $this->assertInbox(true);
         $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertOk();
@@ -869,7 +1059,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('route', ['department' => self::MARKETING])->assertUnprocessable();
     }
 
-    public function test_unassigned_legacy_production_uses_the_same_department_assignment_step(): void
+    private function openLegacyProductionQueue(): void
     {
         $this->createTask()->assertCreated();
         $row = $this->task();
@@ -878,11 +1068,40 @@ final class SocialSubtaskFlowTest extends TestCase
             'socialFlow' => ['stage' => 'production'] + $row->data['socialFlow'],
         ] + $row->data]);
         $this->signIn('WALID');
-        $this->detail()->assertOk()->assertJsonPath('data.actions', ['assign']);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', self::MANAGER_ACTIONS);
+    }
+
+    public function test_unassigned_legacy_production_uses_the_same_department_assignment_step(): void
+    {
+        $this->openLegacyProductionQueue();
         $this->command('assign', ['employeeId' => 'E-DESIGNER'])->assertOk();
         $this->assertStage('production', 'التصميم', 'E-DESIGNER');
         $this->signIn('DESIGNER');
         $this->completeProduction('التصميم', 'WALID');
+    }
+
+    public function test_unassigned_legacy_production_can_return_for_information_without_picking_an_employee(): void
+    {
+        $this->openLegacyProductionQueue();
+        $this->command('return_for_info', ['note' => 'أرسل الشعار'])->assertOk();
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.returnedForInfo', true)
+            ->assertJsonPath('data.handoffNote', 'أرسل الشعار');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assignWorker('التصميم', 'WALID', 'DESIGNER');
+    }
+
+    public function test_unassigned_legacy_production_can_reroute_to_another_department_manager(): void
+    {
+        $this->openLegacyProductionQueue();
+        $this->command('reroute', ['department' => 'التصوير'])->assertOk();
+        $this->assertStage('production_assignment', 'التصوير', 'E-PHOTO');
+        $this->signIn('PHOTO');
+        $this->detail()->assertOk()->assertJsonPath('data.senderName', 'WALID')
+            ->assertJsonPath('data.senderDepartment', 'التصميم')->assertJsonPath('data.keyAccountId', 'E-KEY');
+        $this->assignWorker('التصوير', 'PHOTO', 'PHOTOGRAPHER');
+        $this->completeProduction('التصوير', 'PHOTO');
     }
 
     public function test_preexisting_production_team_delivers_individually_before_requester_and_manager_approval(): void
