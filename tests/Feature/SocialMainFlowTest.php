@@ -210,11 +210,19 @@ final class SocialMainFlowTest extends TestCase
     private function finishDesign(string $requester): void
     {
         $this->command('send_requester')->assertOk();
+        $this->finishDesignReview($requester);
+    }
+
+    private function finishDesignReview(string $requester): void
+    {
         $this->assertStage('requester_review', 'E-'.$requester);
         $this->loginAs($requester);
+        $this->command('review')->assertForbidden();
+        $this->assertLegacyPublishingBlocked();
         $this->command('accept')->assertOk();
         $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
         $this->loginAs('DESIGN');
+        $this->command('review')->assertForbidden();
         $this->command('finalize')->assertOk();
         $this->assertStage('key_account', 'E-'.$requester);
         $this->loginAs($requester);
@@ -1006,8 +1014,8 @@ final class SocialMainFlowTest extends TestCase
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['id' => self::ID]);
         $this->command('send_manager')->assertOk();
         $this->loginAs('DESIGN');
-        $this->command('send_requester')->assertOk();
-        $this->assertStage('key_account', 'E-OTHER');
+        $this->command('finalize')->assertForbidden();
+        $this->finishDesign('OTHER');
         $this->assertSame($packageId, $this->task()->data['customerPackageId']);
         $this->assertSame(1, Task::where('data->customerPackageId', $packageId)->count());
         $this->assertLegacyPublishingBlocked();
@@ -1201,7 +1209,19 @@ final class SocialMainFlowTest extends TestCase
             $this->getJson('/api/files/'.$key)->assertOk();
             $this->command('deliver')->assertOk();
         }
-        $this->assertStage('key_account', 'E-KEY');
+        $this->finishDesignReview('KEY');
+        // The marketing requester can still ask a specific contributor for changes after official delivery.
+        $options = $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.productionDepartment', 'التصميم');
+        $this->assertEqualsCanonicalizing(['route', 'review', 'revise'], $options->json('data.actions'));
+        $this->assertEqualsCanonicalizing(['E-DESIGNER', 'E-SECOND'], $options->json('data.revisionEmployees.*.id'));
+        $this->command('revise', ['note' => 'Change the crop', 'employeeIds' => ['E-DESIGNER']])->assertOk();
+        $this->assertStage('production', 'E-DESIGNER', 'التصميم');
+        $this->loginAs('SECOND');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->loginAs('DESIGNER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.revisionNote', 'Change the crop');
+        $this->getJson('/api/files/'.$key)->assertOk();
+        $this->finishDesign('KEY');
         $this->assertSame(1, Task::count());
         $this->assertSame($corrected['workChat'], $this->task()->data['workChat']);
         $this->assertSame($original['attachments'], $this->task()->data['attachments']);
@@ -1211,9 +1231,17 @@ final class SocialMainFlowTest extends TestCase
         $this->getJson('/api/files/'.$key)->assertOk();
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertForbidden();
         $this->command('review')->assertOk();
+        $this->assertArrayNotHasKey('deliveredProduction', $this->task()->data['socialFlow']);
+        $this->command('revise', ['note' => 'Too late', 'employeeIds' => ['E-DESIGNER']])->assertForbidden();
         $this->loginAs('MANAGER');
         $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
         $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
+        $this->loginAs('SHARIF');
+        $this->command('publish_return', ['note' => 'Wrong dimensions'])->assertOk();
+        $this->loginAs('KEY');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route', 'review'])
+            ->assertJsonMissingPath('data.deliveredProduction')->assertJsonMissingPath('data.revisionEmployees');
+        $this->command('revise', ['note' => 'Stale delivery', 'employeeIds' => ['E-DESIGNER']])->assertForbidden();
         $this->assertSame($accounts, User::all()->map->getRawOriginal()->all());
     }
 

@@ -227,10 +227,11 @@ final class R19Notifications
             }
             if ($stage === 'key_account') return ['إرجاع من النشر: ', 'سبب الإرجاع: '.$flow['handoffNote']];
         }
+        if ($stage === 'production' && !empty($flow['revisionNote'])) {
+            return ['مطلوب تعديل: ', 'راجع ملاحظات التعديل في المهمة ثم أعد العمل للمراجعة.'];
+        }
         if ($stage === 'production' && !empty($flow['producerId']) && $flow['producerId'] === self::assignee($task)) {
-            return ($flow['revisionNote'] ?? '') !== ''
-                ? ['مطلوب تعديل: ', 'راجع ملاحظات التعديل في المهمة ثم أعد العمل للمراجعة.']
-                : ['مهمة جديدة للتنفيذ: ', 'بعد التنفيذ أرسل العمل لموظف التسويق الذي طلبه أو لمدير قسمك للمراجعة.'];
+            return ['مهمة جديدة للتنفيذ: ', 'بعد التنفيذ أرسل العمل لموظف التسويق الذي طلبه أو لمدير قسمك للمراجعة.'];
         }
         return match ($stage) {
             'production_assignment' => ['مهمة بانتظار التوزيع: ', 'اختر موظفاً من قسمك لتنفيذ طلب التسويق.'],

@@ -125,13 +125,28 @@ final class KeyAccountTaskFlowTest extends TestCase
         ]]], ['Idempotency-Key' => 'key-design-self'])->assertOk();
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(0, 'data.items');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', $designTask->id);
-        foreach (['received', 'working', 'submitted'] as $state) {
+        foreach (['received', 'working'] as $state) {
             $this->postJson('/api/transactions', ['operations' => [[
                 'resource' => 'tasks', 'id' => $designTask->id, 'action' => 'update',
                 'version' => $designTask->fresh()->version, 'data' => ['employeeState' => $state],
             ]]], ['Idempotency-Key' => 'key-finish-design-'.$state])->assertOk();
         }
-        $this->assertSame('المهمات', $designTask->fresh()->department);
+        $this->postJson('/api/transactions', ['operations' => [[
+            'resource' => 'tasks', 'id' => $designTask->id, 'action' => 'update',
+            'version' => $designTask->fresh()->version, 'data' => ['employeeState' => 'submitted'],
+        ]]], ['Idempotency-Key' => 'key-design-bypass'])->assertConflict();
+        $follow = fn (string $action) => $this->postJson('/api/r34/tasks/'.rawurlencode($designTask->id).'/follow-up', [
+            'command' => $action, 'version' => $designTask->fresh()->version, 'requestId' => (string) Str::uuid(),
+        ]);
+        $follow('request_review')->assertOk();
+        $this->signInAs($owner);
+        $this->command($designTask->fresh(), 'send', 'key-before-accept')->assertConflict();
+        $follow('approve_review')->assertOk();
+        $this->command($designTask->fresh(), 'send', 'key-before-delivery')->assertConflict();
+        $this->signInAs($designer);
+        $follow('deliver')->assertOk();
+        $this->assertSame($owner->employee_id, $designTask->fresh()->employee_id);
+        $this->assertSame('التسويق', $designTask->fresh()->department);
         $this->signInAs($owner);
         $this->command($designTask->fresh(), 'send', 'key-send-after-design')->assertOk();
         $this->getJson(self::API)->assertOk()->assertJsonPath('data.pendingCount', 1);

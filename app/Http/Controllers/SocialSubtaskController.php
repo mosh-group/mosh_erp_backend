@@ -26,12 +26,12 @@ final class SocialSubtaskController extends Controller
     {
         $input = $request->validate([
             'command' => 'required|in:distribute,claim,route,assign,return_for_info,reroute,send_manager,send_requester,accept,revise,finalize,deliver,return,review,approve,publish,publish_transfer,publish_return,complete',
-            'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute,return,assign|prohibits:employeeId|array|list|min:1',
+            'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute,return,assign,revise|prohibits:employeeId|array|list|min:1',
             'employeeIds.*' => 'required|string|max:190|distinct:strict',
             'department' => 'required_if:command,route,reroute|prohibited_unless:command,route,reroute|string|max:100',
             'employeeId' => 'required_if:command,approve,publish_transfer|prohibited_unless:command,assign,return,approve,publish_transfer,publish_return|nullable|string|max:190',
             'note' => ['required_if:command,revise,publish_return,return_for_info', 'nullable', 'string', 'max:1000',
-                ...(in_array($request->input('command'), ['publish_return', 'return_for_info'], true)
+                ...(in_array($request->input('command'), ['publish_return', 'return_for_info', 'revise'], true)
                     ? ['regex:/[^\s\p{C}]/u'] : [])],
             'spentAmount' => ['required_if:command,publish', 'prohibited_unless:command,publish', 'string', CustomerPackages::AMOUNT_FORMAT],
             'currency' => 'prohibited_unless:command,publish|in:'.CustomerPackages::CURRENCIES,

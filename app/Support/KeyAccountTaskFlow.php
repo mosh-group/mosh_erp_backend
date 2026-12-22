@@ -177,6 +177,9 @@ final class KeyAccountTaskFlow
         $status = $task['keyAccountFlow']['status'] ?? '';
         if ($status === 'approved') return [];
         if ($status === 'pending') return ['approve'];
+        // Client tracking resumes once the executing manager has delivered the reviewed work.
+        if (TaskFollowUp::requiresReview($task)
+            || in_array($task['followUp']['stage'] ?? '', ['review', 'final'], true)) return [];
 
         $state = $task['employeeState'] ?? 'new';
         $assigned = self::assigned($actor, $task) && in_array($state, ['new', 'received', 'working', 'paused'], true);
