@@ -141,6 +141,7 @@ class User extends LaravelUser implements Authenticatable
     public function marketingTasksOnly(): bool
     {
         return !$this->root() && SocialSubtaskFlow::canReceiveSocialTasks($this)
+            && !$this->manages(SocialSubtaskFlow::MARKETING)
             && ($this->taskScope() === 'mine' || !$this->allows('marketing', 'view'));
     }
     /** Delegated billing and service access for existing tasks only. */
