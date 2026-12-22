@@ -310,6 +310,7 @@
         "assignmentMode",
         "employeeState",
         "reviewManager",
+        "marketingApprovalIntent",
         "returnedForRevision",
         "dueDate",
         "notes",
