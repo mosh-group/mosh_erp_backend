@@ -64,7 +64,8 @@ class Records
             } else {
                 unset($input['pricingStatus']);
             }
-            unset($input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing']);
+            unset($input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing'],
+                $input['executionRoster'], $input['followUpEmployees'], $input['transferEmployees']);
             if (is_array($input['history'] ?? null)) {
                 foreach (array_slice($input['history'], count($old['history'] ?? [])) as $event) {
                     $type = $event['type'] ?? null;
@@ -119,6 +120,7 @@ class Records
         self::identity($resource,$new,$old);
         RecordAccess::write($actor,$resource,$action==='create'?'create':'edit',$old,$new);
         BusinessRules::validate($actor,$resource,$old,$new);
+        if ($resource === 'tasks') TaskExecutionRoster::observe($actor, $old, $new);
         if ($resource === 'tasks' && $proposal !== null) TaskPricing::propose($actor, $new, $proposal);
         $now=now()->toIso8601String();
         $new['createdAt']=$old['createdAt']??$now; $new['createdBy']=$old['createdBy']??$actor->name;

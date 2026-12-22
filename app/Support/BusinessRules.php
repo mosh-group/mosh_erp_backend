@@ -361,10 +361,13 @@ class BusinessRules
         TaskExecutionClock::apply($a,$old,$d);
         $running=!empty($d['workTiming']['activeStartedAt']);
         $finishedOwnPublication = false;
-        $finishedSocialPublication = ($old['socialFlow']['stage'] ?? '') === 'published'
-            && ($d['socialFlow']['stage'] ?? '') === 'completed' && $d['status'] === 'completed'
-            && \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id']);
-        if ($finishedSocialPublication && empty($old['parentTaskId'])) {
+        $finishedPublication = ($d['status'] ?? '') === 'completed' && (
+            (($old['socialFlow']['stage'] ?? '') === 'published' && ($d['socialFlow']['stage'] ?? '') === 'completed'
+                && \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id']))
+            || (($old['followUp']['stage'] ?? '') === 'published' && ($d['followUp']['stage'] ?? '') === 'completed'
+                && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id']))
+        );
+        if ($finishedPublication && empty($old['parentTaskId'])) {
             self::requireTaskChildrenFinished($old);
             // Retain the central record for billing without queuing another open assignment.
             $d['followUpFromDepartment'] = $old['department'];
@@ -432,7 +435,7 @@ class BusinessRules
             $priced = \App\Services\R34\CommandContext::permits(TaskPricing::COMMAND, (string) $d['id']);
             if (!$priced && $d['status']==='awaiting_invoice' && self::legacyAccountingPackage($old)) abort_unless($a->allows('accounting','approve'),403);
             if (in_array($d['status'],['awaiting_invoice','completed'],true)) {
-                abort_unless($priced || $finishedOwnPublication || $finishedSocialPublication || $a->root() || $reviewAuthorized(), 403);
+                abort_unless($priced || $finishedOwnPublication || $finishedPublication || $a->root() || $reviewAuthorized(), 403);
                 // Child completion is checked after the atomic batch, independent of operation order.
             }
             if (!$priced && $d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)

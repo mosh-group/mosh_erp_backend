@@ -221,8 +221,11 @@ class RecordAccess
         TaskFollowUp::hydrateLegacy($u, $documents);
         $executive = null;
         $transferTargets = null;
+        $transfers = [];
         $approved = [];
-        foreach ($documents as &$document) {
+        foreach ($documents as $index => &$document) {
+            $roster = $document['executionRoster'] ?? null;
+            unset($document['executionRoster'], $document['followUpEmployees'], $document['transferEmployees']);
             unset($document['approvedInvoiceId']);
             if (($document['pricingStatus'] ?? '') === 'approved') $approved[] = $document['id'];
             unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations'],
@@ -243,6 +246,10 @@ class RecordAccess
                 if ($actions || isset($document['followUp'])) $document['followUpActions'] = $actions;
                 if (in_array('reroute', $actions, true)) {
                     $document['followUpDestinations'] = TaskFollowUp::destinations($document);
+                    if (in_array($document['followUp']['stage'] ?? '', ['returned','delivered'], true)) {
+                        $transfers[$index] = $document;
+                        if ($roster !== null) $transfers[$index]['executionRoster'] = $roster;
+                    }
                 }
             }
             if ($stage = SocialSubtaskFlow::legacyStage($u, $document)) $document['legacySocialStage'] = $stage;
@@ -253,6 +260,11 @@ class RecordAccess
             $document['canReviewPurchaseTask'] = PurchaseExecutiveReview::canReview($u, $document);
         }
         unset($document);
+        $candidates = TaskExecutionRoster::forTasks($transfers);
+        foreach ($transfers as $index => $task) {
+            $people = TaskFollowUp::transferEmployees($task, $candidates[$task['id']] ?? []);
+            if ($people) $documents[$index]['followUpEmployees'] = $people;
+        }
         if ($approved && TaskPricing::canBill($u)) {
             $posted = TaskPricing::postedInvoices($approved);
             foreach ($documents as &$document) {

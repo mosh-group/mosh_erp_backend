@@ -87,11 +87,15 @@ final class R24AdminController extends Controller
         $people=Employee::orderBy('id')->get();$tasks=Task::all()->map(fn($r)=>$r->document());
         $running=[];
         foreach($tasks as $d) {
-            $id=(string)($d['workTiming']['activeWorkerId']??$d['assigneeId']??'');if(!$id || ($d['employeeState']??'')!=='working' || ($d['status']??'')!=='in_progress')continue;
-            $start=TaskExecutionClock::epoch($d['workTiming']['activeStartedAt']??null)??0;
-            if(!$start) continue;
-            if(!isset($running[$id]) || $start>($running[$id]['startedAt']??0))$running[$id]=[
-                'id'=>(string)$d['id'],'title'=>(string)($d['title']??'مهمة'),'startedAt'=>$start];
+            $starts = TaskExecutionClock::activeShares($d);
+            if (($d['employeeState'] ?? '') === 'working' && ($d['status'] ?? '') === 'in_progress') {
+                $id = (string) ($d['workTiming']['activeWorkerId'] ?? $d['assigneeId'] ?? '');
+                if ($id !== '') $starts[$id] = TaskExecutionClock::epoch($d['workTiming']['activeStartedAt'] ?? null);
+            }
+            foreach ($starts as $id => $start) {
+                if (!$start || $start <= ($running[$id]['startedAt'] ?? 0)) continue;
+                $running[$id] = ['id'=>(string)$d['id'],'title'=>(string)($d['title']??'مهمة'),'startedAt'=>$start];
+            }
         }
         $presences=WorkPresence::all()->mapWithKeys(fn($r)=>[(string)($r->data['employeeId']??$r->employee_id??'')=>
             array_merge($r->data??[],['_rowUpdatedMs'=>$r->updated_at?->getTimestampMs()??0])])->all();
