@@ -8,7 +8,7 @@ use App\Services\R34\CommandContext;
 /** A named department manager receives ordinary work for distribution, not execution. */
 final class ManagerTaskDistribution
 {
-    private static function ordinary(array $task): bool
+    public static function ordinary(array $task): bool
     {
         $department = $task['department'] ?? '';
         return !in_array($department, ['', 'المهمات', 'الخدمات الإدارية'], true)
@@ -65,6 +65,7 @@ final class ManagerTaskDistribution
     {
         $id = (string) $task['id'];
         if (CommandContext::permits('cancel-task', $id) || CommandContext::permits('restore-task', $id)
+            || CommandContext::permits(TaskFollowUp::COMMAND, $id)
             || CommandContext::permits(SocialSubtaskFlow::COMMAND, $id)) return false;
 
         $department = $task['department'] ?? '';

@@ -217,6 +217,7 @@ class BusinessRules
             || !in_array($old['status'] ?? 'in_progress', $open, true)
             || !in_array($task['status'] ?? 'in_progress', $open, true)
             || \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $task['id'])
+            || \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $task['id'])
             || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $task['id'])) return;
 
         self::need(empty($old['sharedDistributionChild']), 'لا يمكن تغيير قسم جزء من مهمة مشتركة.');
@@ -276,6 +277,7 @@ class BusinessRules
         $administrativeTakeover = AdminTaskTakeover::permitsAssignment($a, $old, $d);
         $selfSelection = !$administrativeTakeover && ManagerTaskDistribution::route($a, $old, $d);
         self::routeDepartmentTransfer($old, $d);
+        TaskFollowUp::observe($a, $old, $d, $administrativeTakeover);
         if ($administrativeTakeover) {
             unset($d['approvalRoute'], $d['approvalIndex'], $d['reviewState'], $d['managerFinalPending']);
         }
@@ -325,6 +327,7 @@ class BusinessRules
             ? PurchaseExecutiveReview::canReview($a, $old)
             : ($a->allows(RecordAccess::module('tasks', $old), 'approve') || $a->manages($old['department'] ?? ''));
         if ($old&&$state!==$prior&&!$cancellationCommand
+            && !\App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])
             && !\App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])) {
             $reassigned=$selfSelection||($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';

@@ -121,8 +121,14 @@ class ResourceController extends Controller
     }
 
     public function ownTasks(Request $r) {
-        return Setting::readOnlySnapshot(fn() => $this->ok(TaskReadQuery::forDatabase()->mine($r->user()))
-            ->header('Cache-Control', 'private, no-store'));
+        return Setting::readOnlySnapshot(function () use ($r) {
+            $query = TaskReadQuery::forDatabase();
+            $tasks = $query->mine($r->user());
+            $data = $r->boolean('withWaiting')
+                ? ['tasks' => $tasks, 'followUpWaiting' => $query->followUpWaiting($r->user())]
+                : $tasks;
+            return $this->ok($data)->header('Cache-Control', 'private, no-store');
+        });
     }
     public function createOwnTask(Request $r) {
         $input = $r->validate([

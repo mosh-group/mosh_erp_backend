@@ -53,6 +53,15 @@ class Records
         $input=$op['data']??[];
         if ($resource==='tasks') unset($input['participatingDepartments'],$input['creatorId'],$input['purchaseExecutiveReview'],$input['reviewExecutive'],$input['canReviewPurchaseTask'],$input['legacySocialStage'],$input['pendingManagerDistribution']);
         $allowed=array_merge($spec['fields'],['id','_version','createdAt','createdBy','updatedAt','updatedBy']);
+        if ($resource === 'tasks') {
+            // Full-form clients may echo projections. The server owns the route and recipients.
+            unset($input['followUpActions'], $input['followUpDestinations']);
+            if (\App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $id)) {
+                $allowed[] = 'followUp';
+            } else {
+                unset($input['followUp']);
+            }
+        }
         $unknown=array_diff(array_keys($input),$allowed);
         if ($unknown) throw ValidationException::withMessages(['data'=>'حقول غير معروفة: '.implode(', ',$unknown)]);
         unset($input['_version']);

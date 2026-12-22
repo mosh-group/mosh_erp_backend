@@ -66,6 +66,9 @@ class BootstrapController extends Controller
             if ($spec['mode']==='map') $rows=(object)array_column($rows,null,'id');
             data_set($state,$spec['statePath'],$rows);
         }
+        if (in_array('tasks', $loaded, true)) {
+            $state['followUpWaiting'] = TaskReadQuery::forDatabase()->followUpWaiting($u);
+        }
         $settings=[];
         foreach ($settingSpecs as $key=>$spec) {
             $s=$stored->get($key);
