@@ -204,17 +204,23 @@ final class CustomerPackages
 
     private static function guardInvoices(array $ids, bool $billing = false): void
     {
-        // Draft invoices may reference a task before its own status changes.
+        abort_if(self::hasTaskInvoices($ids, $billing), 409, 'إحدى مهام الباقة مرتبطة بفاتورة.');
+    }
+
+    /** Draft invoices may reference a task before its own status changes. */
+    public static function hasTaskInvoices(array $ids, bool $ignoreCancelled = false): bool
+    {
         foreach (array_chunk($ids, 100) as $chunk) {
             $linked = Invoice::where(function (Builder $query) use ($chunk) {
                 foreach ($chunk as $id) {
                     $query->orWhereJsonContains('data->finance21->taskIds', (string) $id);
                     if (is_int($id)) $query->orWhereJsonContains('data->finance21->taskIds', $id);
                 }
-            })->when($billing, fn (Builder $q) => $q->where(fn (Builder $states) =>
+            })->when($ignoreCancelled, fn (Builder $q) => $q->where(fn (Builder $states) =>
                 $states->whereNull('data->finance21->status')->orWhere('data->finance21->status', '!=', 'cancelled')))->exists();
-            abort_if($linked, 409, 'إحدى مهام الباقة مرتبطة بفاتورة.');
+            if ($linked) return true;
         }
+        return false;
     }
 
     public static function create(User $actor, array $input): array

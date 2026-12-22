@@ -545,17 +545,7 @@ final class TaskReadQuery
                 }
             }
 
-            $batch = [];
-            foreach (array_chunk($parents, 200) as $parentIds) {
-                $children = $this->undeleted()->where(function (Builder $query) use ($parentIds) {
-                    $query->whereIn('parent_id', $parentIds)->orWhere(function (Builder $legacy) use ($parentIds) {
-                        $legacy->whereNull('parent_id');
-                        $placeholders = implode(', ', array_fill(0, count($parentIds), '?'));
-                        $legacy->whereRaw($this->binary($this->scalar('parentTaskId'))." IN ($placeholders)", $parentIds);
-                    });
-                })->orderBy('created_at')->orderBy('id')->get();
-                foreach ($children as $child) $batch[] = $child;
-            }
+            $batch = $this->childrenOf($parents);
         }
 
         $family[(string)$selected->id] = $selected;
@@ -568,6 +558,28 @@ final class TaskReadQuery
             }
         }
         return $documents;
+    }
+
+    /** Unfiltered by user. Callers must check access before returning any child.
+     * Cancellation also needs to detect inconsistent links before changing records.
+     * @return list<Task>
+     */
+    public function childrenOf(array $parents, bool $forCancellation = false): array
+    {
+        $batch = [];
+        foreach (array_chunk($parents, 200) as $parentIds) {
+            // A deleted container can still have live assignments below it.
+            $rows = $forCancellation ? Task::query() : $this->undeleted();
+            $children = $rows->where(function (Builder $query) use ($parentIds, $forCancellation) {
+                $query->whereIn('parent_id', $parentIds)->orWhere(function (Builder $legacy) use ($parentIds, $forCancellation) {
+                    if (!$forCancellation) $legacy->whereNull('parent_id');
+                    $placeholders = implode(', ', array_fill(0, count($parentIds), '?'));
+                    $legacy->whereRaw($this->binary($this->scalar('parentTaskId'))." IN ($placeholders)", $parentIds);
+                });
+            })->orderBy('created_at')->orderBy('id')->get();
+            foreach ($children as $child) $batch[] = $child;
+        }
+        return $batch;
     }
 
     private function undeleted(): Builder
