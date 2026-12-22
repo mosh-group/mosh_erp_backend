@@ -343,6 +343,44 @@ final class TaskReadQueryTest extends TestCase
             ->assertJsonPath('data.0.id', 'normal-task');
     }
 
+    public function test_family_links_column_only_children_from_either_direction_without_persisting_the_link(): void
+    {
+        $this->seed();
+        $this->authenticate($this->account('family-owner', 'root'));
+        $this->task('main');
+        $this->task('child', ['department' => 'التصميم'], ['parent_id' => 'main']);
+        $this->task('member', ['parentTaskId' => ''], ['parent_id' => 'child']);
+        $this->task('json-only', ['parentTaskId' => 'main']);
+        $this->task('removed', ['deletedAt' => '2026-10-02'], ['parent_id' => 'main']);
+
+        foreach (['main', 'child', 'member'] as $id) {
+            $family = $this->getJson('/api/task-views/family/'.$id)->assertOk()->assertJsonCount(4, 'data');
+            $rows = array_column($family->json('data'), null, 'id');
+            $this->assertArrayNotHasKey('parentTaskId', $rows['main']);
+            $this->assertSame('main', $rows['child']['parentTaskId'] ?? null);
+            $this->assertSame('child', $rows['member']['parentTaskId'] ?? null);
+            $this->assertSame('main', $rows['json-only']['parentTaskId']);
+        }
+
+        $this->assertArrayNotHasKey('parentTaskId', Task::findOrFail('child')->data);
+        $this->assertSame('', Task::findOrFail('member')->data['parentTaskId']);
+        $this->getJson('/api/tasks/child')->assertOk()->assertJsonMissingPath('data.parentTaskId');
+    }
+
+    public function test_family_does_not_expose_a_private_parent_through_a_column_only_link(): void
+    {
+        $this->seed();
+        $employee = $this->account('family-reader', 'mine');
+        $this->authenticate($employee);
+        $this->task('private-parent');
+        $this->task('mine', ['assigneeId' => $employee->employee_id], ['parent_id' => 'private-parent']);
+        $this->task('also-mine', ['assigneeId' => $employee->employee_id], ['parent_id' => 'private-parent']);
+
+        $this->getJson('/api/task-views/family/mine')->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', 'mine')->assertJsonMissingPath('data.0.parentTaskId');
+        $this->getJson('/api/task-views/family/private-parent')->assertNotFound();
+    }
+
     public function test_bootstrap_omits_task_queries_and_task_family_keeps_permission_boundaries(): void
     {
         $this->seed();
