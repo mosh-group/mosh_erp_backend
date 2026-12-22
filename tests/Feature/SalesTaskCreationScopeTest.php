@@ -96,7 +96,8 @@ final class SalesTaskCreationScopeTest extends TestCase
 
     public function test_order_client_is_retained_and_legacy_tasks_still_accept_edits_and_subtasks(): void
     {
-        $this->signInAs('other-sales', 'OTHER-EMPLOYEE', 'other_sales');
+        $actor = $this->signInAs('other-sales', 'OTHER-EMPLOYEE', 'other_sales');
+        $actor->update(['data' => ['globalOverrides' => ['createGeneralTasks' => false]]]);
         Quotation::create(['id' => 'ORDER', 'customer_id' => 'client-1', 'data' => ['status' => 'order', 'customer' => 'شركة تجريبية']]);
         $base = ['title' => 'Design', 'department' => 'المبيعات', 'status' => 'in_progress'];
         $this->postJson('/api/tasks', $base + ['id' => 'ORDER-TASK', 'salesOrderId' => 'ORDER'])->assertCreated();
@@ -108,6 +109,22 @@ final class SalesTaskCreationScopeTest extends TestCase
         Task::create(['id' => 'LEGACY', 'version' => 1, 'data' => $base, 'department' => 'المبيعات', 'status' => 'in_progress']);
         $this->patchJson('/api/tasks/LEGACY', ['_version' => 1, 'description' => 'With no customer'])->assertOk();
         $this->postJson('/api/tasks', $base + ['id' => 'CHILD', 'parentTaskId' => 'LEGACY'])->assertCreated();
+    }
+
+    public function test_department_create_permission_and_legacy_checkbox_cannot_start_a_standalone_task(): void
+    {
+        $actor = $this->signInAs('designer', 'DESIGNER', 'designer', 'التصميم');
+        $data = ['globalOverrides' => ['createTasks' => true],
+            'moduleOverrides' => ['sales' => ['view' => true, 'list' => true]]];
+        $actor->update(['data' => $data]);
+        $this->assertTrue($actor->allows('design', 'create'));
+        $task = $this->task('DIRECT', 'التصميم');
+        $this->postJson('/api/tasks', $task)->assertForbidden();
+        $this->batch([$task], 'standalone-creation-denied')->assertForbidden();
+        $this->assertSame(0, Task::count());
+        $data['globalOverrides']['createGeneralTasks'] = true;
+        $actor->update(['data' => $data]);
+        $this->postJson('/api/tasks', $task)->assertCreated();
     }
 
     public function test_selecting_a_customer_by_id_cannot_disclose_an_inaccessible_client(): void
@@ -221,7 +238,7 @@ final class SalesTaskCreationScopeTest extends TestCase
     {
         $actor = $this->signInAs('delegated-sales', 'EMP/00496', 'renamed_login');
         $actor->update(['data' => [
-            'globalOverrides' => ['createTasks' => false],
+            'globalOverrides' => ['createGeneralTasks' => false],
             'moduleOverrides' => ['photo' => ['create' => false]],
         ]]);
         $this->assertTrue($actor->canBillSalesTasks());

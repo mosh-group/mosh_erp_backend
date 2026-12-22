@@ -299,7 +299,50 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
         $this->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
     }
 
-    public function test_restricted_employee_creates_only_their_own_task_and_completes_through_manager_review(): void
+    private function legacyPersonalTask(User $employee, string $kind = 'general'): Task
+    {
+        $id = $kind === 'publishing' ? '9002' : '9001';
+        return Task::create([
+            'id' => $id, 'department' => $employee->department, 'status' => 'in_progress',
+            'employee_id' => $employee->employee_id, 'version' => 1,
+            'data' => [
+                'id' => $id, 'taskNo' => $id, 'number' => $id, 'title' => 'Personal work',
+                'origin' => 'personal-task', 'personalTaskKind' => $kind, 'creatorId' => $employee->id,
+                'department' => $employee->department, 'status' => 'in_progress', 'assignmentMode' => 'direct',
+                'assigneeId' => $employee->employee_id, 'assignee' => $employee->name,
+                'employeeState' => 'new', 'workChat' => [],
+            ],
+        ]);
+    }
+
+    public function test_retired_personal_task_cannot_be_created_even_by_root_or_legacy_grants(): void
+    {
+        $worker = $this->account('WORKER');
+        $manager = $this->account('MANAGER');
+        $manager->update(['role_id' => 'role_manager']);
+        $admin = $this->account('ADMIN');
+        $admin->update(['role_id' => 'role_admin']);
+        $root = $this->account('ROOT');
+        $root->update(['role_id' => 'app_programmer', 'is_root' => true]);
+        $count = Task::count();
+        foreach ([$worker, $manager, $admin, $root] as $actor) {
+            $this->signInAs($actor);
+            $this->assertFalse($actor->globalPermission('personalTaskCreate'));
+            $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.personalTaskCreate', false)
+                ->assertJsonMissingPath('data.globalOverrides.personalTaskCreate')
+                ->assertJsonPath('data.effectivePermissions.globals.personalTaskCreate', false);
+            $this->postJson('/api/task-views/mine', ['title' => 'Old client', 'requestId' => 'old-'.$actor->id])
+                ->assertForbidden();
+        }
+        $forged = ['title' => 'Forged', 'department' => $root->department, 'assigneeId' => $root->employee_id,
+            'origin' => 'personal-task', 'personalTaskKind' => 'general'];
+        $this->postJson('/api/tasks', $forged)->assertForbidden();
+        $this->transaction('old-create', [['resource' => 'tasks', 'id' => 'BULK-PERSONAL', 'action' => 'create',
+            'data' => $forged]])->assertForbidden();
+        $this->assertSame($count, Task::count());
+    }
+
+    public function test_restricted_employee_keeps_their_old_task_and_completes_through_manager_review(): void
     {
         $worker = $this->account('PERSONAL-WORKER', ['view' => false, 'details' => false, 'status' => false, 'create' => false]);
         $other = $this->account('PERSONAL-OTHER');
@@ -309,20 +352,8 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
         $ordinary = $this->assignedTask($worker);
         $this->signInAs($worker);
 
-        $fields = [
-            'title' => 'Personal work', 'description' => 'Private execution', 'dueDate' => '2026-12-15',
-            'department' => 'المحاسبة', 'assigneeId' => $other->employee_id, 'creatorId' => $other->id,
-            'origin' => 'sales', 'requestId' => 'create-personal-worker',
-        ];
-        $taskId = $this->postJson('/api/task-views/mine', $fields)->assertCreated()
-            ->assertJsonPath('data.origin', 'personal-task')->assertJsonPath('data.creatorId', $worker->id)
-            ->assertJsonPath('data.assigneeId', $worker->employee_id)->assertJsonPath('data.department', 'التصميم')
-            ->assertJsonPath('data.dueDate', '2026-12-15')->json('data.id');
-        $this->postJson('/api/task-views/mine', $fields)->assertCreated()->assertJsonPath('data.id', $taskId);
-        $this->postJson('/api/task-views/mine', [...$fields, 'title' => 'Changed request'])->assertConflict();
-        $this->assertSame(1, Task::where('data->origin', 'personal-task')->count());
-        $task = Task::findOrFail($taskId);
-        $this->assertSame($taskId, $task->data['taskNo']);
+        $task = $this->legacyPersonalTask($worker);
+        $taskId = $task->id;
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $taskId);
         $this->getJson('/api/tasks/'.$ordinary->id)->assertNotFound();
         $this->transaction('ordinary-still-denied', [$this->taskOperation($ordinary, [
@@ -369,9 +400,7 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
         $this->postJson('/api/tasks', ['title' => 'Forged', 'department' => 'التصميم',
             'origin' => 'personal-task', 'assigneeId' => $manager->employee_id])->assertForbidden();
 
-        $taskId = $this->postJson('/api/task-views/mine', ['title' => 'Manager work', 'requestId' => 'personal-manager-create'])
-            ->assertCreated()->json('data.id');
-        $task = Task::findOrFail($taskId);
+        $task = $this->legacyPersonalTask($manager);
         $this->transaction('self-manager-working', [$this->taskOperation($task, ['employeeState' => 'working'])])->assertOk();
         $this->transaction('self-manager-finish', [$this->taskOperation($task, ['employeeState' => 'submitted'])])
             ->assertOk()->assertJsonPath('data.changes.0.data.status', 'completed')
@@ -404,10 +433,10 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
         $this->getJson('/api/publishing-calendar/tables')->assertForbidden();
         $this->getJson('/api/auth/me')->assertOk()
             ->assertJsonPath('data.canAccessPublishingCalendar', false)
-            ->assertJsonPath('data.canPublishPersonalTask', true);
-        $taskId = $this->postJson('/api/task-views/mine', $fields)->assertCreated()
-            ->assertJsonPath('data.personalTaskKind', 'publishing')->json('data.id');
-        $task = Task::findOrFail($taskId);
+            ->assertJsonPath('data.canPublishPersonalTask', false);
+        $this->postJson('/api/task-views/mine', $fields)->assertForbidden();
+        $task = $this->legacyPersonalTask($worker, 'publishing');
+        $taskId = $task->id;
         $this->transaction('publish-personal-start', [$this->taskOperation($task, ['employeeState' => 'working'])])->assertOk();
         $this->transaction('publish-direct-complete-denied', [$this->taskOperation($task, [
             'employeeState' => 'finished', 'status' => 'completed',
@@ -430,9 +459,7 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
         $this->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(1, 'data')
             ->assertJsonPath('data.0.id', $taskId)->assertJsonPath('data.0.reviewStatus', 'approved');
 
-        $generalId = $this->postJson('/api/task-views/mine', ['title' => 'نشر تجريبي', 'requestId' => 'publish-general-task'])
-            ->assertCreated()->assertJsonPath('data.personalTaskKind', 'general')->json('data.id');
-        $general = Task::findOrFail($generalId);
+        $general = $this->legacyPersonalTask($worker);
         $this->transaction('publish-general-start', [$this->taskOperation($general, ['employeeState' => 'working'])])->assertOk();
         $this->transaction('publish-general-forgery', [$this->taskOperation($general, [
             'personalTaskKind' => 'publishing', 'employeeState' => 'submitted',
@@ -442,7 +469,7 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
             ->assertJsonPath('data.changes.0.data.employeeState', 'submitted');
     }
 
-    public function test_personal_creation_and_completed_list_use_independent_permissions(): void
+    public function test_legacy_creation_grant_is_ignored_while_completed_list_keeps_its_own_permission(): void
     {
         $worker = $this->account('PERSONAL-WORKER-GRANTS');
         $data = $worker->data;
@@ -456,7 +483,8 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
         $data['globalOverrides'] = ['personalTaskCreate' => true, 'personalTaskCompleted' => false];
         $worker->update(['data' => $data]);
         $this->signInAs($worker->fresh());
-        $this->postJson('/api/task-views/mine', $fields)->assertCreated();
+        $this->postJson('/api/task-views/mine', $fields)->assertForbidden();
+        $this->legacyPersonalTask($worker);
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(1, 'data');
         $this->getJson('/api/task-views/completed')->assertForbidden();
     }

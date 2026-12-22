@@ -1,7 +1,7 @@
 <?php
 namespace App\Models;
 
-use App\Support\{SocialDepartments, SocialSubtaskFlow};
+use App\Support\{AccountAccess, SocialDepartments, SocialSubtaskFlow};
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Foundation\Auth\User as LaravelUser;
@@ -49,9 +49,34 @@ class User extends LaravelUser implements Authenticatable
             'المستودعات العامة'=>'warehouses','المهمات'=>'tasks','MOSH MEDIA'=>'platform'][$department] ?? $department;
     }
     public function root(): bool { return $this->is_root && $this->role_id === 'app_programmer'; }
+    /** The default follows actual department membership and the current Marketing appointment. */
+    public function generalTaskDefault(): bool
+    {
+        return $this->root() || $this->role_id === 'role_admin'
+            || in_array(self::departmentApp(AccountAccess::department($this)), ['admin', 'sales'], true)
+            || $this->manages(SocialSubtaskFlow::MARKETING);
+    }
+
+    /** Older permission editors saved every checkbox, including inherited role grants. */
+    public function canCreateGeneralTask(): bool
+    {
+        if (!$this->active || $this->must_change) return false;
+        if ($this->root()) return true;
+        $override = data_get($this->data, 'globalOverrides.createGeneralTasks');
+        return is_bool($override) ? $override : $this->generalTaskDefault();
+    }
+
+    /** Package and subtask workflows retain their existing independent grants. */
+    public function legacyTaskCreationGrant(): bool
+    {
+        return $this->active && ($this->root() || (bool) data_get($this->data, 'globalOverrides.createTasks',
+            fn () => data_get($this->role?->data, 'globals.createTasks', false)));
+    }
+
     public function globalPermission(string $key): bool
     {
-        if (!$this->active) return false;
+        if (!$this->active || $key === 'personalTaskCreate') return false;
+        if ($key === 'createTasks' || $key === 'createGeneralTasks') return $this->canCreateGeneralTask();
         $personalTaskPermission = in_array($key, self::PERSONAL_TASK_PERMISSIONS, true);
         if ($personalTaskPermission && ($this->must_change || !$this->employee_id)) return false;
         if ($this->root()) return true;
@@ -194,11 +219,15 @@ class User extends LaravelUser implements Authenticatable
     }
     public function document(): array
     {
-        return array_merge($this->data??[], ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
+        $data = $this->data ?? [];
+        unset($data['globalOverrides']['personalTaskCreate']);
+        return array_merge($data, ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
             'canOpenTasksSection'=>$this->canOpenTasksSection(),
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
+            'canCreateGeneralTask'=>$this->canCreateGeneralTask(),
+            'generalTaskDefault'=>$this->generalTaskDefault(),
             'taskCreationDepartments'=>null, // Standard creation mode, including on older clients.
             'canBillSalesTasks'=>$this->canBillSalesTasks(),
             'canSetTaskPrice'=>\App\Support\TaskPricing::canPropose($this),
@@ -223,7 +252,7 @@ class User extends LaravelUser implements Authenticatable
             'canCreateSocialSubtask'=>SocialSubtaskFlow::canCreate($this),
             'personalTaskCreate'=>$this->globalPermission('personalTaskCreate'),
             'personalTaskCompleted'=>$this->globalPermission('personalTaskCompleted'),
-            'canPublishPersonalTask'=>\App\Support\PersonalTask::canPublish($this),
+            'canPublishPersonalTask'=>false, // Old clients use this solely to offer personal publishing creation.
             'lastLogin'=>$this->last_login?->toIso8601String()??'','createdAt'=>$this->created_at?->toIso8601String(),
             '_version'=>$this->version], \App\Support\PurchaseExecutiveReview::permissions($this));
     }

@@ -114,7 +114,10 @@ final class AccountAccess
             if ($yes && !$actor->allows($department, $action)) return false;
         }
         foreach ($data['globals'] ?? [] as $key => $yes) {
-            if ($yes && !$actor->globalPermission($key)) return false;
+            // Retired grants on existing accounts and roles cannot raise their permission ceiling.
+            if (!$yes || $key === 'personalTaskCreate') continue;
+            // Existing account and role grants for linked tasks keep their original ceiling.
+            if ($key === 'createTasks' ? !$actor->legacyTaskCreationGrant() : !$actor->globalPermission($key)) return false;
         }
         foreach ($data['modules'] ?? [] as $module => $actions) {
             foreach ($actions as $action => $yes) {

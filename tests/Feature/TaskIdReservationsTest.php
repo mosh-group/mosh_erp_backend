@@ -59,7 +59,10 @@ final class TaskIdReservationsTest extends TestCase
         Customer::create(['id'=>'range-customer', 'data'=>['name'=>'شركة الاختبار']]);
         $allocator = $this->actor('allocator', true, true);
         $legacy = $this->actor('legacy-client', true);
-        $legacy->update(['data' => ['moduleOverrides' => ['marketing' => ['view' => true, 'list' => true]]]]);
+        $legacy->update(['data' => [
+            'globalOverrides' => ['createGeneralTasks' => true],
+            'moduleOverrides' => ['marketing' => ['view' => true, 'list' => true]],
+        ]]);
         $this->authenticate($allocator);
         $this->postJson('/api/task-views/reserve', ['count'=>2])->assertOk()->assertJsonPath('data.first', 1);
 

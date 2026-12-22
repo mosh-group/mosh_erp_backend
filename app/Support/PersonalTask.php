@@ -2,14 +2,13 @@
 
 namespace App\Support;
 
-use App\Models\{Employee, Task, User};
-use App\Services\R34\CommandContext;
+use App\Models\{Employee, User};
 
 final class PersonalTask
 {
     public const ORIGIN = 'personal-task';
     public const PUBLISHING = 'publishing';
-    private const CREATE = 'create-personal-task';
+    public const CREATION_DISABLED = 'أُلغي خيار «مهمة لنفسي». يمكنك متابعة مهامك السابقة من «مهامي».';
 
     public static function matches(array $task): bool
     {
@@ -23,11 +22,6 @@ final class PersonalTask
             && (string) ($task['assigneeId'] ?? '') === (string) $actor->employee_id;
     }
 
-    public static function creating(User $actor, array $task): bool
-    {
-        return self::ownedBy($actor, $task) && CommandContext::permits(self::CREATE, (string) $task['id']);
-    }
-
     public static function publishingEmployee(User $actor): ?Employee
     {
         return AccountAccess::allowedActiveEmployee($actor, config('mosh.personal_publishing_accounts', []));
@@ -39,53 +33,6 @@ final class PersonalTask
         return $employee && ($employee->data['department'] ?? '') === SocialSubtaskFlow::PUBLISHING;
     }
 
-    public static function create(User $actor, array $input): array
-    {
-        abort_unless($actor->globalPermission('personalTaskCreate'), 403, 'لا تملك صلاحية إنشاء مهمة لنفسك.');
-        $kind = $input['personalTaskKind'] ?? 'general';
-        if ($kind === self::PUBLISHING) {
-            abort_unless(self::canPublish($actor), 403, 'مهمة النشر الشخصية متاحة لحسابات النشر المخصصة.');
-        }
-
-        $receipt = R19Store::commit($actor, self::CREATE, $input, function (string $transaction) use ($actor, $input, $kind) {
-            $employee = $actor->employee()->lockForUpdate()->first();
-            $department = (string) ($employee?->data['department'] ?? '');
-            abort_unless($employee && R19HrAccess::activeEmployee($employee) && empty($employee->data['archivedAt'])
-                && empty($employee->data['deletedAt'])
-                && $department !== '', 403, 'اربط الحساب بملف موظف نشط ومُحدد القسم أولاً.');
-            abort_if($kind === self::PUBLISHING && $department !== SocialSubtaskFlow::PUBLISHING, 403,
-                'مهمة النشر الشخصية متاحة لموظفي قسم النشر.');
-
-            $id = (string) TaskIdReservations::reserve($actor, 1)['first'];
-            $operation = [
-                'resource' => 'tasks', 'id' => $id, 'action' => 'create',
-                'data' => [
-                    'title' => $input['title'],
-                    'description' => $input['description'] ?? '',
-                    'dueDate' => $input['dueDate'] ?? '',
-                    'department' => $department,
-                    'number' => $id,
-                    'taskNo' => $id,
-                    'origin' => self::ORIGIN,
-                    'personalTaskKind' => $kind,
-                    'assigneeId' => (string) $employee->id,
-                    'assignee' => $employee->data['name'],
-                    'assignmentMode' => 'direct',
-                    'status' => 'in_progress',
-                    'employeeState' => 'new',
-                ],
-            ];
-            $change = CommandContext::run(self::CREATE, $id, fn () => Records::change($actor, $operation, $transaction));
-            $changes = [$change];
-            BusinessRules::afterTransaction($actor, $changes, $transaction);
-            return ['id' => $id];
-        });
-
-        $task = Task::findOrFail($receipt['id'])->document();
-        abort_unless(self::ownedBy($actor, $task) && empty($task['deletedAt']), 404);
-        return RecordAccess::document($actor, 'tasks', $task);
-    }
-
     public static function guard(User $actor, ?array $before, array &$after): void
     {
         $wasPersonal = self::matches($before ?? []);
@@ -95,10 +42,8 @@ final class PersonalTask
             return;
         }
 
-        if ($before === null) {
-            abort_unless(self::creating($actor, $after), 403, 'أنشئ المهمة الشخصية من «مهامي».');
-            return;
-        }
+        // Historical tasks still support execution and review. A new task cannot take this origin.
+        abort_unless($wasPersonal, 403, self::CREATION_DISABLED);
 
         $editable = ['assignee', 'title', 'description', 'dueDate', 'dueRule', 'notes',
             'status', 'employeeState', 'reviewManager', 'returnedForRevision', 'workChat', 'workTiming', 'attachments',
@@ -108,7 +53,7 @@ final class PersonalTask
             abort_if(($after[$field] ?? null) !== ($before[$field] ?? null), 403,
                 'هوية المهمة الشخصية وتكليفها ثابتان، وهي مستقلة عن المبيعات والفوترة.');
         }
-        abort_unless($wasPersonal && $isPersonal && in_array($after['status'] ?? '', ['in_progress', 'completed', 'cancelled'], true),
+        abort_unless($isPersonal && in_array($after['status'] ?? '', ['in_progress', 'completed', 'cancelled'], true),
             403, 'حالة المهمة الشخصية غير صالحة.');
 
         $approved = ($before['status'] ?? '') !== 'completed' && ($after['status'] ?? '') === 'completed';

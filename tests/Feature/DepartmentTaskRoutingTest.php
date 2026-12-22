@@ -43,7 +43,9 @@ final class DepartmentTaskRoutingTest extends TestCase
             'id' => 'user-'.$id, 'name' => $id, 'username' => 'user_'.$id, 'department' => $department,
             'role_id' => 'role_manager', 'employee_id' => $id, 'password' => 'Fixture-strong-password1',
             'active' => true, 'is_root' => false, 'must_change' => false, 'auth_version' => 1, 'version' => 1,
-            'data' => ['moduleOverrides' => ['sales' => ['view' => true, 'list' => true]]],
+            // Routing fixtures create their own tasks before testing distribution.
+            'data' => ['globalOverrides' => ['createGeneralTasks' => true],
+                'moduleOverrides' => ['sales' => ['view' => true, 'list' => true]]],
         ]);
         $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => time()]);
     }
@@ -201,6 +203,10 @@ final class DepartmentTaskRoutingTest extends TestCase
         $this->getJson('/api/task-views/company')->assertForbidden();
 
         $this->postJson('/api/tasks', $this->task('LOCAL'))->assertCreated();
+        $manager = User::findOrFail('user-manager');
+        $manager->update(['data' => [...$manager->data, 'globalOverrides' => []]]);
+        $this->actingAs($manager->fresh());
+        $this->postJson('/api/tasks', $this->task('ANOTHER'))->assertForbidden();
         $this->patchJson('/api/tasks/LOCAL', ['_version' => 1, 'assigneeId' => 'design',
             'assignmentMode' => 'manager_assigned'])->assertOk()->assertJsonPath('data.assigneeId', 'design');
         $this->getJson('/api/tasks/LOCAL')->assertOk()->assertJsonPath('data.assigneeId', 'design');

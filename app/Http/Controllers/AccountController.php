@@ -70,6 +70,7 @@ class AccountController extends Controller
                     'taskScope'=>'required|in:all,department,mine','landing'=>'nullable|string|max:80',
                     'scopeActions'=>'present|array','scopeActions.*'=>'boolean','globals'=>'present|array','globals.*'=>'boolean',
                     'modules'=>'present|array','modules.*'=>'array','modules.*.*'=>'boolean']);
+                unset($v['globals']['personalTaskCreate']);
                 $this->permissionCeiling($r->user(),$v);
                 $row??=new Role(['id'=>'ROLE-'.Str::ulid(),'protected'=>false,'version'=>0]);
                 $row->fill(['name'=>$v['name'],'data'=>$v,'version'=>$row->version+1])->save();
@@ -105,6 +106,8 @@ class AccountController extends Controller
                     'version'=>$row->version+1];
                 if (!empty($v['password'])) { $attrs['password']=$v['password']; $attrs['auth_version']=$row->auth_version+1; }
                 $row->fill($attrs)->save();
+                // The old document may have loaded a different employee or role before reassignment.
+                $row->setRelation('employee', $employee)->setRelation('role', $role);
             }
             Audit::record($r->user(),'security',$kind,$row->id,$id?'update':'create',$before,$row->document());
             return $row->document();
@@ -145,8 +148,22 @@ class AccountController extends Controller
         $u=User::findOrFail($id); abort_if($u->root(),403);
         $this->authorizeTarget($r->user(),$u);
         $v=$r->validate(['globalOverrides'=>'present|array','globalOverrides.*'=>'boolean',
+            'globalOverrides.createGeneralTasks'=>'sometimes|nullable|boolean:strict',
             'moduleOverrides'=>'present|array','moduleOverrides.*'=>'array','moduleOverrides.*.*'=>'boolean','_version'=>'required|integer']);
         abort_unless($v['_version']===$u->version,409);
+        // Older editors do not send this key. Only an explicit null restores the department default.
+        $v['globalOverrides'] ??= [];
+        unset($v['globalOverrides']['personalTaskCreate']);
+        $previous = data_get($u->data, 'globalOverrides.createGeneralTasks');
+        if (!array_key_exists('createGeneralTasks', $v['globalOverrides'])) {
+            if (is_bool($previous)) $v['globalOverrides']['createGeneralTasks'] = $previous;
+        } elseif ($v['globalOverrides']['createGeneralTasks'] === null) {
+            // Clearing a denial can itself grant creation through the department default.
+            if ($previous === false && $u->generalTaskDefault()) {
+                abort_unless($r->user()->canCreateGeneralTask(), 403);
+            }
+            unset($v['globalOverrides']['createGeneralTasks']);
+        }
         $this->permissionCeiling($r->user(),['globals'=>$v['globalOverrides'],'modules'=>$v['moduleOverrides']]);
         $old=$u->document(); unset($v['_version']);
         $u->update(['data'=>array_merge($u->data??[],$v),'version'=>$u->version+1]);
