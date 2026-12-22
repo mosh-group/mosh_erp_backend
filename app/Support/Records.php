@@ -138,6 +138,12 @@ class Records
                 'task_id'=>['taskId'],'item_id'=>['itemId'],'from_warehouse_id'=>['from'],'to_warehouse_id'=>['to'],'warehouse_id'=>['warehouseId'],'request_id'=>['purchaseId','logisticsId']];
             if($resource==='tasks'&&$column==='employee_id')$keys[$column]=['assigneeId'];
             $value=null; foreach ($keys[$column]??[] as $key) if (!empty($new[$key])) { $value=(string)$new[$key]; break; }
+            // Older subtasks may have only the relational link. Archiving or
+            // updating unrelated fields must not detach them from their parent.
+            if ($resource === 'tasks' && $column === 'parent_id' && !$value && $row?->parent_id
+                && empty($old['parentTaskId']) && !array_key_exists('parentTaskId', $input)) {
+                $value = $row->parent_id;
+            }
             if ($resource === 'invoices' && $column === 'customer_id') {
                 if (\App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $id)
                     || \App\Services\R34\CommandContext::permits(CustomerPackages::DRAFT_CONTEXT, (string) $id)) {

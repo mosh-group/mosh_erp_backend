@@ -187,6 +187,29 @@ final class MoshCancellationApprovalTest extends TestCase
         $this->assertSame('cancelled', $task->fresh()->status);
     }
 
+    public function test_legacy_subtask_keeps_its_parent_when_archived_and_restored(): void
+    {
+        $this->signIn($this->generalManager);
+        $parent = $this->task('parent');
+        $child = $this->task('child');
+        $child->update(['parent_id' => $parent->id]);
+        $command = fn (Task $task, string $key) => [
+            'taskId' => $task->id, '_version' => $task->fresh()->version,
+            'reason' => 'Archive test', 'requestId' => $key,
+        ];
+
+        $this->postJson(self::ARCHIVE.'/cancel', $command($parent, 'parent-first'))->assertConflict();
+        $this->postJson(self::ARCHIVE.'/cancel', $command($child, 'archive-child'))->assertOk();
+        $this->assertSame($parent->id, $child->fresh()->parent_id);
+        $this->postJson(self::ARCHIVE.'/cancel', $command($parent, 'archive-parent'))->assertOk();
+        $this->postJson(self::ARCHIVE.'/restore', $command($child, 'child-first'))->assertConflict();
+        $this->postJson(self::ARCHIVE.'/restore', $command($parent, 'restore-parent'))->assertOk();
+        $this->postJson(self::ARCHIVE.'/restore', $command($child, 'restore-child'))->assertOk();
+        $this->assertSame($parent->id, $child->fresh()->parent_id);
+        $this->getJson('/api/task-views/family/'.$parent->id)->assertOk()
+            ->assertJsonFragment(['parentTaskId' => $parent->id]);
+    }
+
     public function test_only_configured_general_manager_can_cancel_and_restore_a_running_task(): void
     {
         $task = $this->task('restore');

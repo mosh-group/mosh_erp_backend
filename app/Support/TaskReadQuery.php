@@ -517,9 +517,15 @@ final class TaskReadQuery
 
         $root = $selected;
         $ancestors = [(string)$root->id => true];
-        while (!empty($root->data['parentTaskId'])) {
-            $parent = Task::find((string)$root->data['parentTaskId']);
+        while (true) {
+            $documentParent = $root->data['parentTaskId'] ?? null;
+            $parentId = $documentParent ?: $root->parent_id;
+            if (!$parentId) break;
+            $parent = Task::find((string)$parentId);
             if (!$parent || isset($ancestors[(string)$parent->id])) break;
+            // A legacy column-only link must not reveal a private parent's other children.
+            if (!$documentParent && (!empty($parent->data['deletedAt'])
+                || !RecordAccess::readable($user, 'tasks', $parent->document(), 'details'))) break;
             $root = $parent;
             $ancestors[(string)$root->id] = true;
         }
@@ -553,7 +559,15 @@ final class TaskReadQuery
         }
 
         $family[(string)$selected->id] = $selected;
-        return $this->documents($user, $family);
+        $documents = $this->documents($user, $family);
+        // Only project missing links between two readable records in this response.
+        foreach ($documents as $index => $document) {
+            $parentId = $family[$document['id']]->parent_id ?? null;
+            if (empty($document['parentTaskId']) && $parentId && isset($family[$parentId]) && $parentId !== $document['id']) {
+                $documents[$index]['parentTaskId'] = (string)$parentId;
+            }
+        }
+        return $documents;
     }
 
     private function undeleted(): Builder
