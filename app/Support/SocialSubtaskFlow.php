@@ -74,7 +74,8 @@ final class SocialSubtaskFlow
             || in_array($task['keyAccountFlow']['status'] ?? '', ['pending','approved'], true)) return null;
         if (empty($task['assigneeId']) && ($task['employeeState'] ?? '') === 'new'
             && self::manager($actor, self::MARKETING)) return 'distribution';
-        if (RecordAccess::taskOwn($actor, $task) && self::canReceiveSocialTasks($actor)) {
+        if (RecordAccess::taskOwn($actor, $task) && self::canReceiveSocialTasks($actor)
+            && !self::manager($actor, self::MARKETING)) {
             return 'key_account';
         }
         if (($task['employeeState'] ?? '') !== 'submitted' || !self::manager($actor, self::MARKETING)) return null;
@@ -149,10 +150,19 @@ final class SocialSubtaskFlow
         return 'ready';
     }
 
+    /** A return is a personal assignment, even if the current manager also runs other departments. */
+    private static function canTakeMarketingRevision(User $user): bool
+    {
+        return self::manager($user, self::MARKETING)
+            && !in_array($user->employee_id, config('mosh.personal_publishing_accounts', []), true)
+            && $user->allows('marketing', 'status')
+            && RecordAccess::taskDepartmentAccess($user, self::MARKETING, 'details') !== 'none';
+    }
+
     public static function canReceiveSocialTasks(User $user): bool
     {
         return $user->active && !$user->must_change && $user->employee_id && $user->employee
-            && self::marketingStaff($user->employee)
+            && (self::marketingStaff($user->employee) || self::canTakeMarketingRevision($user))
             && self::marketingAvailability($user->employee, $user) === 'ready';
     }
 
@@ -204,19 +214,22 @@ final class SocialSubtaskFlow
     }
 
     /** Managers get availability hints. Publishers only get the names and IDs of valid recipients. */
-    public static function marketingDirectory(?array $ordinaryReturn = null): array
+    public static function marketingDirectory(?array $publishingReturn = null): array
     {
-        return Setting::readOnlySnapshot(function () use ($ordinaryReturn) {
+        return Setting::readOnlySnapshot(function () use ($publishingReturn) {
             // A transferred employee's indexed department can lag behind their HR document.
             // The model projects only known legacy employees into the current department.
-            $staff = Employee::whereIn('data->department', [self::MARKETING, ...SocialDepartments::FORMER])
-                ->with(['account' => fn ($relation) => $relation->chaperone('employee')->with('role')])
-                ->get()->filter(self::marketingStaff(...));
+            $query = Employee::whereIn('data->department', [self::MARKETING, ...SocialDepartments::FORMER]);
+            $manager = $publishingReturn !== null ? (DepartmentManagers::effective()[self::MARKETING] ?? '') : '';
+            if ($manager !== '') $query->orWhere('id', $manager);
+            $staff = $query->with(['account' => fn ($relation) => $relation->chaperone('employee')->with('role')])
+                ->get()->filter(fn (Employee $person) => self::marketingStaff($person)
+                    || ($person->id === $manager && $person->account && self::canTakeMarketingRevision($person->account)));
             $groups = $staff->groupBy(fn (Employee $person) => self::marketingAvailability($person, $person->account));
             $ready = $groups->get('ready', collect());
-            if ($ordinaryReturn !== null) {
+            if ($publishingReturn !== null && empty($publishingReturn['socialFlow'])) {
                 $ready = $ready->filter(fn (Employee $person) => RecordAccess::canExecuteTaskFromDetails(
-                    $person->account, array_replace($ordinaryReturn, [
+                    $person->account, array_replace($publishingReturn, [
                         'department' => self::MARKETING, 'assigneeId' => (string) $person->id,
                         'assignmentMode' => 'follow_up', 'employeeState' => 'new',
                     ])));
@@ -309,9 +322,9 @@ final class SocialSubtaskFlow
     }
 
     /** Re-read the same directory on submit, including transfers since the dialog opened. */
-    private static function selectedNames(mixed $ids): array
+    private static function selectedNames(mixed $ids, ?array $publishingReturn = null): array
     {
-        $names = array_column(self::marketingDirectory()['marketingEmployees'], 'name', 'id');
+        $names = array_column(self::marketingDirectory($publishingReturn)['marketingEmployees'], 'name', 'id');
         abort_unless(is_array($ids) && count($ids) <= count($names),
             422, 'اختر موظفاً أو أكثر من قائمة موظفي التسويق المتاحين.');
         Validator::make(['ids' => $ids], ['ids' => 'required|array|list|min:1', 'ids.*' => 'required|string|distinct:strict'])->validate();
@@ -521,7 +534,7 @@ final class SocialSubtaskFlow
                 fn (array $person) => $person['id'] !== (string) $actor->employee_id));
         }
         if (in_array('publish_return', $actions, true)) {
-            $data['marketingEmployees'] = self::marketingDirectory()['marketingEmployees'];
+            $data['marketingEmployees'] = self::marketingDirectory($task)['marketingEmployees'];
             $data['requesterName'] = array_column($data['marketingEmployees'], 'name', 'id')[$data['keyAccountId'] ?? ''] ?? '';
         }
         if (array_intersect(['publish', 'complete'], $actions)) {
@@ -742,7 +755,7 @@ final class SocialSubtaskFlow
             case 'publish_return':
                 // Old clients and the default choice both return to the actual submitter.
                 if ($id === '') $id = self::requesterId($flow);
-                else self::selectedNames([$id]);
+                else self::selectedNames([$id], $task);
                 // A revised asset must pass Marketing approval again.
                 $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
                 $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';

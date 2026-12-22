@@ -612,7 +612,7 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('SHARIF');
         $options = $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.requesterName', 'KEY')
             ->assertJsonPath('data.keyAccountId', 'E-KEY')->json('data.marketingEmployees');
-        $expected = $former ? ['KEY', 'OTHER'] : ['KEY', 'OTHER', 'UNLISTED'];
+        $expected = $former ? ['KEY', 'OTHER', 'MANAGER'] : ['KEY', 'OTHER', 'UNLISTED', 'MANAGER'];
         $this->assertEqualsCanonicalizing(array_map(fn ($name) => ['id' => 'E-'.$name, 'name' => $name], $expected), $options);
         $this->command('publish_return', $return)->assertOk();
         $once = $this->task()->getRawOriginal();
@@ -643,6 +643,53 @@ final class SocialMainFlowTest extends TestCase
         $this->assertDatabaseCount('tasks', 1);
     }
 
+    public function test_manager_can_personally_revise_a_package_item_and_approve_it_before_publication(): void
+    {
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'Page', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
+            'budget' => '150', 'currency' => 'USD', 'requestId' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'post']);
+        $this->assertNotContains('E-MANAGER', $this->getJson(self::FLOW)->assertOk()->json('data.marketingEmployees.*.id'));
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonFragment(['id' => 'E-MANAGER', 'name' => 'MANAGER']);
+        $this->command('publish_return', ['employeeId' => 'E-MANAGER', 'note' => 'عدّل النص'])->assertOk();
+        $this->assertStage('key_account', 'E-MANAGER');
+        $this->loginAs('MANAGER');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', true)
+            ->assertJsonPath('data.canExecuteMarketingAssignment', true)->assertJsonPath('data.marketingTasksOnly', false);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+        $this->getJson('/api/r19/notifications')->assertOk()
+            ->assertJsonFragment(['title' => 'إرجاع من النشر: Post', 'body' => 'سبب الإرجاع: عدّل النص']);
+        $this->patchTask(['employeeState' => 'working'])->assertOk();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route', 'review']);
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->assertStage('approval', 'E-MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.requesterName', 'MANAGER')
+            ->assertJsonPath('data.packageBudget.remainingAmount', '150.00');
+        $this->command('publish_return', ['note' => 'تعديل إضافي'])->assertOk();
+        $this->assertStage('key_account', 'E-MANAGER');
+        $this->loginAs('MANAGER');
+        $this->command('review')->assertOk();
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish', ['spentAmount' => '0'])->assertOk();
+        $this->assertStage('published', 'E-MANAGER');
+        $this->loginAs('MANAGER');
+        $this->command('complete')->assertOk();
+        $this->assertSame('completed', $this->task()->data['socialFlow']['stage']);
+        $this->assertDatabaseCount('tasks', 1);
+    }
+
     public function test_return_for_revision_rechecks_recipient_and_rejects_unauthorized_targets_without_changes(): void
     {
         $this->createMain();
@@ -653,9 +700,10 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('MANAGER');
         $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
         $this->loginAs('FIRAS');
-        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(3, 'data.marketingEmployees')
+        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(4, 'data.marketingEmployees')
             ->assertJsonFragment(['id' => 'E-OTHER', 'name' => 'OTHER']);
         User::whereKey('U-OTHER')->update(['active' => false]);
+        User::whereKey('U-MANAGER')->update(['active' => false]);
         $before = $this->task()->getRawOriginal();
         foreach (['E-MANAGER', 'E-DESIGNER', 'E-SHARIF', 'E-OTHER', 'missing'] as $id) {
             $this->command('publish_return', ['employeeId' => $id, 'note' => 'تعديل'])->assertUnprocessable();

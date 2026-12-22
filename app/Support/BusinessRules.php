@@ -383,7 +383,10 @@ class BusinessRules
             $finishedOwnPublication = $justSubmitted && ($old['personalTaskKind'] ?? '') === PersonalTask::PUBLISHING
                 && PersonalTask::ownedBy($a, $old) && User::departmentApp($department) === 'social'
                 && PersonalTask::canPublish($a);
-            $managerFinishedOwnTask = $justSubmitted && !PurchaseExecutiveReview::isRouted($d)
+            // Submitting a Publishing correction still needs an explicit approval, even for the manager.
+            $requiresPublishingApproval = $department === SocialSubtaskFlow::MARKETING
+                && !empty($old['followUp']['publishingRevision']);
+            $managerFinishedOwnTask = $justSubmitted && !$requiresPublishingApproval && !PurchaseExecutiveReview::isRouted($d)
                 && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')
                 && ($old['parentTaskId'] ?? '') === ($d['parentTaskId'] ?? '')

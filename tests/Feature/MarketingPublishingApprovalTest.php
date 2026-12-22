@@ -112,9 +112,10 @@ final class MarketingPublishingApprovalTest extends TestCase
             ->assertJsonPath('data.senderId', 'author')->json('data.marketingEmployees');
         $this->assertContains(['id' => 'author', 'name' => 'author'], $options);
         $this->assertContains(['id' => 'editor', 'name' => 'editor'], $options);
+        $this->assertContains(['id' => 'lead', 'name' => 'lead'], $options);
         foreach ($options as $person) {
             $this->assertEqualsCanonicalizing(['id', 'name'], array_keys($person));
-            $this->assertNotContains($person['id'], ['operator', 'publisher', 'designer', 'lead']);
+            $this->assertNotContains($person['id'], ['operator', 'publisher', 'designer']);
         }
 
         $request = ['version' => $version, 'requestId' => (string) Str::uuid(), 'note' => 'قياس الفيديو غير مناسب'];
@@ -141,6 +142,47 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->signIn('author');
         $this->getJson($url)->assertOk()->assertJsonPath('data.followUpActions', ['reroute'])
             ->assertJsonPath('data.followUpDestinations', ['التصميم']);
+    }
+
+    public function test_manager_receives_own_revision_and_explicitly_approves_it_for_publication(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->followUp(['employeeId' => 'lead', 'note' => 'تعديل المقاس'])->assertOk();
+        $this->signIn('lead');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID)
+            ->assertJsonPath('data.0.assigneeId', 'lead')->assertJsonPath('data.0.followUp.stage', 'returned');
+        $this->patchJson($url, ['_version' => 4, 'employeeState' => 'working'])->assertOk();
+        $this->patchJson($url, ['_version' => 5, 'employeeState' => 'submitted'])->assertOk();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.department', 'التسويق')
+            ->assertJsonPath('data.employeeState', 'submitted')->assertJsonPath('data.status', 'in_progress')
+            ->assertJsonPath('data.canApproveForPublishing', true);
+        $this->approve(['version' => 6])->assertOk();
+        $this->assertSame('النشر', $task->fresh()->department);
+        $this->assertNull($task->fresh()->employee_id);
+        $this->signIn('publisher');
+        $this->patchJson($url, ['_version' => 7, 'assignmentMode' => 'manager_assigned', 'assigneeId' => 'operator'])->assertOk();
+        $this->signIn('operator');
+        $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options')->assertOk()
+            ->assertJsonPath('data.senderId', 'lead');
+        $this->followUp(['version' => 8, 'note' => 'تعديل إضافي'])->assertOk();
+        $this->assertSame('lead', $task->fresh()->employee_id);
+    }
+
+    public function test_return_rechecks_the_current_marketing_manager_even_with_a_different_hr_department(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $setting = Setting::findOrFail('department-managers');
+        $original = $setting->value;
+        $setting->update(['value' => ['التسويق' => 'designer'] + $original]);
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options';
+        $ids = $this->getJson($url)->assertOk()->json('data.marketingEmployees.*.id');
+        $this->assertContains('designer', $ids);
+        $this->assertSame(array_unique($ids), $ids);
+        $setting->update(['value' => $original]);
+        $this->followUp(['employeeId' => 'designer', 'note' => 'مقاس جديد'])->assertUnprocessable();
+        $this->assertSame('operator', $task->fresh()->employee_id);
+        $this->assertNotContains('designer', $this->getJson($url)->assertOk()->json('data.marketingEmployees.*.id'));
     }
 
     public function test_an_alternate_marketing_employee_can_correct_and_resubmit_for_fresh_approval(): void
@@ -185,8 +227,10 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->followUp(['note' => 'تصحيح', 'employeeIds' => ['author', 'editor']])->assertUnprocessable();
         $this->followUp(['version' => 2, 'note' => 'تصحيح'])->assertConflict();
         User::findOrFail('u-editor')->update(['active' => false]);
+        User::findOrFail('u-lead')->update(['data' => ['moduleOverrides' => ['marketing' => ['status' => false]]]]);
         User::findOrFail('u-author')->update(['data' => ['moduleOverrides' => ['marketing' => ['status' => false]]]]);
         $options = $this->getJson($url)->assertOk()->json('data.marketingEmployees');
+        $this->assertNotContains('lead', array_column($options, 'id'));
         $this->assertNotContains('editor', array_column($options, 'id'));
         $this->assertNotContains('author', array_column($options, 'id'));
         $this->followUp(['note' => 'تصحيح'])->assertUnprocessable();
