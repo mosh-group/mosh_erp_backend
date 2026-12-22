@@ -3,7 +3,7 @@ namespace App\Http\Controllers;
 use App\Models\{User,Employee,Role,Setting,AuditEvent};
 use App\Models\WebPushSubscription;
 use App\Http\Middleware\ApiSession;
-use App\Support\Audit;
+use App\Support\{Audit,SessionIdle};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{Auth,DB,Hash,Validator};
 use Illuminate\Support\Str;
@@ -14,10 +14,6 @@ class AuthController extends Controller
     public function status(Request $r) {
         $authenticated = ApiSession::valid($r);
         $account = $authenticated ? $r->user() : null;
-        if ($account && Auth::viaRemember()) {
-            // Renew the browser cookie only on the stateful sign-in endpoint.
-            Auth::login($account, true);
-        }
 
         return $this->ok(['setupRequired'=>!User::exists(),'setupAllowed'=>(bool)config('mosh.allow_setup'),
             'authenticated'=>$authenticated,'accountId'=>$account?->id,'csrfToken'=>csrf_token(),
@@ -27,15 +23,30 @@ class AuthController extends Controller
 
     public function sessionStatus(Request $r) {
         $account = $r->user();
-        $authenticated = ApiSession::valid($r);
+        $idleSeconds = ApiSession::idleSeconds($r);
+        $authenticated = $idleSeconds > 0;
 
         return $this->ok([
             'authenticated' => $authenticated,
             'accountId' => $authenticated ? $account->id : null,
             'frozen' => $account !== null && !$account->active,
-            ...($authenticated && Auth::viaRemember() ? ['resumeRequired' => true] : []),
+            ...($r->query('idle') === '1' ? ['idleSeconds' => $idleSeconds] : []),
         ])->header('Cache-Control', 'private, no-store');
     }
+
+    public function activity(Request $request)
+    {
+        // ApiSession verified the previous deadline and the tab's account first.
+        // Only this explicit signal can renew an existing sign-in.
+        $request->session()->put('last_activity', now()->getTimestamp());
+        if (!$request->user()->must_change) {
+            WebPushSubscription::extendFromSession($request->session(), $request->user());
+        }
+
+        return $this->ok(['idleSeconds' => SessionIdle::limitSeconds()])
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function setup(Request $r) {
         abort_unless(config('mosh.allow_setup'),403,'الإعداد الأولي غير متاح.');
         $v=$r->validate(['name'=>'required|string|max:150','username'=>'required|string|min:3|max:80|regex:/^[\pL\pN_.@-]+$/u',
@@ -75,9 +86,7 @@ class AuthController extends Controller
     }
     private function session(Request $r, User $u): void {
         WebPushSubscription::revokeSession($r->session());
-        // Never remember a temporary password or leave another account's cookie in place.
-        if ($u->must_change) Auth::logoutCurrentDevice();
-        Auth::login($u, !$u->must_change);
+        Auth::login($u, false);
         ApiSession::bindAccount($r, $u);
     }
     public function logout(Request $r) {
@@ -127,10 +136,11 @@ class AuthController extends Controller
         if ($r->isMethod('PATCH')) {
             $v=$r->validate(['minLength'=>'sometimes|integer|between:6,128','maxAttempts'=>'sometimes|integer|between:1,20',
                 'lockMinutes'=>'sometimes|integer|between:1,1440','sessionMinutes'=>'sometimes|integer|between:5,10080','forceNewPassword'=>'sometimes|boolean']);
-            $old=$s->value; $v=array_replace($old,$v); $s->update(['value'=>$v,'version'=>$s->version+1]);
+            // Older clients may send their former eight-hour default.
+            $old=$s->value; $v=SessionIdle::policy(array_replace($old,$v)); $s->update(['value'=>$v,'version'=>$s->version+1]);
             Audit::record($r->user(),'security','settings','security','update',$old,$v);
         }
-        return $this->ok($s->value);
+        return $this->ok(SessionIdle::policy($s->value));
     }
     public function audit(Request $r) {
         abort_unless($r->user()->globalPermission('auditLog'),403);

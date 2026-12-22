@@ -4,6 +4,7 @@ use App\Models\Role;
 use App\Models\Setting;
 use App\Models\Warehouse;
 use App\Models\FieldTemplate;
+use App\Support\SessionIdle;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
 class DatabaseSeeder extends Seeder
@@ -20,7 +21,7 @@ class DatabaseSeeder extends Seeder
             'employment-contract-templates'=>['version'=>1,'common'=>[],'types'=>[]],
             'executive-report-reviews'=>[], 'wisdom'=>['mode'=>'daily','hours'=>6,'anchor'=>now()->getTimestampMs(),'offset'=>0],
             'purchasing'=>[], 'finance'=>['lockedThrough'=>''], 'finance-chart'=>[], 'finance-links'=>[], 'print-defaults'=>[], 'ui-controls'=>[],
-            'security'=>['minLength'=>6,'maxAttempts'=>5,'lockMinutes'=>10,'sessionMinutes'=>480,'forceNewPassword'=>true],
+            'security'=>['minLength'=>6,'maxAttempts'=>5,'lockMinutes'=>10,'sessionMinutes'=>SessionIdle::MAX_MINUTES,'forceNewPassword'=>true],
             'audit-cutoff'=>[],
         ];
         foreach ($settings as $id=>$value) Setting::firstOrCreate(['id'=>$id],['value'=>$value,'version'=>1]);

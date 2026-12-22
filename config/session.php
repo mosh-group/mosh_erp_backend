@@ -1,5 +1,6 @@
 <?php
 
+use App\Support\SessionIdle;
 use Illuminate\Support\Str;
 
 return [
@@ -32,9 +33,11 @@ return [
     |
     */
 
-    'lifetime' => env('SESSION_LIFETIME', 120),
+    // Keep storage available for the full interactive window. ApiSession checks
+    // real user activity separately from the session driver's request timestamps.
+    'lifetime' => max(SessionIdle::MAX_MINUTES, (int) env('SESSION_LIFETIME', SessionIdle::MAX_MINUTES)),
 
-    'expire_on_close' => env('SESSION_EXPIRE_ON_CLOSE', false),
+    'expire_on_close' => true,
 
     /*
     |--------------------------------------------------------------------------

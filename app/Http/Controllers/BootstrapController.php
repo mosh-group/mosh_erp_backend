@@ -2,7 +2,7 @@
 namespace App\Http\Controllers;
 use App\Models\{Setting,Role};
 use App\Services\R34\Hierarchy;
-use App\Support\{AccountAccess,TaskReadQuery};
+use App\Support\{AccountAccess,SessionIdle,TaskReadQuery};
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -83,7 +83,7 @@ class BootstrapController extends Controller
         );
         return $this->ok(['state'=>$state,'settings'=>$settings,'reportingHierarchy'=>$reportingHierarchy,
             'departmentManagerCoverage'=>$u->must_change?null:\App\Support\DepartmentManagers::view($u),'loadedResources'=>$loaded,'user'=>$u->document(),'roles'=>$roles->map(fn($x)=>$x->document())->values(),
-            'users'=>$users->map(fn($x)=>$x->document())->values(),'security'=>$u->root()?Setting::valueOf('security'):Arr::only(Setting::valueOf('security'),['minLength']),
+            'users'=>$users->map(fn($x)=>$x->document())->values(),'security'=>$u->root()?SessionIdle::policy(Setting::valueOf('security')):Arr::only(Setting::valueOf('security'),['minLength']),
             'revision'=>DB::table('app_locks')->where('id','business')->value('revision'),'csrfToken'=>csrf_token(),
             'resources'=>array_map(fn($s)=>Arr::only($s,['statePath','mode']),config('mosh.spec.resources')),
             'settingPaths'=>array_map(fn($s)=>$s['path'],$settingSpecs)]);

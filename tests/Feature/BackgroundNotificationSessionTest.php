@@ -49,15 +49,14 @@ final class BackgroundNotificationSessionTest extends TestCase
         }
     }
 
-    public function test_foreground_and_other_requests_still_update_session_activity(): void
+    public function test_unmarked_reads_cannot_renew_session_activity(): void
     {
         $lastActivity = time() - 60;
         $routes = [...self::NOTIFICATION_ROUTES, '/api/communication/directory?background=1'];
 
         foreach ($routes as $route) {
             $this->signInWithActivityAt($lastActivity);
-            $this->getJson($route)->assertOk()->assertSessionHas('last_activity',
-                fn ($timestamp) => is_int($timestamp) && $timestamp > $lastActivity);
+            $this->getJson($route)->assertOk()->assertSessionHas('last_activity', $lastActivity);
         }
     }
 

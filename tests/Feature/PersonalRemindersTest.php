@@ -23,12 +23,12 @@ final class PersonalRemindersTest extends TestCase
     private function login(string $role = 'role_employee'): User
     {
         $actor = User::create([
-            'id' => (string) Str::ulid(), 'username' => (string) Str::ulid(), 'name' => 'Reminders test',
+            'id' => (string) Str::ulid(), 'username' => strtolower((string) Str::ulid()), 'name' => 'Reminders test',
             'role_id' => $role, 'department' => 'الإدارة', 'is_root' => $role === 'app_programmer',
             'auth_version' => 1, 'active' => true, 'must_change' => false, 'password' => 'Fixture-password-123!',
             'data' => [], 'version' => 1,
         ]);
-        $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => time()]);
+        $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => now()->getTimestamp()]);
         return $actor;
     }
 
@@ -160,8 +160,8 @@ final class PersonalRemindersTest extends TestCase
 
     public function test_recurring_completion_stays_in_place_and_reopening_does_not_duplicate_the_series(): void
     {
-        $this->login();
         $this->travelTo(CarbonImmutable::parse('2027-01-31T12:00:00Z'));
+        $actor = $this->login();
         $id = $this->create(0, 'Monthly', '2027-01-30T22:00:00.000Z', 'monthly')[0]['id']; // Jan 31, 01:00 Damascus
         $this->create(1, 'Normal');
         $first = $this->action(2, 'complete', ['id' => $id]);
@@ -173,6 +173,7 @@ final class PersonalRemindersTest extends TestCase
         $this->action(3, 'edit', ['id' => $id, 'title' => 'Renamed', 'repeat' => 'monthly', 'dueAt' => $first[0]['dueAt']]);
         $this->action(4, 'snooze', ['id' => $id, 'dueAt' => '2027-03-01T12:00:00.000Z']);
         $this->travelTo(CarbonImmutable::parse('2027-03-01T12:01:00Z'));
+        $this->postJson('/api/auth/login', ['username' => $actor->username, 'password' => 'Fixture-password-123!'])->assertOk();
         $second = $this->action(5, 'complete', ['id' => $id]);
         $this->assertSame('2027-03-30T22:00:00.000Z', $second[0]['dueAt']);
         $all = $this->action(6, 'reopen', ['id' => $first[2]['id']]);
