@@ -203,17 +203,25 @@ final class SocialSubtaskFlow
         return array_values($members);
     }
 
-    /** Manager-only options. Explain an empty list without exposing individual account details. */
-    public static function marketingDirectory(): array
+    /** Managers get availability hints. Publishers only get the names and IDs of valid recipients. */
+    public static function marketingDirectory(?array $ordinaryReturn = null): array
     {
-        return Setting::readOnlySnapshot(function () {
+        return Setting::readOnlySnapshot(function () use ($ordinaryReturn) {
             // A transferred employee's indexed department can lag behind their HR document.
             // The model projects only known legacy employees into the current department.
             $staff = Employee::whereIn('data->department', [self::MARKETING, ...SocialDepartments::FORMER])
                 ->with(['account' => fn ($relation) => $relation->chaperone('employee')->with('role')])
                 ->get()->filter(self::marketingStaff(...));
             $groups = $staff->groupBy(fn (Employee $person) => self::marketingAvailability($person, $person->account));
-            $employees = $groups->get('ready', collect())->map(self::person(...))->sortBy('name')->values()->all();
+            $ready = $groups->get('ready', collect());
+            if ($ordinaryReturn !== null) {
+                $ready = $ready->filter(fn (Employee $person) => RecordAccess::canExecuteTaskFromDetails(
+                    $person->account, array_replace($ordinaryReturn, [
+                        'department' => self::MARKETING, 'assigneeId' => (string) $person->id,
+                        'assignmentMode' => 'follow_up', 'employeeState' => 'new',
+                    ])));
+            }
+            $employees = $ready->map(self::person(...))->sortBy('name')->values()->all();
             $availability = collect(['ready', 'publishing_account', 'account_unavailable', 'no_linked_account'])
                 ->first(fn ($key) => $groups->has($key)) ?? 'no_staff';
             return [
@@ -512,6 +520,10 @@ final class SocialSubtaskFlow
             $data['publishers'] = array_values(array_filter(self::publishers(),
                 fn (array $person) => $person['id'] !== (string) $actor->employee_id));
         }
+        if (in_array('publish_return', $actions, true)) {
+            $data['marketingEmployees'] = self::marketingDirectory()['marketingEmployees'];
+            $data['requesterName'] = array_column($data['marketingEmployees'], 'name', 'id')[$data['keyAccountId'] ?? ''] ?? '';
+        }
         if (array_intersect(['publish', 'complete'], $actions)) {
             $budget = CustomerPackages::publishingBudget($task);
             if ($budget) {
@@ -728,7 +740,9 @@ final class SocialSubtaskFlow
                 $text = 'حوّل موظف النشر المهمة إلى زميل في قسم النشر';
                 break;
             case 'publish_return':
-                $id = self::requesterId($flow);
+                // Old clients and the default choice both return to the actual submitter.
+                if ($id === '') $id = self::requesterId($flow);
+                else self::selectedNames([$id]);
                 // A revised asset must pass Marketing approval again.
                 $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
                 $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';

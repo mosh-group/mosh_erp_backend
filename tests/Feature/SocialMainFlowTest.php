@@ -557,7 +557,8 @@ final class SocialMainFlowTest extends TestCase
         ])->assertCreated()->json('data.id');
         $this->loginAs('MANAGER');
         $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'post']);
-        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        // The second recipient actually submitted the work, so they are the default even after a transfer.
+        $this->command('distribute', ['employeeIds' => ['E-OTHER', 'E-KEY']])->assertOk();
         $this->loginAs('KEY');
         $this->command('review')->assertOk();
         $this->loginAs('MANAGER');
@@ -565,6 +566,8 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('FIRAS');
         $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertOk();
         $this->loginAs('SHARIF');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.keyAccountId', 'E-KEY')
+            ->assertJsonPath('data.requesterName', 'KEY');
         $this->command('publish_return', ['note' => '  '])->assertUnprocessable();
         $this->command('publish_return', ['note' => 'القياس', 'spentAmount' => '70'])->assertUnprocessable();
         $this->command('publish_return', ['note' => 'القياس غير مناسب'])->assertOk();
@@ -587,6 +590,90 @@ final class SocialMainFlowTest extends TestCase
         $this->command('publish', ['spentAmount' => '0'])->assertOk();
         $this->assertStage('published', 'E-KEY');
         $this->assertDatabaseCount('tasks', 1);
+    }
+
+    #[DataProvider('rosters')]
+    public function test_current_publisher_can_choose_a_different_marketing_worker_for_revision(bool $former): void
+    {
+        if ($former) $this->useFormerDepartment();
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $recipient = $former ? 'OTHER' : 'UNLISTED';
+        $return = ['employeeId' => 'E-'.$recipient, 'note' => 'تعديل مقاس الصورة', 'requestId' => (string) Str::uuid(),
+            'version' => $this->task()->version];
+        $this->command('publish_return', $return)->assertNotFound();
+        $this->loginAs('SHARIF');
+        $options = $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.requesterName', 'KEY')
+            ->assertJsonPath('data.keyAccountId', 'E-KEY')->json('data.marketingEmployees');
+        $expected = $former ? ['KEY', 'OTHER'] : ['KEY', 'OTHER', 'UNLISTED'];
+        $this->assertEqualsCanonicalizing(array_map(fn ($name) => ['id' => 'E-'.$name, 'name' => $name], $expected), $options);
+        $this->command('publish_return', $return)->assertOk();
+        $once = $this->task()->getRawOriginal();
+        $this->command('publish_return', $return)->assertOk();
+        $this->assertSame($once, $this->task()->getRawOriginal());
+        $this->assertStage('key_account', 'E-'.$recipient);
+        $flow = $this->task()->data['socialFlow'];
+        $this->assertSame('E-'.$recipient, $flow['keyAccountId']);
+        $this->assertSame(['E-'.$recipient], $flow['keyAccountIds']);
+        $this->assertSame($return['note'], $flow['handoffNote']);
+        foreach (['approvedBy', 'approvedAt', 'publisherId', 'publishedAt', 'spentAmount'] as $field) {
+            $this->assertArrayNotHasKey($field, $flow);
+        }
+        $this->loginAs('KEY');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->loginAs($recipient);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
+        $this->getJson('/api/r19/notifications')->assertOk()
+            ->assertJsonFragment(['title' => 'إرجاع من النشر: Post', 'body' => 'سبب الإرجاع: '.$return['note']]);
+        $this->command('publish', ['spentAmount' => '0'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.requesterName', $recipient);
+        $this->command('publish_return', ['note' => 'تعديل إضافي'])->assertOk();
+        $this->assertStage('key_account', 'E-'.$recipient);
+        $this->assertDatabaseCount('tasks', 1);
+    }
+
+    public function test_return_for_revision_rechecks_recipient_and_rejects_unauthorized_targets_without_changes(): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonCount(3, 'data.marketingEmployees')
+            ->assertJsonFragment(['id' => 'E-OTHER', 'name' => 'OTHER']);
+        User::whereKey('U-OTHER')->update(['active' => false]);
+        $before = $this->task()->getRawOriginal();
+        foreach (['E-MANAGER', 'E-DESIGNER', 'E-SHARIF', 'E-OTHER', 'missing'] as $id) {
+            $this->command('publish_return', ['employeeId' => $id, 'note' => 'تعديل'])->assertUnprocessable();
+        }
+        foreach ([['note' => '  '], ['note' => "\u{200B}\u{00A0}"], ['spentAmount' => '10'], ['currency' => 'USD'],
+            ['employeeIds' => ['E-KEY']], ['department' => self::MARKETING]] as $invalid) {
+            $this->command('publish_return', $invalid + ['employeeId' => 'E-UNLISTED', 'note' => 'تعديل'])->assertUnprocessable();
+        }
+        $this->assertSame($before, $this->task()->getRawOriginal());
+        $this->assertEqualsCanonicalizing(['E-KEY', 'E-UNLISTED'],
+            $this->getJson(self::FLOW)->assertOk()->json('data.marketingEmployees.*.id'));
+
+        // Losing the original requester must not redirect a return without an explicit choice.
+        User::whereKey('U-KEY')->update(['active' => false]);
+        $this->command('publish_return', ['note' => 'تعديل'])->assertConflict();
+        $this->assertSame($before, $this->task()->getRawOriginal());
+        $this->command('publish_return', ['employeeId' => 'E-UNLISTED', 'note' => 'تعديل'])->assertOk();
+        $this->assertStage('key_account', 'E-UNLISTED');
     }
 
     public function test_package_and_subtask_distribution_follow_hr_profiles_even_when_department_indexes_are_stale(): void
