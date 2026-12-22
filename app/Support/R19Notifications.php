@@ -114,12 +114,16 @@ final class R19Notifications
         $before = self::taskRecipients($previous ?? []);
         $after = self::taskRecipients($task ?? []);
         $visible = $task !== null && self::routineTaskVisible($task);
-        foreach (array_diff($before, $visible ? $after : []) as $former) {
+        // One person can manage both queues. Moving between them is still a new assignment.
+        $queueChanged = ($previous['department'] ?? '') !== ($task['department'] ?? '')
+            && !empty($task['socialFlow']['senderId'])
+            && in_array($task['socialFlow']['stage'] ?? '', ['production_assignment', 'distribution'], true);
+        foreach (array_diff($before, $visible && !$queueChanged ? $after : []) as $former) {
             self::removeRoutineNotices($former, $taskId);
         }
         if (!$visible) return;
         foreach ($after as $assignee) {
-            self::notifyAssignee($actor, $previous, $task, $taskId, $assignee, !in_array($assignee, $before, true));
+            self::notifyAssignee($actor, $previous, $task, $taskId, $assignee, $queueChanged || !in_array($assignee, $before, true));
         }
     }
 
@@ -143,7 +147,7 @@ final class R19Notifications
         // Creating a package item can put its creator in charge of distribution.
         // It still needs a handoff, even after the last package target was created.
         $self = $assignee === (string) $actor->employee_id;
-        $pendingDistribution = $assignment && ($task['socialFlow']['stage'] ?? '') === 'distribution';
+        $pendingDistribution = $assignment && in_array($task['socialFlow']['stage'] ?? '', ['distribution','production_assignment'], true);
         if (!$activeChange || ($self && !$pendingDistribution)) {
             return;
         }
@@ -211,6 +215,12 @@ final class R19Notifications
     {
         $flow = $task['socialFlow'] ?? [];
         $stage = $flow['stage'] ?? '';
+        if (in_array($stage, ['key_account','production_assignment','distribution'], true) && !empty($flow['returnedForInfo'])) {
+            return ['مهمة معادة للمتابعة: ', 'سبب الإرجاع: '.$flow['handoffNote']];
+        }
+        if (in_array($stage, ['production_assignment','distribution'], true) && !empty($flow['senderDepartment'])) {
+            return ['مهمة بانتظار التوزيع: ', 'حُوّلت من قسم '.$flow['senderDepartment'].' لتوزيعها على قسمك.'];
+        }
         if (($previous['socialFlow']['stage'] ?? '') === 'publishing') {
             if ($stage === 'published') {
                 return ['تم النشر: ', 'مبلغ التمويل: '.$flow['spentAmount'].' '.$flow['currency'].'. أكّد الإنهاء لإغلاق المهمة.'];
