@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\{Employee, Setting, Task, User, WorkPresence};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 final class WorkdeskExecutionPermissionsTest extends TestCase
@@ -106,6 +107,78 @@ final class WorkdeskExecutionPermissionsTest extends TestCase
                 ->assertOk()->assertJsonPath('data.changes.0.data.employeeState', $next);
         }
         $this->getJson('/api/tasks')->assertOk()->assertJsonMissing(['id' => $task->id]);
+    }
+
+    #[TestWith(['paused', 'working'])]
+    #[TestWith(['paused', 'submitted'])]
+    #[TestWith(['working', 'submitted'])]
+    #[TestWith(['working', 'repair'])]
+    public function test_legacy_idle_flag_does_not_block_assigned_execution(string $state, string $action): void
+    {
+        $this->freezeTime();
+        $now = now()->getTimestampMs();
+        $employee = $this->account('WORKER');
+        $session = ['startAt' => $now - 720000, 'endAt' => $now - 600000, 'workerId' => 'WORKER'];
+        $task = $this->assignedTask($employee, ['employeeState' => $state, 'workTiming' => [
+            'totalMs' => 120000, 'sessions' => [$session],
+            'activeStartedAt' => $state === 'working' && $action !== 'repair' ? $now - 60000 : 0,
+            'activity' => ['pendingIdle' => ['fromAt' => $now - 600000], 'warningAt' => $now - 900000, 'autoIdleCount' => 2],
+        ]]);
+        $this->signInAs($employee);
+        $patch = $action === 'repair' ? ['workTiming' => ['_command' => 'repair_missing']] : ['employeeState' => $action];
+        $this->transaction('legacy-idle-execute', [$this->taskOperation($task, $patch)])->assertOk();
+        $timing = $task->fresh()->data['workTiming'];
+        $this->assertNull($timing['activity']['pendingIdle']);
+        $this->assertSame(0, $timing['activity']['warningAt']);
+        $this->assertSame(2, $timing['activity']['autoIdleCount']);
+        $this->assertSame($session, $timing['sessions'][0]);
+        $this->assertSame($state === 'working' && $action === 'submitted' ? 180000 : 120000, $timing['totalMs']);
+        $this->assertSame($action === 'submitted' ? 0 : $now, $timing['activeStartedAt']);
+    }
+
+    public function test_old_tab_cannot_auto_pause_but_worker_can_still_pause_manually(): void
+    {
+        $this->freezeTime();
+        $now = now()->getTimestampMs();
+        $employee = $this->account('WORKER', ['list' => true, 'edit' => true]);
+        $task = $this->assignedTask($employee, ['employeeState' => 'working', 'workTiming' => [
+            'totalMs' => 0, 'activeStartedAt' => $now - 630000, 'activeWorkerId' => 'WORKER',
+        ]]);
+        $this->signInAs($employee);
+        $stale = ['warningAt' => $now - 300000, 'pendingIdle' => ['fromAt' => $now - 30000, 'detectedAt' => $now]];
+        $this->transaction('legacy-auto-pause', [$this->taskOperation($task, [
+            'employeeState' => 'paused', 'history' => [['by' => 'النظام', 'text' => 'تم إيقاف الوقت تلقائياً']],
+            'workTiming' => ['activeStartedAt' => 0, 'totalMs' => 600000, 'activity' => $stale,
+                'sessions' => [['reason' => 'auto_idle', 'endAt' => $now - 30000]]],
+        ])])->assertConflict();
+        $this->assertSame(1, $task->fresh()->version);
+        $this->assertSame('working', $task->fresh()->data['employeeState']);
+        $this->transaction('legacy-unrelated', [$this->taskOperation($task, [
+            'workTiming' => ['activity' => $stale],
+        ])])->assertOk();
+        $this->assertNull($task->fresh()->data['workTiming']['activity']['pendingIdle'] ?? null);
+        $this->assertSame(0, $task->fresh()->data['workTiming']['activity']['warningAt'] ?? 0);
+        $this->transaction('legacy-manual-pause', [$this->taskOperation($task, [
+            'employeeState' => 'paused', 'workTiming' => ['activity' => ['pendingIdle' => null, 'manualPauseCount' => 1]],
+        ])])->assertOk()->assertJsonPath('data.changes.0.data.workTiming.totalMs', 630000)
+            ->assertJsonPath('data.changes.0.data.workTiming.sessions.0.reason', 'paused')
+            ->assertJsonPath('data.changes.0.data.workTiming.activity.manualPauseCount', 1);
+    }
+
+    public function test_reassignment_clears_legacy_idle_marker(): void
+    {
+        $worker = $this->account('WORKER');
+        $this->account('OTHER');
+        $manager = $this->account('MANAGER', ['list' => true, 'edit' => true, 'assign' => true]);
+        $manager->update(['data' => array_replace($manager->data, ['taskScope' => 'all'])]);
+        Setting::findOrFail('department-managers')->update(['value' => ['التصميم' => $manager->employee_id]]);
+        $task = $this->assignedTask($worker, ['workTiming' => ['totalMs' => 600000,
+            'activity' => ['pendingIdle' => ['employeeName' => 'WORKER'], 'warningAt' => 123]]]);
+        $this->signInAs($manager->fresh());
+        $this->transaction('legacy-idle-transfer', [$this->taskOperation($task, ['assigneeId' => 'OTHER'])])
+            ->assertOk()->assertJsonPath('data.changes.0.data.workTiming.activity.pendingIdle', null)
+            ->assertJsonPath('data.changes.0.data.workTiming.activity.warningAt', 0)
+            ->assertJsonPath('data.changes.0.data.workTiming.totalMs', 600000);
     }
 
     public function test_personal_completion_survives_approval_and_follow_up_transfer(): void

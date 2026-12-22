@@ -115,9 +115,25 @@ final class TaskExecutionClock
         $protected=['_command','sessions','totalMs','total_ms','totalSeconds','total_seconds',
             'activeStartedAt','active_started_at','activeSession','active_session','activeWorker','activeWorkerId',
             'receivedAt','lastReceivedAt','finishedAt','receiptEvents','historyIncomplete','unmeasuredSessions',
-            'clockVersion','confirmedExecution','approvedExecutions'];
+            'clockVersion','confirmedExecution','approvedExecutions','activity'];
         $w=array_merge($before,array_diff_key($candidate,array_flip($protected)));
         unset($w['_command']);
+
+        // Old tabs send a new marker on automatic pause. Reject that operation
+        // with its history entry. A manual pause can echo an existing marker.
+        $activity = is_array($before['activity'] ?? null) ? $before['activity'] : [];
+        $updates = is_array($candidate['activity'] ?? null) ? $candidate['activity'] : [];
+        abort_if($wasRunning && $state === 'paused' && !$assigned && !empty($updates['pendingIdle'])
+            && $updates['pendingIdle'] != ($activity['pendingIdle'] ?? null),
+            409, 'تم إلغاء الإيقاف التلقائي للمهام. حدّث الصفحة لمتابعة العمل.');
+        unset($updates['pendingIdle'], $updates['warningAt']);
+        $activity = array_replace($activity, $updates);
+        if (($assigned || $repair || $prior !== $state) && (isset($activity['pendingIdle']) || !empty($activity['warningAt']))) {
+            $activity['pendingIdle'] = null;
+            $activity['warningAt'] = 0;
+        }
+        if ($activity) $w['activity'] = $activity;
+
         $w['sessions']=is_array($before['sessions']??null)?$before['sessions']:[];
         if ($total===null) {
             $total=0;
