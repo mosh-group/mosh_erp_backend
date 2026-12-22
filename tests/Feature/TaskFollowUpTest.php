@@ -91,6 +91,24 @@ final class TaskFollowUpTest extends TestCase
         $this->assertSame('returned', $this->task()->data['followUp']['stage']);
     }
 
+    public function test_forwarding_a_queued_request_keeps_the_original_reviewer_for_delivery(): void
+    {
+        $this->routeToDesign();
+        $this->act('lead', 'reroute', ['department' => 'المونتاج'])->assertOk();
+        $this->assertSame('lead', $this->task()->data['followUp']['senderId']);
+        $this->patchTask('editing', ['assigneeId' => 'editing', 'assignmentMode' => 'manager_self'])->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true)
+            ->assertJsonPath('data.followUp.senderId', 'requester');
+        $this->patchTask('editing', ['employeeState' => 'working'])->assertOk();
+        $this->patchTask('editing', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('editing', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->assertSame('editing', $this->task()->employee_id);
+        $this->act('editing', 'deliver')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+    }
+
     public function test_unassigned_task_without_sender_can_be_redirected_but_no_sender_is_invented(): void
     {
         $task = $this->task();
@@ -196,7 +214,7 @@ final class TaskFollowUpTest extends TestCase
         $this->assertSame('lead', $this->task()->employee_id);
         $this->asUser('worker')->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
         $this->asUser('lead')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
-            ->assertJsonMissingPath('data.pendingManagerDistribution')->assertJsonPath('data.followUpActions', ['deliver']);
+            ->assertJsonMissingPath('data.pendingManagerDistribution')->assertJsonPath('data.followUpActions', ['deliver', 'request_changes']);
         $this->patchTask('lead', ['assigneeId' => 'other'])->assertConflict();
         $this->act('lead', 'deliver')->assertOk();
         $task = $this->task();
@@ -212,6 +230,107 @@ final class TaskFollowUpTest extends TestCase
             ->assertJsonPath('data.0.department', 'التصميم')->assertJsonPath('data.0.reviewStatus', 'approved')
             ->assertJsonMissingPath('data.0.workChat')->assertJsonMissingPath('data.0.followUp');
         $this->asUser('other')->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_distributed_execution_requires_review_even_on_generic_writes_and_reassignment(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true);
+        $this->patchTask('worker', ['employeeState' => 'submitted',
+            'followUp' => ['requiresReview' => false, 'viaDistribution' => false]])->assertConflict();
+        $this->patchTask('worker', ['employeeState' => 'paused'])->assertOk();
+        $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
+        $this->patchTask('lead', ['status' => 'completed'])->assertConflict();
+        $this->patchTask('lead', ['department' => 'المونتاج', 'assigneeId' => '', 'assignee' => '',
+            'assignmentMode' => 'manager', 'employeeState' => 'new'])->assertConflict();
+        $this->patchTask('lead', ['assigneeId' => 'other', 'employeeState' => 'new'])->assertOk();
+        $this->patchTask('other', ['employeeState' => 'working'])->assertOk()->assertJsonPath('data.followUp.requiresReview', true);
+        $this->patchTask('other', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('other', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertSame('other', $this->task()->data['followUp']['workerId']);
+    }
+
+    public function test_final_manager_can_request_a_revision_but_cannot_skip_the_fresh_requester_decision(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $this->act('worker', 'request_review')->assertOk();
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->act('lead', 'request_changes', ['note' => 'عدّل القياس', 'employeeId' => 'other'])->assertOk();
+        $this->assertSame('worker', $this->task()->employee_id);
+        $this->assertSame('عدّل القياس', $this->task()->data['followUp']['note']);
+        $this->assertEmpty($this->task()->data['workTiming']['approvedExecutions'] ?? []);
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true)->assertJsonPath('data.followUpActions', ['request_review']);
+        $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('worker', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->act('lead', 'deliver')->assertNotFound();
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->act('lead', 'deliver')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertCount(1, $this->task()->data['workTiming']['approvedExecutions']);
+    }
+
+    public function test_legacy_submitted_requests_can_reach_the_requester_but_cannot_be_approved_directly(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $data = $this->task()->data;
+        unset($data['followUp']['viaDistribution']);
+        $data['employeeState'] = 'submitted';
+        $this->task()->update(['data' => $data]);
+        $this->asUser('worker')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true)->assertJsonPath('data.followUpActions', ['request_review']);
+        $this->patchTask('lead', ['employeeState' => 'finished'])->assertConflict();
+        $this->act('worker', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+    }
+
+    public function test_self_assigned_manager_cannot_auto_finish_or_return_a_revision_to_self(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('lead');
+        $this->patchTask('lead', ['employeeState' => 'working'])->assertOk();
+        $this->patchTask('lead', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('lead', 'request_review')->assertOk();
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->asUser('lead')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUpActions', ['deliver']);
+        $this->act('lead', 'request_changes')->assertForbidden();
+        $this->act('lead', 'deliver')->assertOk();
+    }
+
+    public function test_transfer_to_a_named_manager_is_a_request_but_direct_creation_remains_optional(): void
+    {
+        $this->patchTask('requester', ['department' => 'التصميم', 'assigneeId' => 'lead',
+            'employeeState' => 'new', 'assignmentMode' => 'direct'])->assertOk();
+        $this->assertNull($this->task()->employee_id);
+        $this->assignTo('worker');
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()->assertJsonPath('data.followUp.requiresReview', true);
+        $this->postJson('/api/transactions', ['operations' => [[
+            'resource' => 'tasks', 'id' => self::ID, 'action' => 'update',
+            'version' => $this->task()->version, 'data' => ['employeeState' => 'submitted'],
+        ]]], ['Idempotency-Key' => 'request-review-before-completion'])->assertConflict();
+        $this->act('worker', 'request_review')->assertOk();
+
+        $user = User::findOrFail('u-requester');
+        $data = $user->data;
+        $data['globalOverrides']['createTasks'] = true;
+        $data['moduleOverrides']['sales'] = ['view' => true, 'list' => true];
+        $user->update(['data' => $data]);
+        $this->asUser('requester')->postJson('/api/tasks', [
+            'id' => 'created', 'title' => 'Direct', 'department' => 'التصميم', 'customerId' => 'fixture-customer',
+            'status' => 'in_progress', 'employeeState' => 'new', 'assigneeId' => 'lead', 'assignmentMode' => 'direct',
+        ])->assertCreated();
+        $this->asUser('lead')->patchJson('/api/tasks/created', ['_version' => 1,
+            'assigneeId' => 'worker', 'assignmentMode' => 'manager_assigned'])->assertOk();
+        $this->asUser('worker')->patchJson('/api/tasks/created', ['_version' => 2, 'employeeState' => 'working'])
+            ->assertOk()->assertJsonMissingPath('data.followUp.requiresReview');
+        $this->patchJson('/api/tasks/created', ['_version' => 3, 'employeeState' => 'submitted'])->assertOk();
     }
 
     public function test_multiple_revision_rounds_reuse_the_task_and_only_explicit_approval_reaches_the_manager(): void
@@ -299,6 +418,113 @@ final class TaskFollowUpTest extends TestCase
         $this->act('worker', 'request_review')->assertConflict();
         $this->assertSame('worker', $this->task()->employee_id);
         $this->assertSame('received', $this->task()->data['employeeState']);
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true);
+        $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
+        User::findOrFail('u-requester')->update(['active' => true]);
+        $this->act('worker', 'request_review')->assertOk();
+    }
+
+    private function deliverToRequester(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk();
+        $this->travel(1)->minute();
+        $this->act('worker', 'request_review')->assertOk();
+        $this->act('requester', 'approve_review', ['note' => 'موافق'])->assertOk();
+        $this->act('lead', 'deliver')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+    }
+
+    public function test_post_delivery_revision_returns_to_the_same_worker_and_requires_both_approvals_again(): void
+    {
+        $this->deliverToRequester();
+        $this->asUser('worker')->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(1, 'data');
+        $this->asUser('requester')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUpActions', ['request_changes', 'reroute']);
+        $this->act('other', 'request_changes', ['note' => 'عدّل اللون'])->assertNotFound();
+        $this->act('requester', 'request_changes', ['version' => 1, 'note' => 'قديم'])->assertConflict();
+        $this->act('requester', 'request_changes')->assertUnprocessable(); // Approval comment predates delivery.
+        $this->act('requester', 'request_changes', ['note' => " \u{200b} ... "])->assertUnprocessable();
+        $this->patchTask('requester', ['employeeState' => 'working'])->assertOk();
+        $this->travel(2)->minutes();
+        $input = ['note' => 'غيّر اللون', 'employeeId' => 'other', 'version' => $this->task()->version,
+            'requestId' => (string) Str::uuid()];
+        $this->act('requester', 'request_changes', $input)->assertOk()->assertJsonPath('data.stage', 'changes');
+        $this->act('requester', 'request_changes', $input)->assertOk();
+        $task = $this->task();
+        $this->assertSame('worker', $task->employee_id);
+        $this->assertSame('غيّر اللون', $task->data['followUp']['note']);
+        $this->assertSame(['موافق', 'غيّر اللون'], array_column($task->data['workChat'], 'text'));
+        $this->assertEmpty($task->data['workTiming']['approvedExecutions']);
+        $this->assertEmpty($task->data['workTiming']['activeStartedAt']);
+        $this->assertSame(['worker', 'requester'], array_column($task->data['workTiming']['sessions'], 'workerId'));
+        $this->asUser('worker')->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true);
+        $this->travel(1)->minute();
+        $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('worker', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->asUser('worker')->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
+        $this->act('lead', 'deliver')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertEqualsWithDelta(240000, $this->task()->data['workTiming']['totalMs'], 3000);
+        $this->assertCount(1, $this->task()->data['workTiming']['approvedExecutions']);
+        $this->asUser('worker')->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(1, 'data');
+        $this->asUser('requester')->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'text' => 'عدّل المقاس',
+            'requestId' => (string) Str::uuid()])->assertOk();
+        $this->act('requester', 'request_changes')->assertOk();
+        $this->assertSame('عدّل المقاس', $this->task()->data['followUp']['note']);
+        $this->assertCount(3, $this->task()->data['workChat']);
+        $this->assertSame(1, Task::count());
+    }
+
+    public function test_post_delivery_revision_redistributes_only_if_worker_is_unavailable_and_manager_can_receive_it(): void
+    {
+        $this->deliverToRequester();
+        User::findOrFail('u-worker')->update(['active' => false]);
+        Setting::findOrFail('department-managers')->update(['value' => []]);
+        $this->act('requester', 'request_changes', ['note' => 'غيّر العنوان'])->assertConflict();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertCount(1, $this->task()->data['workTiming']['approvedExecutions']);
+        Setting::findOrFail('department-managers')->update(['value' => ['التصميم' => 'lead']]);
+        $this->act('requester', 'request_changes', ['note' => 'غيّر العنوان'])->assertOk()->assertJsonPath('data.stage', 'routed');
+        $task = $this->task();
+        $this->assertNull($task->employee_id);
+        $this->assertSame('التصميم', $task->department);
+        $this->assertSame('manager', $task->data['assignmentMode']);
+        $this->assertSame('requester', $task->data['followUp']['senderId']);
+        $this->assertSame('غيّر العنوان', $task->data['followUp']['note']);
+        $this->assertArrayNotHasKey('workerId', $task->data['followUp']);
+        $this->assertEmpty($task->data['workTiming']['approvedExecutions']);
+        $this->assignTo('other');
+        $this->patchTask('other', ['employeeState' => 'working'])->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true);
+        $this->patchTask('other', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('other', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->act('lead', 'deliver')->assertOk();
+        $this->assertSame(['other'], array_column($this->task()->data['workTiming']['approvedExecutions'], 'employeeId'));
+    }
+
+    public function test_post_delivery_revision_is_not_available_after_submission_or_during_another_workflow(): void
+    {
+        $this->deliverToRequester();
+        $base = $this->task()->data;
+        foreach ([['keyAccountFlow' => ['status' => 'pending']], ['status' => 'completed'], ['pricingStatus' => 'pending'],
+            ['followUp' => array_replace($base['followUp'], ['productionDepartment' => 'النشر', 'publishingApproved' => true])]] as $change) {
+            $this->task()->update(['data' => array_replace($base, $change)]);
+            $this->act('requester', 'request_changes', ['note' => 'عدّل'])->assertForbidden();
+        }
+        $this->task()->update(['data' => $base]);
+        $this->patchTask('requester', ['employeeState' => 'working'])->assertOk();
+        $this->patchTask('requester', ['employeeState' => 'submitted'])->assertOk();
+        $this->act('requester', 'request_changes', ['note' => 'تعديل'])->assertForbidden();
+        $this->assertCount(1, $this->task()->data['workTiming']['approvedExecutions']);
     }
 
     public function test_a_second_assignment_to_the_same_worker_is_a_follow_up_not_a_first_assignment(): void
@@ -312,6 +538,8 @@ final class TaskFollowUpTest extends TestCase
         $this->act('requester', 'reroute', ['department' => 'التصميم'])->assertOk();
         $this->assignTo('worker');
         $this->assertTrue($this->task()->data['followUp']['repeat']);
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()->assertJsonPath('data.followUp.requiresReview', true);
+        $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
         $this->act('worker', 'request_review')->assertOk();
         $this->act('requester', 'approve_review')->assertOk();
         $this->act('lead', 'deliver')->assertOk();

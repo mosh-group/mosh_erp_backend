@@ -242,6 +242,20 @@ final class TaskExecutionClock
     public static function recordApprovedExecution(?array $before, array &$after): void
     {
         if (!$before) return;
+        if (($before['followUp']['stage'] ?? '') === 'delivered'
+            && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
+            $history = $after['history'] ?? [];
+            if ((end($history)['command'] ?? '') === 'request_changes') {
+                // Reopen only this contribution, preserving all sessions and the
+                // original delivery event. The next delivery records it again.
+                $flow = $before['followUp'];
+                $after['workTiming']['approvedExecutions'] = array_values(array_filter(
+                    $after['workTiming']['approvedExecutions'] ?? [],
+                    fn ($row) => ($row['employeeId'] ?? '') !== $flow['workerId']
+                        || ($row['department'] ?? '') !== $flow['productionDepartment']));
+                return;
+            }
+        }
         $wasApproved = self::approvedExecution($before);
         $isApproved = self::approvedExecution($after);
         if (\App\Services\R34\CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, (string) $after['id'])) {

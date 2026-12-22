@@ -227,7 +227,9 @@ class RecordAccess
             if (($document['pricingStatus'] ?? '') === 'approved') $approved[] = $document['id'];
             unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations'],
                 $document['adminTransferDestinations'], $document['canApproveForPublishing']);
-            if (TaskQueueTransfer::canApproveForPublishing($u, $document)) {
+            if (TaskFollowUp::requiresReview($document)) {
+                $document['followUp']['requiresReview'] = true;
+            } elseif (TaskQueueTransfer::canApproveForPublishing($u, $document)) {
                 $document['canApproveForPublishing'] = true;
             }
             if (TaskQueueTransfer::canSendFromStore($u, $document)) {
