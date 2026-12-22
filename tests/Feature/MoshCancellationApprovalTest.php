@@ -212,6 +212,32 @@ final class MoshCancellationApprovalTest extends TestCase
             ->assertJsonFragment(['parentTaskId' => $parent->id]);
     }
 
+    public function test_archive_projects_legacy_links_only_between_visible_cancelled_tasks(): void
+    {
+        $parent = $this->task('private-parent');
+        $child = $this->task('legacy-child');
+        $child->update(['parent_id' => $parent->id, 'status' => 'cancelled',
+            'data' => ['status' => 'cancelled'] + $child->data]);
+        $archive = fn () => array_column($this->getJson(self::ARCHIVE)->assertOk()->json('data.items'), null, 'id');
+
+        $this->signIn($this->generalManager);
+        $this->assertArrayNotHasKey('parentTaskId', $archive()[$child->id]);
+        $department = 'التصوير';
+        $parent->update(['department' => $department, 'status' => 'canceled', 'data' => [
+            'department' => $department, 'status' => 'canceled',
+        ] + $parent->data]);
+        $this->assertSame($parent->id, $archive()[$child->id]['parentTaskId']);
+        $this->assertArrayNotHasKey('parentTaskId', $child->fresh()->data);
+
+        $this->manager->update(['data' => [
+            'moduleOverrides' => [User::departmentApp($department) => ['details' => false]],
+        ]]);
+        $this->signIn($this->manager);
+        $limited = $archive();
+        $this->assertArrayNotHasKey($parent->id, $limited);
+        $this->assertArrayNotHasKey('parentTaskId', $limited[$child->id]);
+    }
+
     public function test_only_configured_general_manager_can_cancel_and_restore_a_running_task(): void
     {
         $task = $this->task('restore');

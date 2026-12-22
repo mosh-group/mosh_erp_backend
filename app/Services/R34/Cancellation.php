@@ -538,11 +538,23 @@ final class Cancellation
     {
         abort_unless($actor->active && !$actor->must_change, 403);
         $items = [];
+        $visibleParents = [];
         foreach (Task::whereIn('status', ['cancelled', 'canceled'])->orderBy('updated_at', 'desc')->get() as $task) {
             $data = $task->document();
+            if (!empty($data['deletedAt']) || !RecordAccess::readable($actor, 'tasks', $data, 'details')) continue;
             if (isset($data['cancellation']['packageId'])) $data['canRestore'] = false;
-            if (empty($data['deletedAt']) && RecordAccess::readable($actor, 'tasks', $data, 'details')) $items[] = $data;
+            $items[] = $data;
+            $visibleParents[(string) $task->id] = (string) $task->parent_id;
         }
-        return ['items' => RecordAccess::taskDocuments($actor, $items), 'readOnly' => true, 'canRestore' => self::isGeneralManager($actor)];
+        $items = RecordAccess::taskDocuments($actor, $items);
+        // Legacy tasks can store the link only in parent_id. Project it only within this visible archive.
+        foreach ($items as $index => $item) {
+            $id = (string) $item['id'];
+            $parentId = $visibleParents[$id] ?? '';
+            if (empty($item['parentTaskId']) && $parentId !== '' && $parentId !== $id && isset($visibleParents[$parentId])) {
+                $items[$index]['parentTaskId'] = $parentId;
+            }
+        }
+        return ['items' => $items, 'readOnly' => true, 'canRestore' => self::isGeneralManager($actor)];
     }
 }
