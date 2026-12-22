@@ -65,7 +65,7 @@ final class TaskExecutionClock
     private static function issue(array &$w,?array $old,int $ms,string $reason,User $actor): void
     {
         $before=is_array($old['workTiming']??null)?$old['workTiming']:[];
-        $id=hash('sha256',($old['id']??'').'|'.($old['_version']??'').'|'.$reason);
+        $id=hash('sha256',($old['id']??'').'|'.($old['_version']??'').'|'.($old['assigneeId']??'').'|'.$reason);
         $w['unmeasuredSessions']=is_array($w['unmeasuredSessions']??null)?$w['unmeasuredSessions']:[];
         if (!in_array($id,array_column($w['unmeasuredSessions'],'id'),true)) {
             $w['unmeasuredSessions'][]=[
@@ -76,6 +76,84 @@ final class TaskExecutionClock
             ];
         }
         $w['historyIncomplete']=true;
+    }
+
+    /** A team has one task and several independent live sessions. The ordinary
+     * employeeState remains new while the team is handing in its shares. */
+    public static function activeShares(array $task): array
+    {
+        $flow = $task['socialFlow'] ?? [];
+        if (($flow['stage'] ?? '') !== 'production' || ($task['status'] ?? '') !== 'in_progress'
+            || !empty($task['archivedAt']) || !empty($task['deletedAt'])) return [];
+        $starts = [];
+        foreach ($flow['pendingProductionIds'] ?? [] as $id) {
+            $timer = $flow['productionTimers'][$id] ?? [];
+            if (($timer['state'] ?? '') === 'working') $starts[$id] = self::epoch($timer['activeStartedAt'] ?? null);
+        }
+        return $starts;
+    }
+
+    /** Called under the same business transaction lock for both kinds of start. */
+    private static function ensureAvailable(string $worker, string $taskId): void
+    {
+        $other = Task::where('id', '!=', $taskId)->where('data->status', 'in_progress');
+        $message = 'توجد مهمة أخرى قيد العمل لهذا الموظف؛ أوقفها مؤقتاً أولاً.';
+        BusinessRules::need(!(clone $other)->where('employee_id', $worker)->where('data->employeeState', 'working')->exists(), $message);
+        $teams = $other->where('data->socialFlow->stage', 'production')
+            ->whereJsonContains('data->socialFlow->pendingProductionIds', $worker)
+            ->whereNotNull('data->socialFlow->productionTimers')->get(['data']);
+        foreach ($teams as $team) {
+            BusinessRules::need(!array_key_exists($worker, self::activeShares($team->data)), $message);
+        }
+    }
+
+    /** Close only departing or paused workers. Store their intervals in the
+     * standard ledger so workday reports survive delivery, rerouting and revisions. */
+    private static function applyShares(User $actor, array $old, array &$task, array &$timing, int $ms): void
+    {
+        $previous = $old['socialFlow']['productionTimers'] ?? [];
+        $current = $task['socialFlow']['productionTimers'] ?? [];
+        if (!$previous && !$current) return;
+        $members = ($task['socialFlow']['stage'] ?? '') === 'production'
+            ? $task['socialFlow']['pendingProductionIds'] ?? [] : [];
+        $active = ($task['status'] ?? '') === 'in_progress' && empty($task['archivedAt']) && empty($task['deletedAt']);
+        $timers = [];
+        foreach ($previous + $current as $key => $_) {
+            $worker = (string) $key;
+            $timer = $previous[$key] ?? ['totalMs' => 0, 'activeStartedAt' => 0];
+            $retained = in_array($worker, $members, true);
+            $running = $active && $retained && ($current[$key]['state'] ?? '') === 'working';
+            $started = ($timer['state'] ?? '') === 'working';
+            if ($running && !$started) {
+                abort_unless($worker === (string) $actor->employee_id && SocialSubtaskFlow::productionMember($actor, $old), 403);
+                self::ensureAvailable($worker, (string) $task['id']);
+                $timer['worker'] = $actor->employee->data['name'] ?? $actor->name;
+                $timer['activeStartedAt'] = $ms;
+            } elseif ($started && !$running) {
+                $start = self::epoch($timer['activeStartedAt'] ?? null);
+                if ($start !== null && $start <= $ms && $ms - $start <= self::MAX_SESSION_MS) {
+                    $duration = $ms - $start;
+                    $timing['sessions'][] = [
+                        'id' => 'TS-'.hash('sha256', implode('|', [$task['id'], $old['_version'], $worker, $start, $ms])),
+                        'startAt' => $start, 'endAt' => $ms, 'durationMs' => $duration,
+                        'workerId' => $worker, 'worker' => $timer['worker'] ?? '',
+                        'reason' => !$active ? 'closed' : ($retained ? 'paused' : 'reassigned'),
+                    ];
+                    $timing['totalMs'] += $duration;
+                    $timer['totalMs'] += $duration;
+                } else {
+                    $history = array_replace($old, ['assigneeId' => $worker, 'workTiming' => $timer]);
+                    self::issue($timing, $history, $ms, 'جلسة تنفيذ جماعي بتوقيت غير صالح، لم تُحتسب مدتها.', $actor);
+                }
+                $timer['activeStartedAt'] = 0;
+            }
+            if ($retained) {
+                $timer['state'] = $running ? 'working' : 'paused';
+                $timers[$key] = $timer;
+            }
+        }
+        if ($timers) $task['socialFlow']['productionTimers'] = $timers;
+        else unset($task['socialFlow']['productionTimers']);
     }
 
     public static function apply(User $actor,?array $old,array &$d): void
@@ -105,9 +183,7 @@ final class TaskExecutionClock
         }
         if ($begin) {
             BusinessRules::need(!empty($d['assigneeId']),'أسند المهمة قبل بدء العمل.');
-            BusinessRules::need(!Task::where('employee_id',$d['assigneeId'])->where('id','!=',(string)$d['id'])
-                ->where('data->status','in_progress')->where('data->employeeState','working')->exists(),
-                'توجد مهمة أخرى قيد العمل لهذا الموظف؛ أوقفها مؤقتاً أولاً.');
+            self::ensureAvailable((string) $d['assigneeId'], (string) $d['id']);
         }
         BusinessRules::need(!($assigned&&$running),'أوقف التنفيذ قبل نقل المهمة إلى موظف آخر.');
 
@@ -175,6 +251,7 @@ final class TaskExecutionClock
             $w['activeWorkerId']=(string)$d['assigneeId'];
         }
         if (!$running) {$w['activeStartedAt']=0;$w['activeWorker']='';$w['activeWorkerId']='';}
+        if ($old) self::applyShares($actor, $old, $d, $w, $ms);
 
         // An acknowledgement may leave a returned task in 'paused'; record it without starting.
         $known=array_column($old['workChat']??[],null,'id');$receiptId=null;
@@ -191,7 +268,17 @@ final class TaskExecutionClock
         if ($assigned && !in_array($state, ['submitted', 'finished'], true)) {
             unset($w['confirmedExecution']);
         }
-        if ($state === 'finished' && ($old['socialFlow']['stage'] ?? '') === 'published'
+        if ($state === 'finished' && ($old['followUp']['stage'] ?? '') === 'published'
+            && ($d['followUp']['stage'] ?? '') === 'completed'
+            && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])) {
+            // Marketing was credited at approval. Confirmation credits the publisher at publication time.
+            $flow = $old['followUp'];
+            $w['finishedAt'] = $ms;
+            $w['confirmedExecution'] = array_replace(self::executionSnapshot($old, self::epoch($flow['publishedAt'])), [
+                'department' => SocialSubtaskFlow::PUBLISHING,
+                'employeeId' => $flow['publisherId'], 'employeeName' => $flow['publisherName'],
+            ]);
+        } elseif ($state === 'finished' && ($old['socialFlow']['stage'] ?? '') === 'published'
             && ($d['socialFlow']['stage'] ?? '') === 'completed') {
             // Only the Marketing confirmation approves both contributions. No extra work session.
             $flow = $old['socialFlow'];
@@ -281,7 +368,10 @@ final class TaskExecutionClock
         if (!is_array($records)) $records = [];
         if ($wasApproved && in_array($employeeId, array_column($records, 'employeeId'), true)) return;
 
-        $records = array_values(array_filter($records, fn ($row) => !empty($row['employeeId']) && $row['employeeId'] !== $employeeId));
+        // An employee can be the submitter and publisher of the same approved task.
+        $published = ($after['followUp']['stage'] ?? '') === 'completed' && !empty($after['followUp']['publishedAt']);
+        $records = array_values(array_filter($records, fn ($row) => !empty($row['employeeId'])
+            && ($row['employeeId'] !== $employeeId || ($published && ($row['department'] ?? '') !== $snapshot['department']))));
         $records[] = $snapshot;
         $after['workTiming']['approvedExecutions'] = $records;
     }

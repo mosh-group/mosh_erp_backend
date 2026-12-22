@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Customer, Employee, Setting, Task, User};
+use App\Models\{AuditEvent, Customer, Employee, Setting, Task, User};
 use App\Support\{Audit, BusinessRules};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
@@ -21,12 +21,13 @@ final class TaskFollowUpTest extends TestCase
         $this->seed();
         Customer::create(['id' => 'fixture-customer', 'data' => ['name' => 'Client']]);
         foreach (['sales' => 'المبيعات', 'requester' => 'التسويق', 'lead' => 'التصميم', 'worker' => 'التصميم',
-            'other' => 'التصميم', 'editing' => 'المونتاج'] as $id => $department) {
+            'other' => 'التصميم', 'editing' => 'المونتاج', 'editor' => 'المونتاج',
+            'photo' => 'التصوير', 'camera' => 'التصوير'] as $id => $department) {
             Employee::create(['id' => $id, 'department' => $department, 'version' => 1,
                 'data' => compact('department') + ['name' => $id, 'active' => true]]);
             User::create([
                 'id' => 'u-'.$id, 'name' => $id, 'username' => 'test_'.$id, 'department' => $department,
-                'role_id' => in_array($id, ['lead', 'editing'], true) ? 'role_manager' : 'role_employee',
+                'role_id' => in_array($id, ['lead', 'editing', 'photo'], true) ? 'role_manager' : 'role_employee',
                 'employee_id' => $id, 'password' => 'Fixture-role-worker-2026!',
                 'active' => true, 'is_root' => false, 'must_change' => false, 'auth_version' => 1, 'version' => 1,
                 'data' => $id === 'requester' ? ['moduleOverrides' => ['marketing' => [
@@ -158,7 +159,157 @@ final class TaskFollowUpTest extends TestCase
         $this->patchTask('lead', ['assigneeId' => $id, 'assignmentMode' => $id === 'lead' ? 'manager_self' : 'manager_assigned'])
             ->assertOk();
         $this->patchTask($id, ['employeeState' => 'received'])->assertOk()
-            ->assertJsonPath('data.followUpActions', ['request_review']);
+            ->assertJsonPath('data.followUpActions', ['request_review', 'request_info']);
+    }
+
+    private function destinationsForRequester(): array
+    {
+        return $this->asUser('requester')->getJson('/api/tasks/'.rawurlencode(self::ID))
+            ->assertOk()->json('data.followUpEmployees') ?? [];
+    }
+
+    public function test_worker_can_request_information_then_resume_after_other_departments_deliver(): void
+    {
+        $managers = Setting::findOrFail('department-managers');
+        $managers->update(['value' => $managers->value + ['التصوير' => 'photo']]);
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk();
+        $this->travel(2)->minutes();
+        $note = 'أحتاج الصور والفيديو';
+        $input = ['note' => $note, 'requestId' => (string) Str::uuid(), 'version' => $this->task()->version];
+        $this->act('worker', 'request_info', $input)->assertOk()->assertJsonPath('data.stage', 'returned');
+        $this->act('worker', 'request_info', $input)->assertOk();
+        $task = $this->task();
+        $this->assertSame('requester', $task->employee_id);
+        $this->assertSame('التسويق', $task->department);
+        $this->assertSame('u-sales', $task->data['creatorId']);
+        $this->assertTrue($task->data['followUp']['returnedForInfo']);
+        $this->assertSame([$note], array_column($task->data['workChat'], 'text'));
+        $this->assertEmpty($task->data['workTiming']['activeStartedAt']);
+        $duration = $task->data['workTiming']['totalMs'];
+        $this->assertEqualsWithDelta(120000, $duration, 3000);
+        $this->assertSame([['id' => 'worker', 'name' => 'worker', 'department' => 'التصميم']], $this->destinationsForRequester());
+        $this->travel(10)->minutes();
+        $this->asUser('requester')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUp.requiresReview', true)->assertJsonPath('data.followUpActions', ['reroute']);
+        $this->patchTask('requester', ['employeeState' => 'submitted'])->assertConflict();
+        $this->patchTask('requester', ['status' => 'completed'])->assertConflict();
+        $this->patchTask('requester', ['department' => 'المونتاج', 'assigneeId' => 'editor'])->assertUnprocessable();
+        $this->patchTask('requester', ['department' => 'المونتاج', 'assigneeId' => '', 'assignee' => '',
+            'employeeState' => 'new', 'assignmentMode' => 'manager'])->assertConflict();
+        $this->act('requester', 'reroute', ['department' => 'النشر'])->assertUnprocessable();
+        $this->act('requester', 'reroute', ['department' => 'التصوير', 'employeeId' => 'camera'])->assertUnprocessable();
+        $target = ['department' => 'التصميم', 'employeeId' => 'worker'];
+        foreach ([['التصوير', 'photo', 'camera'], ['المونتاج', 'editing', 'editor']] as [$department, $manager, $worker]) {
+            $this->act('requester', 'reroute', ['department' => $department])->assertOk();
+            $this->assertNull($this->task()->employee_id);
+            $this->act($manager, 'reroute', $target)->assertUnprocessable();
+            $this->patchTask($manager, ['assigneeId' => $worker, 'assignmentMode' => 'manager_assigned'])->assertOk();
+            $this->patchTask($worker, ['employeeState' => 'received'])->assertOk();
+            $this->act($worker, 'request_review')->assertOk();
+            $this->act('requester', 'reroute', $target)->assertForbidden();
+            $this->act('requester', 'approve_review')->assertOk();
+            $this->act($manager, 'deliver')->assertOk();
+            $this->assertSame('requester', $this->task()->employee_id);
+        }
+        $this->assertEqualsCanonicalizing(['worker', 'editor', 'camera'], array_column($this->destinationsForRequester(), 'id'));
+        $this->act('requester', 'reroute', $target + ['note' => 'الصور والفيديو جاهزين'])->assertOk();
+        $task = $this->task();
+        $this->assertSame('worker', $task->employee_id);
+        $this->assertSame('التصميم', $task->department);
+        $this->assertTrue($task->data['followUp']['repeat']);
+        $this->assertSame($duration, $task->data['workTiming']['totalMs']);
+        $this->assertSame([$note, 'الصور والفيديو جاهزين'], array_column($task->data['workChat'], 'text'));
+        $this->assertEqualsCanonicalizing(['editor', 'camera'], array_column($task->data['workTiming']['approvedExecutions'], 'employeeId'));
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()->assertJsonPath('data.followUp.requiresReview', true);
+        $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
+        $this->act('worker', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->act('requester', 'approve_review')->assertOk();
+        $this->act('lead', 'deliver')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertCount(1, Task::where('id', self::ID)->get());
+        $this->assertCount(3, $this->destinationsForRequester());
+    }
+
+    public function test_information_request_and_direct_transfer_revalidate_sender_recipient_and_task(): void
+    {
+        $this->routeToDesign();
+        $this->act('lead', 'request_info', ['note' => 'طلب'])->assertForbidden();
+        $this->patchTask('lead', ['assigneeId' => 'worker', 'assignmentMode' => 'manager_assigned',
+            'executionRoster' => ['التصميم' => ['other']],
+            'followUpEmployees' => [['id' => 'other', 'name' => 'other', 'department' => 'التصميم']],
+        ])->assertOk()->assertJsonMissingPath('data.executionRoster')->assertJsonMissingPath('data.followUpEmployees');
+        $this->act('worker', 'request_info')->assertUnprocessable();
+        $this->act('worker', 'request_info', ['note' => " \u{200b} "])->assertUnprocessable();
+        $this->act('worker', 'request_info', ['note' => 'قياس', 'version' => 1])->assertConflict();
+        $this->act('other', 'request_info', ['note' => 'قياس'])->assertNotFound();
+        User::whereKey('u-requester')->update(['active' => false]);
+        $this->act('worker', 'request_info', ['note' => 'قياس'])->assertConflict();
+        $this->assertSame('worker', $this->task()->employee_id);
+        User::whereKey('u-requester')->update(['active' => true]);
+        $this->act('worker', 'request_info', ['note' => 'قياس'])->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertSame(['worker'], array_column($this->destinationsForRequester(), 'id'));
+        $before = $this->task()->getRawOriginal();
+        $target = ['department' => 'التصميم', 'employeeId' => 'worker'];
+        $this->act('requester', 'reroute', ['version' => 1] + $target)->assertConflict();
+        foreach ([['department' => 'المونتاج'], ['employeeId' => 'lead'], ['employeeId' => 'other'],
+            ['employeeId' => ['worker']], ['employeeId' => 'worker', 'employeeIds' => ['other']]] as $invalid) {
+            $this->act('requester', 'reroute', $invalid + $target)->assertUnprocessable();
+        }
+        User::whereKey('u-worker')->update(['active' => false]);
+        $this->assertEmpty($this->destinationsForRequester());
+        $this->act('requester', 'reroute', $target)->assertUnprocessable();
+        User::whereKey('u-worker')->update(['active' => true]);
+        $person = Employee::findOrFail('worker');
+        $person->update(['department' => 'المونتاج', 'data' => ['department' => 'المونتاج'] + $person->data]);
+        $this->assertEmpty($this->destinationsForRequester());
+        $this->act('requester', 'reroute', $target)->assertUnprocessable();
+        $this->act('requester', 'reroute', ['department' => 'المونتاج'] + $target)->assertUnprocessable();
+        $this->assertSame($before, $this->task()->getRawOriginal());
+        $this->act('requester', 'reroute', ['department' => 'التصميم'])->assertOk();
+        $this->assertNull($this->task()->employee_id);
+    }
+
+    public function test_older_work_can_resume_from_the_managers_audited_assignment_only(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $this->act('worker', 'request_info', ['note' => 'أحتاج القياس'])->assertOk();
+        $task = $this->task();
+        $data = $task->data;
+        unset($data['executionRoster']);
+        $task->update(['data' => $data]);
+        $event = AuditEvent::where(['resource' => 'tasks', 'record_id' => self::ID,
+            'after_data->assignmentMode' => 'manager_assigned', 'after_data->employeeState' => 'new'])->sole();
+        $target = ['employeeId' => 'worker', 'department' => 'التصميم'];
+        $event->update(['actor_id' => 'u-other']);
+        $this->assertSame([], $this->destinationsForRequester());
+        $this->act('requester', 'reroute', $target)->assertUnprocessable();
+        $event->update(['actor_id' => 'u-lead']);
+        $this->assertSame(['worker'], array_column($this->destinationsForRequester(), 'id'));
+        $this->act('requester', 'reroute', $target)->assertOk();
+        $this->assertSame('worker', $this->task()->employee_id);
+    }
+
+    public function test_request_for_information_after_forwarding_and_revision_goes_to_the_requester(): void
+    {
+        $this->routeToDesign();
+        $this->act('lead', 'reroute', ['department' => 'المونتاج'])->assertOk();
+        $this->act('editing', 'return_sender')->assertOk();
+        $this->assertSame('lead', $this->task()->employee_id);
+        $this->act('lead', 'reroute', ['department' => 'المونتاج'])->assertOk();
+        $this->patchTask('editing', ['assigneeId' => 'editor', 'assignmentMode' => 'manager_assigned'])->assertOk();
+        $this->patchTask('editor', ['employeeState' => 'received'])->assertOk();
+        $this->act('editor', 'request_review')->assertOk();
+        $this->act('requester', 'request_changes', ['note' => 'غيّر القياس'])->assertOk();
+        $this->act('editor', 'request_info', ['note' => 'حدّد القياس المطلوب'])->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+        $this->assertSame(['editor'], array_column($this->destinationsForRequester(), 'id'));
+        $this->act('requester', 'reroute', ['department' => 'المونتاج', 'employeeId' => 'editor'])->assertOk();
+        $this->assertSame('editor', $this->task()->employee_id);
     }
 
     public function test_return_before_distribution_goes_to_actual_sender_then_a_new_department_without_assign_permission(): void
@@ -264,7 +415,7 @@ final class TaskFollowUpTest extends TestCase
         $this->assertSame('عدّل القياس', $this->task()->data['followUp']['note']);
         $this->assertEmpty($this->task()->data['workTiming']['approvedExecutions'] ?? []);
         $this->patchTask('worker', ['employeeState' => 'working'])->assertOk()
-            ->assertJsonPath('data.followUp.requiresReview', true)->assertJsonPath('data.followUpActions', ['request_review']);
+            ->assertJsonPath('data.followUp.requiresReview', true)->assertJsonPath('data.followUpActions', ['request_review', 'request_info']);
         $this->patchTask('worker', ['employeeState' => 'submitted'])->assertConflict();
         $this->act('worker', 'request_review')->assertOk();
         $this->assertSame('requester', $this->task()->employee_id);

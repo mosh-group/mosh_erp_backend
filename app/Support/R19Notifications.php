@@ -116,8 +116,9 @@ final class R19Notifications
         $visible = $task !== null && self::routineTaskVisible($task);
         // One person can manage both queues. Moving between them is still a new assignment.
         $queueChanged = ($previous['department'] ?? '') !== ($task['department'] ?? '')
-            && !empty($task['socialFlow']['senderId'])
-            && in_array($task['socialFlow']['stage'] ?? '', ['production_assignment', 'distribution'], true);
+            && ((!empty($task['socialFlow']['senderId'])
+                && in_array($task['socialFlow']['stage'] ?? '', ['production_assignment', 'distribution'], true))
+                || ($task['followUp']['stage'] ?? '') === 'published');
         foreach (array_diff($before, $visible && !$queueChanged ? $after : []) as $former) {
             self::removeRoutineNotices($former, $taskId);
         }
@@ -147,8 +148,9 @@ final class R19Notifications
         // Creating a package item can put its creator in charge of distribution.
         // It still needs a handoff, even after the last package target was created.
         $self = $assignee === (string) $actor->employee_id;
-        $pendingDistribution = $assignment && in_array($task['socialFlow']['stage'] ?? '', ['distribution','production_assignment'], true);
-        if (!$activeChange || ($self && !$pendingDistribution)) {
+        $ownHandoff = $assignment && (in_array($task['socialFlow']['stage'] ?? '', ['distribution','production_assignment'], true)
+            || ($task['followUp']['stage'] ?? '') === 'published');
+        if (!$activeChange || ($self && !$ownHandoff)) {
             return;
         }
         $handoff = $assignment ? self::followUpHandoff($task) ?? self::productionHandoff($previous, $task) : null;
@@ -199,6 +201,7 @@ final class R19Notifications
     {
         $flow = $task['followUp'] ?? [];
         return match ($flow['stage'] ?? '') {
+            'published' => ['تم النشر: ', 'مبلغ التمويل: '.$flow['spentAmount'].' '.$flow['currency'].'. أكّد الإنهاء لإغلاق المهمة.'],
             'returned' => !empty($flow['publishingRevision']) && ($flow['productionDepartment'] ?? '') === SocialSubtaskFlow::PUBLISHING
                 ? ['إرجاع من النشر: ', 'سبب الإرجاع: '.$flow['note']]
                 : ['مهمة معادة للمتابعة: ', 'راجع سبب الإرجاع وأكمل المطلوب أو حوّل المهمة إلى القسم المناسب.'],

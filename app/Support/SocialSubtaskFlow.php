@@ -564,6 +564,17 @@ final class SocialSubtaskFlow
         return self::manager($actor, $task['department']) ? ['send_requester'] : ['send_requester', 'send_manager'];
     }
 
+    /** A team member must claim the Marketing task before using a previous assignment. */
+    private static function transferEmployees(User $actor, array $task, array $managers): array
+    {
+        $flow = $task['socialFlow'];
+        if ($flow['stage'] !== 'key_account' || ($flow['keyAccountIds'] ?? []) !== [(string) $actor->employee_id]
+            || ($task['keyAccountFlow']['status'] ?? '') === 'approved'
+            || !self::marketingAssignment($actor, $task)) return [];
+        return array_values(array_filter(TaskExecutionRoster::employees($task),
+            fn ($person) => isset($managers[$person['department']])));
+    }
+
     private static function actions(User $actor, array $task): array
     {
         abort_unless($actor->active && !$actor->must_change && !empty($task['socialFlow'])
@@ -593,6 +604,23 @@ final class SocialSubtaskFlow
         if ($task['socialFlow']['stage'] === 'distribution' && $task['department'] === self::MARKETING
             && ($task['employeeState'] ?? '') === 'new') return self::assignmentActions($actor, $task);
         $flow = $task['socialFlow'];
+        if ($flow['stage'] === 'production' && !empty($flow['keyAccountId'])
+            && $flow['keyAccountId'] !== (string) $actor->employee_id
+            && count($flow['pendingProductionIds'] ?? []) <= 1
+            && in_array($task['employeeState'] ?? 'new', ['new', 'received', 'working', 'paused'], true)
+            && array_intersect(['deliver', 'send_requester'], $actions)) {
+            $actions[] = 'request_info';
+        }
+        if (self::productionMember($actor, $task)) {
+            $actions[] = match ($flow['productionTimers'][(string) $actor->employee_id]['state'] ?? null) {
+                'working' => 'pause_share',
+                'paused' => 'resume_share',
+                default => 'start_share',
+            };
+        }
+        if ($flow['stage'] === 'key_account' && !empty($flow['needsExecution'])) {
+            $actions = array_values(array_diff($actions, ['review']));
+        }
         if ($flow['stage'] === 'key_account' && !empty($flow['deliveredProduction']['productionDepartment'])
             && $assigned && ($flow['keyAccountIds'] ?? []) === [(string) $actor->employee_id]
             && in_array($task['employeeState'] ?? '', ['new', 'received', 'working', 'paused'], true)
@@ -633,6 +661,10 @@ final class SocialSubtaskFlow
             $from = in_array('reroute', $actions, true) ? $task['department'] : null;
             $data['departments'] = [];
             $managers = self::productionManagers(from: $from);
+            if ($from === null) {
+                $employees = self::transferEmployees($actor, $task, $managers);
+                if ($employees) $data['transferEmployees'] = $employees;
+            }
             $people = Employee::whereKey(array_values($managers))->get()->keyBy('id');
             foreach (self::routingDepartments($from) as $name) {
                 $manager = $people->get($managers[$name] ?? '');
@@ -655,7 +687,7 @@ final class SocialSubtaskFlow
                 elseif ($team) $data['revisionEmployees'] = array_values($people);
             }
         }
-        if (array_intersect($actions, ['assign', 'reroute', 'send_manager', 'send_requester', 'accept', 'revise', 'finalize'])) {
+        if (array_intersect($actions, ['assign', 'reroute', 'request_info', 'send_manager', 'send_requester', 'accept', 'revise', 'finalize'])) {
             if ($data['stage'] !== 'distribution') $data['productionDepartment'] ??= $task['department'];
             $requester = $data['keyAccountId'] ?? '';
             $sender = $data['senderId'] ?? $requester;
@@ -716,6 +748,13 @@ final class SocialSubtaskFlow
             $flow['keyAccountIds'] = [$flow['keyAccountId']];
         }
         switch ($command) {
+            case 'start_share':
+            case 'resume_share':
+            case 'pause_share':
+                // The command can change only its caller's state. The clock supplies all times.
+                $flow['productionTimers'][(string) $actor->employee_id]['state'] =
+                    $command === 'pause_share' ? 'paused' : 'working';
+                return ['socialFlow' => $flow];
             case 'distribute':
                 $ids = $input['employeeIds'];
                 $recipients = implode('، ', self::selectedNames($ids));
@@ -729,12 +768,29 @@ final class SocialSubtaskFlow
                 break;
             case 'route':
                 $department = $input['department'];
-                $id = self::productionManagers($department)[$department] ?? '';
-                abort_if($id === '', 422, 'لا يوجد مدير متاح لاستلام المهمة في القسم المحدد. راجع تعيين مدير القسم وحالة حسابه.');
+                $managers = self::productionManagers($department);
+                abort_unless(isset($managers[$department]), 422, 'لا يوجد مدير متاح لاستلام المهمة في القسم المحدد. راجع تعيين مدير القسم وحالة حسابه.');
                 $requester = self::requesterId($flow);
                 $flow = ['stage' => 'production_assignment', 'keyAccountId' => $requester, 'keyAccountIds' => [$requester],
                     'productionDepartment' => $department];
-                $text = 'حُوّلت إلى مدير قسم '.$department.' لتوزيعها';
+                if ($id !== '') {
+                    $employees = self::transferEmployees($actor, $task, $managers);
+                    abort_unless(in_array($id, array_column($employees, 'id'), true), 422,
+                        'اختر منفّذاً سبق أن عيّنه مدير هذا القسم على نفس المهمة، أو حوّلها للقسم للتوزيع.');
+                    $flow['directProduction'] = true;
+                    $flow['productionIds'] = [$id];
+                    self::assignProduction($flow, [$id]);
+                    $text = 'أُعيدت مباشرةً إلى منفّذ سابق في قسم '.$department.' لاستكمال العمل';
+                } else {
+                    $id = $managers[$department];
+                    $text = 'حُوّلت إلى مدير قسم '.$department.' لتوزيعها';
+                }
+                break;
+            case 'request_info':
+                $id = self::requesterId($flow);
+                $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id],
+                    'returnedForInfo' => true, 'needsExecution' => true];
+                $text = 'طلب المنفّذ في قسم '.$task['department'].' استكمال المعلومات من طالب التنفيذ';
                 break;
             case 'return_for_info':
             case 'reroute':
@@ -927,6 +983,8 @@ final class SocialSubtaskFlow
                     'history' => [...($task['history'] ?? []), ['text' => 'أكّد موظف التسويق النشر وأنهى المهمة.']],
                 ];
         }
+        // A queue redirect or another question must not turn unfinished work into a publication approval.
+        if (!empty($task['socialFlow']['needsExecution']) && $command !== 'finalize') $flow['needsExecution'] = true;
         $name = '';
         if ($id !== '') {
             $employee = Employee::find($id);
@@ -950,7 +1008,7 @@ final class SocialSubtaskFlow
             'returnedForRevision' => false, 'reviewManager' => '', 'socialFlow' => $flow,
             'history' => [...($task['history'] ?? []), ['text' => $history]],
         ];
-        if (in_array($command, ['return_for_info', 'reroute'], true) && $note !== '') {
+        if (in_array($command, ['return_for_info', 'request_info', 'reroute'], true) && $note !== '') {
             $chat = $task['workChat'] ?? [];
             $last = end($chat);
             if (($last['byId'] ?? '') !== (string) $actor->id || !empty($last['deletedAt'])

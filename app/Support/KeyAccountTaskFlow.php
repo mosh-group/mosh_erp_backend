@@ -178,7 +178,7 @@ final class KeyAccountTaskFlow
         if ($status === 'approved') return [];
         if ($status === 'pending') return ['approve'];
         // Client tracking resumes once the executing manager has delivered the reviewed work.
-        if (TaskFollowUp::requiresReview($task)
+        if (!empty($task['socialFlow']['needsExecution']) || TaskFollowUp::requiresReview($task)
             || in_array($task['followUp']['stage'] ?? '', ['review', 'final'], true)) return [];
 
         $state = $task['employeeState'] ?? 'new';

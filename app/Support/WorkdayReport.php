@@ -27,7 +27,8 @@ final class WorkdayReport
             // Personal historic sessions still count after reassignment. Only
             // the employee's own intervals are emitted, never another's data.
             $query = Task::where(function ($q) use ($eid, $name, $allowName) {
-                $q->where('employee_id', $eid)->orWhere('data->workTiming->activeWorkerId', $eid);
+                $q->where('employee_id', $eid)->orWhere('data->workTiming->activeWorkerId', $eid)
+                    ->orWhereJsonContains('data->socialFlow->pendingProductionIds', $eid);
                 self::orHasOwnSessions($q, 'data', $eid, $name, $allowName);
             });
             foreach ($query->cursor() as $row) {
@@ -37,7 +38,8 @@ final class WorkdayReport
             }
             $deleted = AuditEvent::where('resource', 'tasks')->where('action', 'delete')
                 ->where(function ($q) use ($eid, $name, $allowName) {
-                    $q->where('before_data->assigneeId', $eid)->orWhere('before_data->workTiming->activeWorkerId', $eid);
+                    $q->where('before_data->assigneeId', $eid)->orWhere('before_data->workTiming->activeWorkerId', $eid)
+                        ->orWhereJsonContains('before_data->socialFlow->pendingProductionIds', $eid);
                     self::orHasOwnSessions($q, 'before_data', $eid, $name, $allowName);
                 });
             foreach ($deleted->cursor() as $row) {
@@ -106,7 +108,13 @@ final class WorkdayReport
                     'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
                     'startAt' => $s['startAt'] ?? null, 'endAt' => $s['endAt'] ?? null]);
             }
-            if (($t['employeeState'] ?? '') === 'working' && ($t['status'] ?? 'in_progress') === 'in_progress'
+            $shares = TaskExecutionClock::activeShares($t);
+            if (array_key_exists($employee['id'], $shares)) {
+                $add(['id' => 'task:'.($t['id'] ?? '').':share', 'kind' => 'task',
+                    'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
+                    'startAt' => $shares[$employee['id']], 'endAt' => $t['_deletedAt'] ?? $asOf,
+                    'open' => !isset($t['_deletedAt'])]);
+            } elseif (($t['employeeState'] ?? '') === 'working' && ($t['status'] ?? 'in_progress') === 'in_progress'
                 && self::owns(['workerId' => ($w['activeWorkerId'] ?? '') ?: ($t['assigneeId'] ?? ''),
                     'worker' => ($w['activeWorker'] ?? '') ?: ($t['assignee'] ?? '')], $employee)) {
                 $add(['id' => 'task:'.($t['id'] ?? '').':active', 'kind' => 'task',

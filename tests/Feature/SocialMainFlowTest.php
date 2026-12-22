@@ -1079,7 +1079,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assignDesigner();
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['title' => 'Post']);
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
-        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['send_requester', 'send_manager']);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['send_requester', 'send_manager', 'request_info']);
         $this->command('review')->assertForbidden();
         $this->command('return', ['employeeIds' => ['E-KEY', 'E-OTHER']])->assertForbidden();
         $this->command('send_manager')->assertOk();
@@ -1155,6 +1155,58 @@ final class SocialMainFlowTest extends TestCase
     public static function directTaskKinds(): array
     {
         return ['social service' => [false], 'package item' => [true]];
+    }
+
+    #[DataProvider('directTaskKinds')]
+    public function test_only_last_contributor_can_request_information_and_both_assigned_workers_remain_selectable(bool $package): void
+    {
+        $fields = [];
+        if ($package) {
+            $packageId = $this->postJson('/api/customer-packages', [
+                'name' => 'Team handoffs', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
+                'budget' => '50.00', 'currency' => 'AED', 'requestId' => (string) Str::uuid(),
+            ])->assertCreated()->json('data.id');
+            $fields = ['customerPackageId' => $packageId, 'packageItemType' => 'post'];
+        }
+        $this->loginAs('MANAGER');
+        $this->createMain($fields);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->loginAs('DESIGN');
+        $team = ['E-DESIGNER', 'E-SECOND'];
+        $this->command('assign', ['employeeIds' => $team])->assertOk();
+        $reason = ['note' => 'نحتاج الشعار بدقة أعلى'];
+        $this->loginAs('DESIGNER');
+        $this->command('request_info', $reason)->assertForbidden();
+        $this->assertSame($team, $this->task()->data['socialFlow']['pendingProductionIds']);
+        $this->command('deliver')->assertOk();
+        $this->loginAs('SECOND');
+        $this->command('request_info', $reason)->assertOk();
+        $this->assertStage('key_account', 'E-KEY');
+        $this->loginAs('KEY');
+        $options = $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route']);
+        $this->assertEqualsCanonicalizing($team, $options->json('data.transferEmployees.*.id'));
+        $this->command('review')->assertForbidden();
+        $version = $this->task()->version;
+        $client = $this->postJson(self::LEGACY.'/'.self::ID, [
+            'command' => 'send', 'version' => $version, 'requestId' => (string) Str::uuid(),
+        ]);
+        $this->assertContains($client->status(), [403, 404, 409]);
+        $this->assertSame($version, $this->task()->version);
+        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-SECOND'])->assertOk();
+        $this->assertStage('production', 'E-SECOND', 'التصميم');
+        $this->loginAs('DESIGNER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->loginAs('SECOND');
+        $this->finishDesign('KEY');
+        $this->assertEqualsCanonicalizing($team, $this->getJson(self::FLOW)->assertOk()->json('data.transferEmployees.*.id'));
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->assertStage('publishing', 'E-FIRAS', self::PUBLISHING);
+        $this->assertSame(1, Task::count());
+        if ($package) $this->assertSame($packageId, $this->task()->data['customerPackageId']);
     }
 
     #[DataProvider('directTaskKinds')]

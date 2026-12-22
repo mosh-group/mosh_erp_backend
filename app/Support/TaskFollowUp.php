@@ -37,8 +37,9 @@ final class TaskFollowUp
     {
         $flow = $task['followUp'] ?? [];
         $stage = $flow['stage'] ?? '';
-        if (!in_array($stage, ['routed', 'changes'], true) || !self::eligible($task)
+        if (!in_array($stage, ['routed', 'changes', 'returned'], true) || !self::eligible($task)
             || empty($task['assigneeId']) || ($task['employeeState'] ?? '') === 'finished') return false;
+        if ($stage === 'returned') return !empty($flow['needsExecution']);
         if ($stage === 'changes') return true;
 
         $source = $flow['senderDepartment'] ?? '';
@@ -64,9 +65,12 @@ final class TaskFollowUp
         $old = $task['followUp'] ?? [];
         $flow = self::route($actor, $task['department'], $destination,
             viaDistribution: RecordAccess::canExecuteTaskFromDetails($actor, $task));
-        if (($old['stage'] ?? '') === 'routed' && !empty($old['senderId'])
+        if (!empty($old['needsExecution'])) $flow['needsExecution'] = true;
+        $forwardingQueue = ($old['stage'] ?? '') === 'routed' && !empty($old['senderId'])
             && ($old['viaDistribution'] ?? ($task['assignmentMode'] ?? '') === 'manager')
-            && (empty($task['assigneeId']) || ManagerTaskDistribution::pending($actor, $task))) {
+            && (empty($task['assigneeId']) || ManagerTaskDistribution::pending($actor, $task));
+        // A queue can come back to an intermediary manager before anyone executes it.
+        if ($forwardingQueue || (($old['stage'] ?? '') === 'returned' && !empty($old['reviewRequester']))) {
             $flow['reviewRequester'] = $old['reviewRequester'] ?? array_intersect_key($old,
                 ['senderId' => true, 'senderName' => true, 'senderDepartment' => true]);
             $flow['viaDistribution'] = true;
@@ -81,6 +85,10 @@ final class TaskFollowUp
         if (!$forWrite && !$viewer->employee_id) return;
         $ids = $managed = [];
         foreach ($documents as $index => $task) {
+            if (($task['followUp']['stage'] ?? '') === 'routed' && !isset($task['followUp']['publishingApproved'])
+                && self::publishingHandoff($task)) {
+                $documents[$index]['followUp']['publishingApproved'] = true;
+            }
             if (isset($task['followUp']) || empty($task['id']) || !self::eligible($task)) continue;
             if ($forWrite || RecordAccess::taskOwn($viewer, $task)
                 || ($managed[$task['department']] ??= $viewer->manages($task['department']))) {
@@ -146,6 +154,18 @@ final class TaskFollowUp
             if (isset($legacy[0]['followUp'])) $task['followUp'] = $old['followUp'] = $legacy[0]['followUp'];
         }
         $stage = $old['followUp']['stage'] ?? '';
+        if ($stage === 'completed' && !empty($old['followUp']['publishedAt'])) {
+            // Pricing and invoicing must keep the original publication receipt.
+            abort_unless(in_array($task['status'] ?? '', TaskExecutionClock::APPROVED_STATUSES, true)
+                && ($task['employeeState'] ?? '') === 'finished', 409, 'تم تأكيد نشر المهمة وإنهاؤها.');
+            return;
+        }
+        if ($stage === 'published' || self::publishingHandoff($old)) {
+            self::guardPublication($old, $task, $takeover);
+            // Older approvals predate the flag. Keep the decision from the stored record
+            // even if a generic form appends history during a later assignment.
+            if ($stage === 'routed') $task['followUp']['publishingApproved'] = $old['followUp']['publishingApproved'] = true;
+        }
         $needsApproval = !empty($old['followUp']['publishingRevision'])
             && !CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id);
         abort_if($needsApproval && $old['department'] !== $task['department']
@@ -164,16 +184,18 @@ final class TaskFollowUp
             // Keep the requirement across a different assignment mode or executor.
             $task['followUp']['viaDistribution'] = $old['followUp']['viaDistribution'] = true;
         }
-        if (in_array($stage, ['review', 'final', 'changes'], true) && self::eligible($old)) {
+        $incomplete = $stage === 'returned' && self::requiresReview($old);
+        if (($incomplete || in_array($stage, ['review', 'final', 'changes'], true)) && self::eligible($old)) {
             abort_unless(self::eligible($task), 409, 'أكمل مسار المراجعة أولاً.');
+            abort_if($incomplete && $takeover, 409, 'أكمل المعلومات وحوّل المهمة للتنفيذ أولاً.');
             $fields = ['department', 'assigneeId', 'assignmentMode', 'parentTaskId', 'keyAccountFlow'];
-            if ($stage !== 'changes') $fields[] = 'employeeState';
+            if ($stage !== 'changes' && !$incomplete) $fields[] = 'employeeState';
             foreach ($fields as $field) {
                 abort_if(($task[$field] ?? null) !== ($old[$field] ?? null), 409,
                     'أكمل المراجعة من إجراءات المتابعة الخاصة بهذه المهمة.');
             }
-            abort_if($stage === 'changes' && in_array($task['employeeState'] ?? '', ['submitted', 'finished'], true),
-                409, 'أعد إرسال التعديل إلى المرسل للمراجعة أولاً.');
+            abort_if(($stage === 'changes' || $incomplete) && in_array($task['employeeState'] ?? '', ['submitted', 'finished'], true),
+                409, $incomplete ? 'أكمل المعلومات وحوّل المهمة للتنفيذ أولاً.' : 'أعد إرسال التعديل إلى المرسل للمراجعة أولاً.');
         }
         if (!ManagerTaskDistribution::ordinary($task) || $takeover) {
             unset($task['followUp']);
@@ -216,8 +238,27 @@ final class TaskFollowUp
     public static function destinations(array $task): array
     {
         $excluded = [$task['department']];
-        if (!empty($task['followUp']['publishingRevision'])) $excluded[] = SocialSubtaskFlow::PUBLISHING;
+        $flow = $task['followUp'] ?? [];
+        if (!empty($flow['publishingRevision']) || !empty($flow['needsExecution'])
+            || in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)) $excluded[] = SocialSubtaskFlow::PUBLISHING;
         return array_values(array_diff(TaskQueueTransfer::destinations(), $excluded));
+    }
+
+    /** Called only when reroute is allowed. A department queue must still go to its manager. */
+    public static function transferEmployees(array $task, ?array $candidates = null): array
+    {
+        $flow = $task['followUp'] ?? [];
+        if (!in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)
+            || empty($flow['senderId']) || ($task['assigneeId'] ?? '') !== $flow['senderId']
+            || ($flow['senderDepartment'] ?? '') !== $task['department']
+            || !empty($flow['reviewRequester']) || !empty($flow['revisionClosed'])
+            || !empty($task['returnedForRevision']) || !empty($flow['publishingApproved'])
+            || in_array($task['pricingStatus'] ?? '', ['pending', 'approved', 'free'], true)
+            || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
+            || ($task['sharedNodeType'] ?? '') === 'team') return [];
+        $destinations = self::destinations($task);
+        return array_values(array_filter($candidates ?? TaskExecutionRoster::employees($task), fn ($employee) =>
+            $employee['id'] !== $flow['senderId'] && in_array($employee['department'], $destinations, true)));
     }
 
     /** Only a manager-approved handoff carries a trusted Marketing submitter. */
@@ -227,8 +268,9 @@ final class TaskFollowUp
         if (($flow['stage'] ?? '') !== 'routed' || $task['department'] !== SocialSubtaskFlow::PUBLISHING
             || ($flow['productionDepartment'] ?? '') !== SocialSubtaskFlow::PUBLISHING
             || ($flow['senderDepartment'] ?? '') !== SocialSubtaskFlow::MARKETING
-            || empty($task['assigneeId']) || !empty($task['parentTaskId'])
-            || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)) return false;
+            || empty($flow['senderId']) || !empty($task['parentTaskId'])
+            || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
+            || ($task['sharedNodeType'] ?? '') === 'team') return false;
         if (isset($flow['publishingApproved'])) return $flow['publishingApproved'] === true;
         // Older handoffs predate the flag. Records protects approval events from client writes.
         foreach (array_reverse($task['history'] ?? []) as $event) {
@@ -241,6 +283,28 @@ final class TaskFollowUp
                 && ($event['toDepartment'] ?? '') === SocialSubtaskFlow::PUBLISHING;
         }
         return false;
+    }
+
+    /** Keep normal clock controls and same-department assignment until the publisher reports. */
+    private static function guardPublication(array $before, array $after, bool $takeover): void
+    {
+        $published = $before['followUp']['stage'] === 'published';
+        $state = $after['employeeState'] ?? 'new';
+        $allowedStates = $published ? ['new'] : ['new', 'received', 'working', 'paused'];
+        if (!$published && ($before['employeeState'] ?? '') === 'submitted') $allowedStates[] = 'submitted';
+        abort_unless(!$takeover && self::eligible($after) && $before['department'] === $after['department']
+            && in_array($state, $allowedStates, true)
+            && !in_array($after['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
+            && ($after['sharedNodeType'] ?? '') !== 'team', 409,
+            $published ? 'تأكيد الإنهاء متاح لموظف التسويق الذي أرسل المهمة فقط.'
+                : 'استخدم «تم النشر» لتسجيل التمويل أو أعد المهمة للتعديل.');
+        $locked = ['title', 'description', 'notes', 'taskNo', 'number', 'customerId', 'customer', 'salesOrderId',
+            'salesOrderNo', 'parentTaskId', 'completedAt', 'completedBy', 'returnedForRevision'];
+        if ($published) $locked = [...$locked, 'assigneeId', 'assignee', 'assignmentMode'];
+        if (!CommandContext::permits('chat', (string) $before['id'])) $locked[] = 'attachments';
+        foreach ($locked as $field) {
+            abort_if(($before[$field] ?? null) !== ($after[$field] ?? null), 409, 'لا يمكن تغيير بيانات المهمة بعد اعتماد النشر.');
+        }
     }
 
     public static function publishReturnOptions(User $actor, array $task): array
@@ -281,6 +345,15 @@ final class TaskFollowUp
                 ? ['deliver', 'request_changes'] : ['deliver'];
         }
         if (!RecordAccess::canChangeTaskState($actor, $task)) return [];
+        if ($stage === 'published' && $employee === $flow['senderId'] && $state === 'new'
+            && $task['department'] === SocialSubtaskFlow::MARKETING
+            && ($flow['senderDepartment'] ?? '') === SocialSubtaskFlow::MARKETING
+            && ($flow['productionDepartment'] ?? '') === SocialSubtaskFlow::PUBLISHING
+            && !empty($flow['publishedBy']) && !empty($flow['publisherId'])) return ['confirm_published'];
+        if (self::publishingHandoff($task) && !ManagerTaskDistribution::pending($actor, $task)
+            && in_array($state, ['new', 'received', 'working', 'paused', 'submitted'], true)) {
+            return ['publish', 'publish_return'];
+        }
         if ($employee === $flow['senderId'] && $task['department'] === $flow['senderDepartment']) {
             if ($stage === 'review') return ['request_changes', 'approve_review'];
             if (in_array($stage, ['returned', 'delivered'], true)
@@ -305,7 +378,11 @@ final class TaskFollowUp
             && ($stage === 'routed' || ($stage === 'changes' && $flow['workerId'] === $employee))
             && !ManagerTaskDistribution::pending($actor, $task)) {
             $actions = $state === 'new' ? [] : ['request_review'];
-            if (self::publishingHandoff($task)) $actions[] = 'publish_return';
+            if ($state !== 'submitted' && $task['department'] !== SocialSubtaskFlow::PUBLISHING
+                && !empty($task['assigneeId']) && !empty($flow['senderDepartment'])
+                && $flow['senderDepartment'] !== $task['department']
+                && !in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
+                && ($task['sharedNodeType'] ?? '') !== 'team') $actions[] = 'request_info';
             return $actions;
         }
         return [];
@@ -383,8 +460,33 @@ final class TaskFollowUp
         }
         $department = $flow['senderDepartment'] ?? '';
         $target = $flow['senderId'] ?? '';
-        $seen = array_unique([...($flow['previousIds'] ?? []), (string) $actor->employee_id]);
+        $seen = [...($flow['previousIds'] ?? []), (string) $actor->employee_id];
         switch ($command) {
+            case 'publish':
+                BusinessRules::requireTaskChildrenFinished($task);
+                $flow['stage'] = 'published';
+                $flow['publishedAt'] = now()->toIso8601String();
+                $flow['publishedBy'] = (string) $actor->id;
+                $flow['publisherId'] = (string) $actor->employee_id;
+                $flow['publisherName'] = $actor->employee->data['name'] ?? $actor->name;
+                $flow['spentAmount'] = CustomerPackages::decimalAmount($input['spentAmount']);
+                $flow['currency'] = $input['currency'];
+                $text = 'تم النشر بتمويل '.$flow['spentAmount'].' '.$flow['currency'].' وأُعيدت المهمة لتأكيد الإنهاء';
+                break;
+            case 'confirm_published':
+                $flow['stage'] = 'completed';
+                $flow['completedBy'] = (string) $actor->id;
+                $flow['completedAt'] = now()->toIso8601String();
+                $flow['actorName'] = $actor->name;
+                $flow['at'] = $flow['completedAt'];
+                return [
+                    'status' => 'completed', 'employeeState' => 'finished', 'followUp' => $flow,
+                    'completedAt' => $flow['completedAt'], 'completedBy' => $actor->name,
+                    'history' => [...($task['history'] ?? []), [
+                        'type' => 'task_follow_up', 'command' => $command, 'fromEmployeeId' => (string) $actor->employee_id,
+                        'text' => 'أكّد موظف التسويق النشر وأنهى المهمة.',
+                    ]],
+                ];
             case 'publish_return':
                 $target = $input['employeeId'] ?? $target;
                 $names = array_column(SocialSubtaskFlow::marketingDirectory($task)['marketingEmployees'], 'name', 'id');
@@ -397,18 +499,39 @@ final class TaskFollowUp
                 $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';
                 break;
             case 'return_sender':
+                if (self::publishingHandoff($task)) {
+                    $flow['publishingRevision'] = true;
+                    unset($flow['publishingApproved']);
+                }
                 $flow['stage'] = 'returned';
                 $text = 'أُعيدت المهمة للمرسل للمتابعة';
+                break;
+            case 'request_info':
+                $flow['stage'] = 'returned';
+                $flow['returnedForInfo'] = true;
+                $flow['needsExecution'] = true;
+                $text = 'أعاد المنفّذ المهمة لطالب التنفيذ لاستكمال المعلومات';
                 break;
             case 'reroute':
                 $department = $input['department'];
                 abort_unless(in_array($department, self::destinations($task), true), 422, 'اختر قسماً متاحاً للتوزيع.');
+                $target = $input['employeeId'] ?? '';
                 $flow = self::forward($actor, $task, $department);
                 if (!empty($task['followUp']['publishingRevision'])) $flow['publishingRevision'] = true;
-                $target = '';
-                $text = 'حُوّلت المهمة لتوزيع قسم '.$department;
+                if ($target !== '') {
+                    $people = self::transferEmployees($task);
+                    abort_unless(collect($people)->contains(fn ($person) =>
+                        $person['id'] === $target && $person['department'] === $department),
+                        422, 'اختر موظفاً متاحاً سبق أن أسند له مدير القسم هذه المهمة.');
+                    $flow['viaDistribution'] = true;
+                    $seen[] = $target;
+                    $text = 'حُوّلت المهمة مباشرة إلى منفّذ سابق في قسم '.$department;
+                } else {
+                    $text = 'حُوّلت المهمة لتوزيع قسم '.$department;
+                }
                 break;
             case 'request_review':
+                unset($flow['needsExecution']);
                 $flow['stage'] = 'review';
                 $flow['workerId'] = (string) $actor->employee_id;
                 $flow['workerName'] = $actor->employee->data['name'] ?? $actor->name;
@@ -432,7 +555,7 @@ final class TaskFollowUp
                 $text = 'اعتمد مدير القسم العمل وسلّمه للمرسل';
                 break;
         }
-        $manager = in_array($command, ['approve_review', 'reroute'], true);
+        $manager = $command === 'approve_review' || ($command === 'reroute' && $target === '');
         $assignment = self::assignment($task, $department, $target, $manager);
         if ($revision && !$assignment) {
             $target = '';
@@ -443,9 +566,11 @@ final class TaskFollowUp
             unset($flow['workerId'], $flow['workerName'], $flow['submittedAt']);
             $text = 'طُلب تعديل بعد التسليم وأُرسل لمدير القسم لإعادة التوزيع لتعذّر إسناده للمنفّذ السابق';
         }
-        abort_unless($assignment, 409, $command === 'request_review'
-            ? 'حساب طالب المهمة غير متاح للمراجعة. راجع الإدارة لتحديث صلاحياته أو تفعيله.'
-            : 'لا يوجد حساب متاح للمستلم بصلاحيات متابعة هذه المهمة.');
+        abort_unless($assignment, 409, match ($command) {
+            'request_review' => 'حساب طالب المهمة غير متاح للمراجعة. راجع الإدارة لتحديث صلاحياته أو تفعيله.',
+            'publish' => 'حساب موظف التسويق الذي أرسل المهمة غير متاح. راجع الإدارة قبل تسجيل النشر.',
+            default => 'لا يوجد حساب متاح للمستلم بصلاحيات متابعة هذه المهمة.',
+        });
         [$recipient, $person, $patch] = $assignment;
         if ($note !== '' && $comment !== $note) {
             $patch['workChat'] = [...$chat, ['id' => 'MSG/'.Str::ulid(), 'kind' => 'text', 'text' => $note]];
@@ -457,7 +582,7 @@ final class TaskFollowUp
         $flow['actorName'] = $actor->name;
         $flow['note'] = $note;
         $flow['at'] = now()->toIso8601String();
-        $flow['previousIds'] = array_values($seen);
+        $flow['previousIds'] = array_values(array_unique($seen));
         $flow['repeat'] = $target !== '' && in_array($target, $seen, true);
         $patch['followUp'] = $flow;
         $patch['history'] = [...($task['history'] ?? []), [

@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Setting, Task, User};
+use App\Services\R34\Hierarchy;
+use App\Support\TaskExecutionClock;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -90,6 +92,235 @@ final class MarketingPublishingApprovalTest extends TestCase
         return $this->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/follow-up', $fields + [
             'command' => 'publish_return', 'version' => 3, 'requestId' => (string) Str::uuid(),
         ]);
+    }
+
+    public function test_a_publication_correction_can_go_to_design_for_missing_information_then_back_for_fresh_approval(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $action = fn ($command, $fields = []) => $this->followUp([
+            'command' => $command, 'version' => $task->fresh()->version,
+        ] + $fields);
+        $patch = fn ($data) => $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+            '_version' => $task->fresh()->version,
+        ] + $data);
+        $action('publish_return', ['note' => 'نسبة الصورة خاطئة'])->assertOk();
+        $this->signIn('author');
+        $action('reroute', ['department' => 'التصميم'])->assertOk();
+        $this->signIn('designer');
+        $patch(['assignmentMode' => 'manager_self', 'assigneeId' => 'designer'])->assertOk();
+        $action('request_info', ['note' => 'ما هو القياس المطلوب؟'])->assertOk();
+        $this->signIn('author');
+        $this->assertSame('author', $task->fresh()->employee_id);
+        $action('reroute', ['department' => 'النشر'])->assertUnprocessable();
+        $action('reroute', ['department' => 'التصميم', 'employeeId' => 'designer', 'note' => '1080 × 1350'])->assertOk();
+        $this->signIn('designer');
+        $patch(['employeeState' => 'working'])->assertOk();
+        $action('request_review')->assertOk();
+        $this->signIn('author');
+        $action('approve_review')->assertOk();
+        $this->signIn('designer');
+        $action('deliver')->assertOk();
+        $this->signIn('author');
+        $action('reroute', ['department' => 'النشر'])->assertUnprocessable();
+        $patch(['employeeState' => 'working'])->assertOk();
+        $patch(['employeeState' => 'submitted'])->assertOk();
+        $this->signIn('lead');
+        $this->approve(['version' => $task->fresh()->version])->assertOk();
+        $this->signIn('publisher');
+        $patch(['assignmentMode' => 'manager_assigned', 'assigneeId' => 'operator'])->assertOk();
+        $this->signIn('operator');
+        $action('publish', ['spentAmount' => '0', 'currency' => 'USD'])->assertOk();
+        $this->assertSame('author', $task->fresh()->employee_id);
+        $this->signIn('author');
+        $action('confirm_published')->assertOk();
+        $final = $task->fresh()->data;
+        $this->assertSame('pending', $final['pricingStatus']);
+        $this->assertSame('0.00', $final['followUp']['spentAmount']);
+        $this->assertContains('1080 × 1350', array_column($final['workChat'], 'text'));
+        $this->assertEqualsCanonicalizing(['designer', 'author', 'operator'], array_column($final['workTiming']['approvedExecutions'], 'employeeId'));
+    }
+
+    public function test_only_original_marketing_submitter_confirms_publication_before_executive_pricing(): void
+    {
+        Setting::updateOrCreate(['id' => Hierarchy::KEY], [
+            'value' => ['executiveId' => 'peer', 'enabled' => true], 'version' => 1,
+        ]);
+        $task = $this->distributedPublishingTask();
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.followUpActions', ['publish', 'publish_return']);
+        $this->patchJson($url, ['_version' => 3, 'employeeState' => 'working'])->assertOk();
+        $this->travel(3)->minutes();
+        $report = ['command' => 'publish', 'spentAmount' => '0125.5', 'currency' => 'USD',
+            'requestId' => (string) Str::uuid(), 'version' => 4];
+        $this->followUp($report)->assertOk()->assertJsonPath('data.stage', 'published');
+        $this->followUp($report)->assertOk();
+        $published = $task->fresh();
+        $this->assertSame(5, $published->version);
+        $this->assertSame('author', $published->employee_id);
+        $this->assertSame('التسويق', $published->department);
+        $this->assertSame('in_progress', $published->status);
+        $this->assertSame('new', $published->data['employeeState']);
+        $receipt = $published->data['followUp'];
+        $this->assertSame('operator', $receipt['publisherId']);
+        $this->assertSame('u-operator', $receipt['publishedBy']);
+        $this->assertSame('125.50', $receipt['spentAmount']);
+        $this->assertSame('USD', $receipt['currency']);
+        $this->assertEqualsWithDelta(180000, $published->data['workTiming']['totalMs'], 3000);
+        $this->assertSame(0, $published->data['workTiming']['activeStartedAt']);
+        $this->assertSame($task->data['workTiming']['approvedExecutions'], $published->data['workTiming']['approvedExecutions']);
+        $this->assertSame($task->data['workChat'], $published->data['workChat']);
+        $this->signIn('peer');
+        $this->getJson('/api/r34/task-pricing')->assertOk()->assertJsonCount(0, 'data.items');
+        $this->signIn('author');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment([
+            'title' => 'تم النشر: Post', 'body' => 'مبلغ التمويل: 125.50 USD. أكّد الإنهاء لإغلاق المهمة.',
+        ]);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID)
+            ->assertJsonPath('data.0.followUpActions', ['confirm_published']);
+        $this->travel(30)->minutes();
+        $confirm = ['command' => 'confirm_published', 'version' => 5, 'requestId' => (string) Str::uuid()];
+        $this->followUp($confirm)->assertOk()->assertJsonPath('data.stage', 'completed');
+        $this->followUp($confirm)->assertOk();
+        $finished = $task->fresh();
+        $this->assertSame(6, $finished->version);
+        $this->assertSame('completed', $finished->status);
+        $this->assertSame('المهمات', $finished->department);
+        $this->assertNull($finished->employee_id);
+        $this->assertSame('u-author', $finished->data['followUp']['completedBy']);
+        $this->assertSame('pending', $finished->data['pricingStatus']);
+        $this->assertSame('التسويق', $finished->data['followUpFromDepartment']);
+        $this->assertSame($published->data['workTiming']['sessions'], $finished->data['workTiming']['sessions']);
+        $credits = $finished->data['workTiming']['approvedExecutions'];
+        $this->assertSame(['author', 'operator'], array_column($credits, 'employeeId'));
+        $this->assertSame($published->data['workTiming']['approvedExecutions'][0], $credits[0]);
+        $this->assertSame(TaskExecutionClock::epoch($receipt['publishedAt']), $credits[1]['completedAt']);
+        $this->signIn('peer');
+        $this->getJson('/api/r34/task-pricing')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.id', self::ID)->assertJsonPath('data.items.0.amount', null);
+        $this->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/approve-pricing', [
+            'version' => 6, 'requestId' => (string) Str::uuid(), 'amount' => '150.00', 'currency' => 'USD',
+        ])->assertOk()->assertJsonPath('data.pricingStatus', 'approved');
+        $invoicing = $task->fresh();
+        $this->assertSame('المحاسبة', $invoicing->department);
+        $this->assertSame('awaiting_invoice', $invoicing->status);
+        $this->assertSame($finished->data['followUp'], $invoicing->data['followUp']);
+    }
+
+    public function test_reporting_publication_requires_approval_current_publisher_actual_amount_and_original_sender(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $report = ['command' => 'publish', 'spentAmount' => '0', 'currency' => 'SYP'];
+        $this->followUp(['command' => 'publish'])->assertUnprocessable();
+        foreach ([['spentAmount' => '-1'], ['spentAmount' => '10.123'], ['spentAmount' => '1234567890123'],
+            ['spentAmount' => 15], ['spentAmount' => '1e3'], ['currency' => 'ZZZ'], ['currency' => null],
+            ['employeeId' => 'editor'], ['department' => 'التصميم']] as $invalid) {
+            $this->followUp($invalid + $report)->assertUnprocessable();
+        }
+        $this->followUp(['version' => 2] + $report)->assertConflict();
+        $this->followUp(['command' => 'request_review'])->assertForbidden();
+        $this->followUp(['command' => 'confirm_published'])->assertForbidden();
+        foreach (['publisher', 'colleague', 'author', 'lead', 'root'] as $id) {
+            $this->signIn($id);
+            $this->assertContains($this->followUp($report)->status(), [403, 404], $id);
+        }
+        $this->signIn('operator');
+        User::whereKey('u-author')->update(['active' => false]);
+        $this->followUp($report)->assertConflict();
+        $this->assertSame($task->getRawOriginal(), $task->fresh()->getRawOriginal());
+        User::whereKey('u-author')->update(['active' => true]);
+        $this->followUp($report)->assertOk();
+        $this->assertSame('0.00', $task->fresh()->data['followUp']['spentAmount']);
+        foreach (['publisher', 'operator', 'editor', 'lead', 'root'] as $id) {
+            $this->signIn($id);
+            $this->assertContains($this->followUp(['command' => 'confirm_published', 'version' => 4])->status(), [403, 404], $id);
+        }
+        $this->signIn('author');
+        $this->followUp(['version' => 4] + $report)->assertForbidden();
+        $this->followUp(['command' => 'confirm_published', 'version' => 3])->assertConflict();
+        $this->followUp(['command' => 'confirm_published', 'version' => 4, 'spentAmount' => '9'])->assertUnprocessable();
+        $this->assertSame(4, $task->fresh()->version);
+    }
+
+    public function test_generic_updates_cannot_bypass_either_publication_step(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->patchJson($url, ['_version' => 3, 'employeeState' => 'working'])->assertOk();
+        $this->patchJson($url, ['_version' => 4, 'employeeState' => 'submitted'])->assertConflict();
+        $this->patchJson($url, ['_version' => 4, 'employeeState' => 'paused'])->assertOk();
+        $this->signIn('root');
+        foreach ([['status' => 'completed'], ['parentTaskId' => 'another'], ['employeeState' => 'finished'],
+            ['department' => 'التصميم', 'assigneeId' => '', 'assignee' => '', 'employeeState' => 'new'],
+            ['description' => 'Not approved']] as $patch) {
+            $this->patchJson($url, ['_version' => 5] + $patch)->assertConflict();
+        }
+        $this->signIn('operator');
+        $this->followUp(['version' => 5, 'command' => 'publish', 'spentAmount' => '7', 'currency' => 'EUR'])->assertOk();
+        $this->signIn('author');
+        $this->patchJson($url, ['_version' => 6, 'employeeState' => 'working'])->assertConflict();
+        $this->followUp(['version' => 6, 'command' => 'reroute', 'department' => 'التصميم'])->assertForbidden();
+        $this->signIn('root');
+        foreach ([['assigneeId' => 'editor'], ['employeeState' => 'submitted'], ['employeeState' => 'finished'],
+            ['status' => 'completed'], ['status' => 'awaiting_invoice', 'department' => 'المحاسبة']] as $patch) {
+            $this->patchJson($url, ['_version' => 6] + $patch)->assertConflict();
+        }
+        $this->assertSame(6, $task->fresh()->version);
+        $this->assertSame('author', $task->fresh()->employee_id);
+    }
+
+    public function test_older_approval_survives_reassignment_and_a_tasks_only_submitter_can_confirm(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $legacy = $task->data;
+        unset($legacy['followUp']['publishingApproved']);
+        $task->update(['data' => $legacy]);
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->signIn('publisher');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.followUp.publishingApproved', true)
+            ->assertJsonPath('data.followUpActions', []);
+        $this->patchJson($url, ['_version' => 3, 'assigneeId' => 'colleague', 'assignmentMode' => 'manager_assigned'])
+            ->assertOk()->assertJsonPath('data.followUp.publishingApproved', true);
+        $this->assertTrue($task->fresh()->data['followUp']['publishingApproved']);
+        $report = ['command' => 'publish', 'version' => 4, 'spentAmount' => '20', 'currency' => 'SAR'];
+        $this->signIn('operator');
+        $this->assertContains($this->followUp($report)->status(), [403, 404]);
+        $this->signIn('colleague');
+        User::findOrFail('u-author')->update(['data' => ['taskScope' => 'mine', 'globalOverrides' => [
+            'personalTaskCompleted' => true,
+        ], 'moduleOverrides' => [
+            'marketing' => ['view' => false, 'running' => false, 'list' => false, 'details' => false, 'status' => false],
+            'social' => ['view' => true, 'running' => true, 'list' => false, 'details' => true, 'status' => true],
+        ]]]);
+        $this->followUp($report)->assertOk();
+        $this->assertSame('colleague', $task->fresh()->data['followUp']['publisherId']);
+        $this->signIn('author');
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.marketingTasksOnly', true);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.followUpActions', ['confirm_published']);
+        $this->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
+        $this->followUp(['command' => 'confirm_published', 'version' => 5])->assertOk();
+        $this->assertSame('pending', $task->fresh()->data['pricingStatus']);
+        $this->getJson('/api/task-views/completed')->assertOk()->assertJsonPath('data.0.id', self::ID)
+            ->assertJsonPath('data.0.department', 'التسويق');
+    }
+
+    public function test_one_manager_executing_both_roles_must_still_confirm_and_keeps_both_credits(): void
+    {
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => 'lead', 'النشر' => 'lead']]);
+        $task = $this->task(['assigneeId' => 'lead', 'assignee' => 'lead']);
+        $this->signIn('root');
+        $this->approve()->assertOk();
+        $this->signIn('lead');
+        $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+            '_version' => 2, 'assignmentMode' => 'manager_self', 'assigneeId' => 'lead',
+        ])->assertOk()->assertJsonPath('data.followUpActions', ['publish', 'publish_return']);
+        $this->followUp(['command' => 'publish', 'spentAmount' => '10', 'currency' => 'USD'])
+            ->assertOk()->assertJsonPath('data.task.followUpActions', ['confirm_published']);
+        $this->assertSame('التسويق', $task->fresh()->department);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['title' => 'تم النشر: Post']);
+        $this->followUp(['command' => 'confirm_published', 'version' => 4])->assertOk();
+        $records = $task->fresh()->data['workTiming']['approvedExecutions'];
+        $this->assertSame(['lead', 'lead'], array_column($records, 'employeeId'));
+        $this->assertSame(['التسويق', 'النشر'], array_column($records, 'department'));
     }
 
     #[TestWith(['new'])]
@@ -257,6 +488,7 @@ final class MarketingPublishingApprovalTest extends TestCase
             $task->update(['data' => ['history' => $history] + $task->data]);
             $details = $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk();
             $this->assertSame(['request_review'], $details->json('data.followUpActions'));
+            $this->followUp(['command' => 'publish', 'version' => 1, 'spentAmount' => '0', 'currency' => 'USD'])->assertForbidden();
             $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options')->assertNotFound();
             $this->followUp(['version' => 1, 'note' => 'تصحيح'])->assertForbidden();
             $this->assertSame(1, $task->fresh()->version);

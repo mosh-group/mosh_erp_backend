@@ -423,8 +423,11 @@ final class TaskReadQuery
             if (!PersonalTask::ownedBy($user, $task)
                 && RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'none'
                 && !($department === SocialSubtaskFlow::MARKETING && $user->marketingTasksOnly()
-                    && ($task['socialFlow']['stage'] ?? '') === 'completed'
-                    && ($task['socialFlow']['keyAccountId'] ?? '') === $employeeId)) continue;
+                    && ((($task['socialFlow']['stage'] ?? '') === 'completed'
+                            && ($task['socialFlow']['keyAccountId'] ?? '') === $employeeId)
+                        || (($task['followUp']['stage'] ?? '') === 'completed'
+                            && ($task['followUp']['senderId'] ?? '') === $employeeId
+                            && ($task['followUp']['completedBy'] ?? '') === (string) $user->id)))) continue;
 
             $when = TaskExecutionClock::epoch($execution['completedAt'] ?? null);
             $completed[] = [

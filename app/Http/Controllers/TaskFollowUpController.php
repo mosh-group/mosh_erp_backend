@@ -3,7 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Task;
-use App\Support\{TaskQueueTransfer, TaskFollowUp};
+use App\Support\{CustomerPackages, TaskQueueTransfer, TaskFollowUp};
 use Illuminate\Http\Request;
 
 final class TaskFollowUpController extends Controller
@@ -37,13 +37,13 @@ final class TaskFollowUpController extends Controller
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([
-            'command' => 'required|in:return_sender,publish_return,request_review,request_changes,approve_review,deliver,reroute',
+            'command' => 'required|in:return_sender,publish_return,publish,confirm_published,request_info,request_review,request_changes,approve_review,deliver,reroute',
             'department' => 'required_if:command,reroute|prohibited_unless:command,reroute|string|max:100',
-            'employeeId' => 'exclude_unless:command,publish_return|string|max:190',
+            'employeeId' => 'prohibited_if:command,publish,confirm_published|exclude_unless:command,publish_return,reroute|string|min:1|max:190',
             'employeeIds' => 'prohibited',
-            'spentAmount' => 'prohibited',
-            'currency' => 'prohibited',
-            'note' => $request->input('command') === 'publish_return'
+            'spentAmount' => ['required_if:command,publish', 'prohibited_unless:command,publish', 'string', CustomerPackages::AMOUNT_FORMAT],
+            'currency' => 'required_if:command,publish|prohibited_unless:command,publish|string|in:'.CustomerPackages::CURRENCIES,
+            'note' => in_array($request->input('command'), ['publish_return', 'request_info'], true)
                 ? ['required', 'string', 'max:1000', 'regex:/[^\s\p{C}]/u'] : 'nullable|string|max:2000',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
