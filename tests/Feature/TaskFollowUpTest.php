@@ -3,7 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Setting, Task, User};
-use App\Support\Audit;
+use App\Support\{Audit, BusinessRules};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -76,6 +76,65 @@ final class TaskFollowUpTest extends TestCase
         $this->assertSame('requester', $this->task()->data['followUp']['senderId']);
     }
 
+    public function test_before_distribution_manager_can_reroute_across_departments_and_return_to_an_actual_sender(): void
+    {
+        $this->routeToDesign();
+        $this->act('lead', 'reroute', ['department' => 'التصميم'])->assertUnprocessable();
+        $this->act('lead', 'reroute', ['department' => 'المونتاج', 'note' => 'ريل وليس صورة'])->assertOk();
+        $row = $this->task();
+        $this->assertNull($row->employee_id);
+        $this->assertSame('المونتاج', $row->department);
+        $this->assertSame('lead', $row->data['followUp']['senderId']);
+        $this->assertSame('ريل وليس صورة', $row->data['workChat'][0]['text']);
+        $this->act('editing', 'return_sender', ['note' => 'يرجى إرفاق الفيديو'])->assertOk();
+        $this->assertSame('lead', $this->task()->employee_id);
+        $this->assertSame('returned', $this->task()->data['followUp']['stage']);
+    }
+
+    public function test_unassigned_task_without_sender_can_be_redirected_but_no_sender_is_invented(): void
+    {
+        $task = $this->task();
+        $task->update(['department' => 'التصميم', 'employee_id' => null, 'data' => array_replace($task->data, [
+            'department' => 'التصميم', 'employeeState' => 'new', 'assigneeId' => '', 'assignee' => '', 'assignmentMode' => 'manager',
+        ])]);
+        $this->asUser('lead')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUpActions', ['reroute'])->assertJsonPath('data.followUpDestinations', ['المونتاج']);
+        $this->act('lead', 'return_sender')->assertForbidden();
+        $this->act('lead', 'reroute', ['department' => 'المونتاج'])->assertOk();
+        $this->assertSame('المونتاج', $this->task()->department);
+        $this->assertNull($this->task()->employee_id);
+    }
+
+    public function test_every_managed_department_can_return_or_redirect_ordinary_work_before_distribution(): void
+    {
+        $base = $this->task()->data;
+        // The store is not a receiving team. Administrative services is the legacy logistics alias.
+        foreach (array_diff(BusinessRules::departments(), ['المهمات', 'الخدمات الإدارية']) as $department) {
+            $source = $department === 'التسويق' ? 'المبيعات' : 'التسويق';
+            $sender = $source === 'التسويق' ? 'requester' : 'sales';
+            $destination = $department === 'المونتاج' ? 'التصميم' : 'المونتاج';
+            Setting::findOrFail('department-managers')->update(['value' => [$department => 'lead', $destination => 'editing']]);
+            $data = array_replace($base, [
+                'department' => $department, 'employeeState' => 'new', 'assigneeId' => '', 'assignee' => '',
+                'assignmentMode' => 'manager', 'followUp' => [
+                    'stage' => 'routed', 'senderId' => $sender, 'senderName' => $sender, 'previousIds' => [$sender],
+                    'senderDepartment' => $source, 'productionDepartment' => $department,
+                ],
+            ]);
+            $incoming = ['department' => $department, 'employee_id' => null, 'data' => $data];
+            $this->task()->update($incoming);
+            $details = $this->asUser('lead')->getJson('/api/tasks/'.rawurlencode(self::ID));
+            $this->assertSame(['return_sender', 'reroute'], $details->json('data.followUpActions'), $department.' '.$details->status());
+            $this->act('lead', 'return_sender', ['note' => 'الرجاء التوضيح'])->assertOk();
+            $this->assertSame($sender, $this->task()->employee_id, $department);
+            $this->assertSame($source, $this->task()->department, $department);
+            $this->task()->update($incoming);
+            $this->act('lead', 'reroute', ['department' => $destination])->assertOk();
+            $this->assertSame($destination, $this->task()->department, $department);
+            $this->assertNull($this->task()->employee_id, $department);
+        }
+    }
+
     private function assignTo(string $id): void
     {
         $this->patchTask('lead', ['assigneeId' => $id, 'assignmentMode' => $id === 'lead' ? 'manager_self' : 'manager_assigned'])
@@ -88,7 +147,7 @@ final class TaskFollowUpTest extends TestCase
     {
         $this->routeToDesign();
         $this->asUser('lead')->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
-            ->assertJsonPath('data.followUpActions', ['return_sender']);
+            ->assertJsonPath('data.followUpActions', ['return_sender', 'reroute']);
         $this->act('other', 'return_sender')->assertNotFound();
         $this->asUser('lead')->postJson('/api/r34/chat/send', ['taskId' => self::ID, 'text' => 'Needs editing',
             'requestId' => (string) Str::uuid()])->assertOk();

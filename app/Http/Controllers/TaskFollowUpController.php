@@ -2,11 +2,31 @@
 
 namespace App\Http\Controllers;
 
-use App\Support\TaskFollowUp;
+use App\Support\{TaskQueueTransfer, TaskFollowUp};
 use Illuminate\Http\Request;
 
 final class TaskFollowUpController extends Controller
 {
+    public function adminTransfer(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'department' => 'required|string|max:100',
+            'reason' => ['required', 'string', 'max:1000', 'regex:/[^\s\p{C}]/u'],
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskQueueTransfer::perform($request->user(), $task, TaskQueueTransfer::FROM_STORE, $input));
+    }
+
+    public function approvePublishing(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskQueueTransfer::perform($request->user(), $task, TaskQueueTransfer::APPROVE_PUBLISHING, $input));
+    }
+
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([

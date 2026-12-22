@@ -16,14 +16,16 @@ final class TaskFollowUp
         return ($task['status'] ?? '') === 'in_progress' && ManagerTaskDistribution::ordinary($task);
     }
 
-    private static function route(User $sender, string $source, string $destination): array
+    private static function route(User $sender, string $source, string $destination, ?array $submission = null): array
     {
+        // Publishing sends corrections back to the submitter, even when a manager approved the handoff.
+        $employee = (string) ($submission['assigneeId'] ?? $sender->employee_id);
         return [
-            'stage' => 'routed', 'senderId' => (string) $sender->employee_id,
+            'stage' => 'routed', 'senderId' => $employee,
             'actorName' => $sender->name,
-            'senderName' => $sender->employee->data['name'] ?? $sender->name,
+            'senderName' => $submission['assignee'] ?? $sender->employee->data['name'] ?? $sender->name,
             'senderDepartment' => $source, 'productionDepartment' => $destination,
-            'previousIds' => [(string) $sender->employee_id],
+            'previousIds' => [$employee],
         ];
     }
 
@@ -107,7 +109,9 @@ final class TaskFollowUp
         $flow = $old['followUp'] ?? [];
         $seen = $flow['previousIds'] ?? [];
         if ($previous !== '') $seen[] = $previous;
-        if ($source !== $destination) {
+        if (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
+            $flow = self::route($actor, $source, $destination, $old);
+        } elseif ($source !== $destination) {
             // The logged-in employee who actually sent it can differ from its creator.
             $flow = ManagerTaskDistribution::ordinary($old) && $actor->employee
                 && BusinessRules::taskEmployeeEligible($actor->employee, $source)
@@ -130,27 +134,32 @@ final class TaskFollowUp
 
     public static function destinations(array $task): array
     {
-        $managers = DepartmentManagers::effective();
-        return array_values(array_filter(BusinessRules::departments(), static fn (string $department) =>
-            !empty($managers[$department]) && !in_array($department, [$task['department'], 'المهمات',
-                'الإدارة', 'الخدمات الإدارية'], true)));
+        return array_values(array_diff(TaskQueueTransfer::destinations(), [$task['department']]));
     }
 
     public static function actions(User $actor, array $task): array
     {
         $flow = $task['followUp'] ?? [];
         $employee = (string) $actor->employee_id;
-        if (empty($flow['senderId']) || !$actor->active || $actor->must_change || !$employee
+        if (!$actor->active || $actor->must_change || !$employee
             || !self::eligible($task) || !$actor->employee
             || !BusinessRules::taskEmployeeEligible($actor->employee, $task['department'])
             || !RecordAccess::readable($actor, 'tasks', $task, 'details')) return [];
-        $stage = $flow['stage'];
+        $stage = $flow['stage'] ?? '';
         $state = $task['employeeState'] ?? 'new';
-        $production = $task['department'] === $flow['productionDepartment'];
-        if ($production && $stage === 'routed' && $employee !== $flow['senderId']
+        $production = $task['department'] === ($flow['productionDepartment'] ?? '');
+        // Every department manager can redirect an incoming item before assignment.
+        // A return still requires an actual, trusted sender.
+        if (in_array($stage, ['', 'routed'], true)
             && ((empty($task['assigneeId']) && empty($task['assignee']) && $state === 'new')
                 || ManagerTaskDistribution::pending($actor, $task))
-            && ManagerTaskDistribution::canDistribute($actor, $task['department'])) return ['return_sender'];
+            && ManagerTaskDistribution::canDistribute($actor, $task['department'])) {
+            $actions = [];
+            if ($production && !empty($flow['senderId']) && $employee !== $flow['senderId']) $actions[] = 'return_sender';
+            if (self::destinations($task)) $actions[] = 'reroute';
+            return $actions;
+        }
+        if (empty($flow['senderId'])) return [];
         if (!RecordAccess::taskOwn($actor, $task)) return [];
         if ($production && $stage === 'final') {
             return ManagerTaskDistribution::canDistribute($actor, $task['department']) ? ['deliver'] : [];
@@ -197,9 +206,9 @@ final class TaskFollowUp
     private static function transition(User $actor, array $task, array $input): array
     {
         $command = $input['command'];
-        $flow = $task['followUp'];
-        $department = $flow['senderDepartment'];
-        $target = $flow['senderId'];
+        $flow = $task['followUp'] ?? [];
+        $department = $flow['senderDepartment'] ?? '';
+        $target = $flow['senderId'] ?? '';
         $seen = array_unique([...($flow['previousIds'] ?? []), (string) $actor->employee_id]);
         switch ($command) {
             case 'return_sender':

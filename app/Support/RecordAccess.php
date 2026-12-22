@@ -220,12 +220,26 @@ class RecordAccess
     public static function taskDocuments(User $u, array $documents): array {
         TaskFollowUp::hydrateLegacy($u, $documents);
         $executive = null;
+        $transferTargets = null;
+        $approved = [];
         foreach ($documents as &$document) {
-            unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations']);
+            unset($document['approvedInvoiceId']);
+            if (($document['pricingStatus'] ?? '') === 'approved') $approved[] = $document['id'];
+            unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations'],
+                $document['adminTransferDestinations'], $document['canApproveForPublishing']);
+            if (TaskQueueTransfer::canApproveForPublishing($u, $document)) {
+                $document['canApproveForPublishing'] = true;
+            }
+            if (TaskQueueTransfer::canSendFromStore($u, $document)) {
+                $transferTargets ??= TaskQueueTransfer::destinations();
+                if ($transferTargets) $document['adminTransferDestinations'] = $transferTargets;
+            }
             if (ManagerTaskDistribution::pending($u, $document)) $document['pendingManagerDistribution'] = true;
-            if (isset($document['followUp'])) {
-                $document['followUpActions'] = TaskFollowUp::actions($u, $document);
-                if (in_array('reroute', $document['followUpActions'], true)) {
+            if (isset($document['followUp']) || isset($document['pendingManagerDistribution'])
+                || (empty($document['assigneeId']) && ($document['employeeState'] ?? 'new') === 'new')) {
+                $actions = TaskFollowUp::actions($u, $document);
+                if ($actions || isset($document['followUp'])) $document['followUpActions'] = $actions;
+                if (in_array('reroute', $actions, true)) {
                     $document['followUpDestinations'] = TaskFollowUp::destinations($document);
                 }
             }
@@ -237,6 +251,13 @@ class RecordAccess
             $document['canReviewPurchaseTask'] = PurchaseExecutiveReview::canReview($u, $document);
         }
         unset($document);
+        if ($approved && TaskPricing::canBill($u)) {
+            $posted = TaskPricing::postedInvoices($approved);
+            foreach ($documents as &$document) {
+                if (isset($posted[$document['id']])) $document['approvedInvoiceId'] = $posted[$document['id']];
+            }
+            unset($document);
+        }
         if (!$u->allows('sales','view') || !$u->allows('sales','details')) {
             foreach ($documents as &$document) {
                 if (isset($document['taskServices'])) {
@@ -325,6 +346,7 @@ class RecordAccess
         if ($resource==='tasks') {
             if ($action === 'edit' && $u->active && !$u->must_change
                 && (\App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
+                    || \App\Services\R34\CommandContext::permits(TaskPricing::COMMAND, (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])

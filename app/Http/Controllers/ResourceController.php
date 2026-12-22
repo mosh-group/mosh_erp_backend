@@ -174,7 +174,10 @@ class ResourceController extends Controller
                 $data = RecordAccess::document($r->user(), 'hr-requests', $saved);
             }
         }
-        if (($change['outcome']??'')==='follow_up') $data=['id'=>$change['id'],'outcome'=>'follow_up'];
+        if (($change['outcome']??'')==='follow_up') {
+            $data=['id'=>$change['id'],'outcome'=>'follow_up'];
+            if (($change['pricingStatus'] ?? '') === 'pending') $data['pricingStatus'] = 'pending';
+        }
         return $this->ok($action==='delete'?null:$data,$action==='create'?201:200);
     }
 

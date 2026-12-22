@@ -12,7 +12,13 @@ final class ManagerTaskDistribution
     {
         $department = $task['department'] ?? '';
         return !in_array($department, ['', 'المهمات', 'الخدمات الإدارية'], true)
-            && in_array($task['status'] ?? 'in_progress', ['new', 'in_progress'], true)
+            && self::ordinaryWork($task);
+    }
+
+    /** Also used before work leaves the central task store for a department. */
+    public static function ordinaryWork(array $task): bool
+    {
+        return in_array($task['status'] ?? 'in_progress', ['new', 'in_progress'], true)
             && empty($task['deletedAt']) && empty($task['archivedAt'])
             && empty($task['sharedDistributionRoot']) && empty($task['sharedDistributionChild'])
             && empty($task['sharedTeamContainer']) && empty($task['sharedRootTaskId'])

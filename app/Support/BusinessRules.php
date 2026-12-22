@@ -228,6 +228,11 @@ class BusinessRules
             && ($old['followUpFromDepartment'] ?? '') === $destination && empty($old['assigneeId'])
             && !empty($task['assigneeId']) && ($task['employeeState'] ?? '') === 'new') return;
         self::need(empty($task['assigneeId']) && empty($task['assignee']), 'حوّل المهمة إلى مدير القسم المستلم أولاً، ثم وزّعها داخل القسم.');
+        if (TaskQueueTransfer::inStore($old)) {
+            abort_unless(\App\Services\R34\CommandContext::permits(TaskQueueTransfer::FROM_STORE, (string) $task['id']),
+                403, 'استخدم «إرسال إلى قسم» من المهمات وسجّل سبب الإرسال.');
+            unset($task['followUpFromDepartment'], $task['followUp']);
+        }
         if (!empty($task['sharedDistributionRoot']) && $destination === 'المهمات') return;
 
         // Keep the queue department-based even when both departments currently share one manager.
@@ -315,7 +320,15 @@ class BusinessRules
                 abort_if(PersonalTask::matches($parent->data ?? []), 403, 'لا تُربط مهام فرعية بالمهمة الشخصية.');
                 abort_if(\App\Services\R34\Cancellation::cancelled($parent->document()), 409, 'استعد المهمة الأم قبل ربط مهمة فرعية بها.');
             }
-            while ($parent) { self::need(!in_array((string)$parent->id,$seen,true),'دورة غير صالحة في المهام.'); $seen[]=(string)$parent->id; $parent=empty($parent->data['parentTaskId'])?null:Task::find($parent->data['parentTaskId']); }
+            while ($parent) {
+                self::need(!in_array((string)$parent->id,$seen,true),'دورة غير صالحة في المهام.');
+                if (($old['parentTaskId'] ?? null) !== $d['parentTaskId']) {
+                    abort_if(in_array($parent->data['pricingStatus'] ?? '', ['pending', 'approved', 'free'], true),
+                        409, 'لا يمكن إضافة مهمة فرعية بعد إرسال المهمة للتسعير.');
+                }
+                $seen[]=(string)$parent->id;
+                $parent=empty($parent->data['parentTaskId'])?null:Task::find($parent->data['parentTaskId']);
+            }
         }
         if (!empty($old['sharedDistributionChild'])) self::unchanged($old,$d,['sharedDistributionChild','sharedRootTaskId','sharedNodeType']);
         $state=$d['employeeState']??'new';$prior=$old['employeeState']??'new';
@@ -332,6 +345,7 @@ class BusinessRules
             $reassigned=$selfSelection||($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
             if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign')
+                || \App\Services\R34\CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, (string) $d['id'])
                 || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']),403);
             elseif ($prior==='submitted'&&$state==='paused'&&!empty($d['returnedForRevision'])) {abort_unless($reviewAuthorized(),403);self::need(($d['assigneeId']??'')===($old['assigneeId']??''),'أعد العمل إلى الموظف المكلف نفسه.');}
             elseif ($state==='finished') {
@@ -412,12 +426,13 @@ class BusinessRules
         }
 
         if ($old && ($d['status']??'')!==($old['status']??'')) {
-            if ($d['status']==='awaiting_invoice' && self::legacyAccountingPackage($old)) abort_unless($a->allows('accounting','approve'),403);
+            $priced = \App\Services\R34\CommandContext::permits(TaskPricing::COMMAND, (string) $d['id']);
+            if (!$priced && $d['status']==='awaiting_invoice' && self::legacyAccountingPackage($old)) abort_unless($a->allows('accounting','approve'),403);
             if (in_array($d['status'],['awaiting_invoice','completed'],true)) {
-                abort_unless($finishedOwnPublication || $finishedSocialPublication || $a->root() || $reviewAuthorized(), 403);
+                abort_unless($priced || $finishedOwnPublication || $finishedSocialPublication || $a->root() || $reviewAuthorized(), 403);
                 // Child completion is checked after the atomic batch, independent of operation order.
             }
-            if ($d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)
+            if (!$priced && $d['status']==='awaiting_invoice' && self::taskNeedsFollowUp($old)
                 && !self::legacyAccountingPackage($old)) {
                 self::requireTaskChildrenFinished($old);
                 self::moveTaskToFollowUp($a, $old, $d);
@@ -430,16 +445,17 @@ class BusinessRules
                 } else self::need(!empty($d['finance21Reason']),'اكتب سبب عدم الفوترة.');
             }
         }
+        TaskPricing::observe($a, $old, $d);
         TaskExecutionClock::recordApprovedExecution($old, $d);
     }
     // Distributing one deliverable does not turn it into another billable package.
-    private static function legacyAccountingPackage(array $task): bool
+    public static function legacyAccountingPackage(array $task): bool
     {
         return empty($task['customerPackageId']) && (!empty($task['sharedDistributionRoot'])
             || Task::where('parent_id', (string)$task['id'])->count() >= 2);
     }
 
-    private static function requireTaskChildrenFinished(array $task): void
+    public static function requireTaskChildrenFinished(array $task): void
     {
         self::need(!Task::where('parent_id', (string)$task['id'])
             ->whereNotIn('status', ['completed','awaiting_invoice','invoiced','archived_invoiced','archived_no_invoice','cancelled'])
@@ -462,8 +478,10 @@ class BusinessRules
         $task['returnedForRevision'] = false;
         unset($task['closedFromDepartment'], $task['closedAt'], $task['closedBy'],
             $task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
-        $task['history'][] = ['text'=>'انتهى التنفيذ وانتقلت المهمة إلى «المهمات» للمتابعة.',
-            'time'=>now()->toIso8601String(), 'by'=>$actor->name];
+        if (!empty($previous['customerPackageId'])) {
+            $task['history'][] = ['text'=>'انتهى التنفيذ وانتقلت المهمة إلى «المهمات» للمتابعة.',
+                'time'=>now()->toIso8601String(), 'by'=>$actor->name];
+        }
     }
     private static function validateLeaveStart(string $date,string $time=''): void
     {
@@ -661,7 +679,13 @@ class BusinessRules
             foreach (['quotations','tasks','invoices','service-contracts','stock-items'] as $resource) {
                 $class=Records::model($resource);
                 foreach ($class::where('data->customer',$change['before']['name'])->get() as $record) {
-                    $data=$record->document();$data['customer']=$change['after']['name'];self::derived($a,$resource,$record->id,$data,$changes,$tx);
+                    $data=$record->document();
+                    if ($resource === 'invoices' && (isset($data['finance21']['pricedTaskId']) || isset($data['finance21']['customerPackageId']))) {
+                        if ((string) $data['finance21']['partyId'] !== (string) $change['id']) continue;
+                        $data['finance21']['party'] = $change['after']['name'];
+                    }
+                    $data['customer']=$change['after']['name'];
+                    self::derived($a,$resource,$record->id,$data,$changes,$tx);
                 }
             }
         }
@@ -733,6 +757,7 @@ class BusinessRules
             $next['packageReady'] = true;
             $next['packageReadyAt'] = now()->toIso8601String();
             self::moveTaskToFollowUp($actor,$parent,$next);
+            TaskPricing::observe($actor, $parent, $next);
             TaskExecutionClock::apply($actor,$parent,$next);
             self::derived($actor,'tasks',$parentId,$next,$changes,$tx);
         }
@@ -895,7 +920,8 @@ class BusinessRules
             if (isset($queued[$id])) {
                 self::need(empty($data['assigneeId']) && empty($data['assignee']), 'احفظ تحويل المهمة قبل توزيعها داخل القسم المستلم.');
             }
-            if (in_array($data['status'] ?? '', ['completed', 'awaiting_invoice'], true)) {
+            if (in_array($data['status'] ?? '', ['completed', 'awaiting_invoice'], true)
+                || ($data['pricingStatus'] ?? '') === 'pending') {
                 if (!empty($data['customerPackageId']) && !empty($data['sharedDistributionRoot'])) {
                     CustomerPackages::requireCompletedDistribution((string)$id);
                 } else {

@@ -27,10 +27,14 @@ Route::prefix('r34')->group(function(){
     Route::post('task-services', [TaskServicesController::class, 'store']);
     Route::post('task-services/create-task', [TaskServicesController::class, 'createTask']);
     Route::get('sales-task-billing', [SalesTaskBillingController::class, 'index']);
+    Route::get('task-pricing', [SalesTaskBillingController::class, 'pricing']);
+    Route::post('tasks/{task}/approve-pricing', [SalesTaskBillingController::class, 'approvePricing'])->where('task', '.+');
     Route::post('sales-task-billing/{task}/draft', [SalesTaskBillingController::class, 'draft'])->where('task', '.+');
     Route::get('key-account/tasks', [KeyAccountTaskController::class, 'index']);
     Route::post('key-account/tasks/{task}', [KeyAccountTaskController::class, 'perform'])->where('task', '.+');
     Route::post('tasks/{task}/follow-up', [TaskFollowUpController::class, 'perform'])->where('task', '.+');
+    Route::post('tasks/{task}/admin-transfer', [TaskFollowUpController::class, 'adminTransfer'])->where('task', '.+');
+    Route::post('tasks/{task}/approve-publishing', [TaskFollowUpController::class, 'approvePublishing'])->where('task', '.+');
     Route::get('social-subtasks/options', [SocialSubtaskController::class, 'options']);
     Route::get('social-subtasks/{task}', [SocialSubtaskController::class, 'show'])->where('task', '.+');
     Route::post('social-subtasks/{task}', [SocialSubtaskController::class, 'perform'])->where('task', '.+');
