@@ -26,6 +26,7 @@ final class TaskFollowUp
             'senderName' => $submission['assignee'] ?? $sender->employee->data['name'] ?? $sender->name,
             'senderDepartment' => $source, 'productionDepartment' => $destination,
             'previousIds' => [$employee],
+            ...($destination === SocialSubtaskFlow::PUBLISHING ? ['publishingApproved' => $submission !== null] : []),
         ];
     }
 
@@ -86,6 +87,11 @@ final class TaskFollowUp
             return;
         }
         $stage = $old['followUp']['stage'] ?? '';
+        $needsApproval = !empty($old['followUp']['publishingRevision'])
+            && !CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id);
+        abort_if($needsApproval && $old['department'] !== $task['department']
+            && $task['department'] === SocialSubtaskFlow::PUBLISHING, 409,
+            'أرسل التعديل لمدير التسويق لاعتماده قبل النشر.');
         if (in_array($stage, ['review', 'final', 'changes'], true) && self::eligible($old)) {
             abort_unless(self::eligible($task), 409, 'أكمل مسار المراجعة أولاً.');
             $fields = ['department', 'assigneeId', 'assignmentMode', 'parentTaskId', 'keyAccountFlow'];
@@ -123,6 +129,7 @@ final class TaskFollowUp
         }
         // A new ordinary assignment invalidates old return-specific UI and actions.
         if (in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)) $flow = [];
+        if ($needsApproval) $flow['publishingRevision'] = true;
         $seen = array_values(array_unique([...$seen, ...($flow['previousIds'] ?? [])]));
         if (!$seen && !$flow) return;
         $flow['stage'] ??= 'routed';
@@ -134,7 +141,40 @@ final class TaskFollowUp
 
     public static function destinations(array $task): array
     {
-        return array_values(array_diff(TaskQueueTransfer::destinations(), [$task['department']]));
+        $excluded = [$task['department']];
+        if (!empty($task['followUp']['publishingRevision'])) $excluded[] = SocialSubtaskFlow::PUBLISHING;
+        return array_values(array_diff(TaskQueueTransfer::destinations(), $excluded));
+    }
+
+    /** Only a manager-approved handoff carries a trusted Marketing submitter. */
+    private static function publishingHandoff(array $task): bool
+    {
+        $flow = $task['followUp'] ?? [];
+        if (($flow['stage'] ?? '') !== 'routed' || $task['department'] !== SocialSubtaskFlow::PUBLISHING
+            || ($flow['productionDepartment'] ?? '') !== SocialSubtaskFlow::PUBLISHING
+            || ($flow['senderDepartment'] ?? '') !== SocialSubtaskFlow::MARKETING
+            || empty($task['assigneeId']) || !empty($task['parentTaskId'])
+            || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)) return false;
+        if (isset($flow['publishingApproved'])) return $flow['publishingApproved'] === true;
+        // Older handoffs predate the flag. Records protects approval events from client writes.
+        foreach (array_reverse($task['history'] ?? []) as $event) {
+            if (($event['type'] ?? '') === 'admin_task_transfer'
+                || (($event['type'] ?? '') === 'task_follow_up'
+                    && in_array($event['command'] ?? '', ['reroute', 'return_sender', 'publish_return'], true))) return false;
+            if (($event['type'] ?? '') !== 'marketing_publishing_approval') continue;
+            return ($event['fromEmployeeId'] ?? '') === $flow['senderId']
+                && ($event['fromDepartment'] ?? '') === SocialSubtaskFlow::MARKETING
+                && ($event['toDepartment'] ?? '') === SocialSubtaskFlow::PUBLISHING;
+        }
+        return false;
+    }
+
+    public static function publishReturnOptions(User $actor, array $task): array
+    {
+        abort_unless(in_array('publish_return', self::actions($actor, $task), true), 404);
+        return ['id' => (string) $task['id'], 'version' => $task['_version'],
+            'senderId' => $task['followUp']['senderId'],
+            'marketingEmployees' => SocialSubtaskFlow::marketingDirectory($task)['marketingEmployees']];
     }
 
     public static function actions(User $actor, array $task): array
@@ -171,9 +211,13 @@ final class TaskFollowUp
                 && in_array($state, ['new', 'received', 'working', 'paused'], true)
                 && self::destinations($task)) return ['reroute'];
         }
-        if ($production && $employee !== $flow['senderId'] && in_array($state, ['received', 'working', 'paused'], true)
+        if ($production && $employee !== $flow['senderId'] && in_array($state, ['new', 'received', 'working', 'paused'], true)
             && ($stage === 'routed' || ($stage === 'changes' && $flow['workerId'] === $employee))
-            && !ManagerTaskDistribution::pending($actor, $task)) return ['request_review'];
+            && !ManagerTaskDistribution::pending($actor, $task)) {
+            $actions = $state === 'new' ? [] : ['request_review'];
+            if (self::publishingHandoff($task)) $actions[] = 'publish_return';
+            return $actions;
+        }
         return [];
     }
 
@@ -211,6 +255,17 @@ final class TaskFollowUp
         $target = $flow['senderId'] ?? '';
         $seen = array_unique([...($flow['previousIds'] ?? []), (string) $actor->employee_id]);
         switch ($command) {
+            case 'publish_return':
+                $target = $input['employeeId'] ?? $target;
+                $names = array_column(SocialSubtaskFlow::marketingDirectory($task)['marketingEmployees'], 'name', 'id');
+                abort_unless(isset($names[$target]), 422, 'اختر موظفاً متاحاً من قسم التسويق.');
+                $flow['stage'] = 'returned';
+                $flow['publishingRevision'] = true;
+                unset($flow['publishingApproved']);
+                $flow['senderId'] = $target;
+                $flow['senderName'] = $names[$target];
+                $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';
+                break;
             case 'return_sender':
                 $flow['stage'] = 'returned';
                 $text = 'أُعيدت المهمة للمرسل للمتابعة';
@@ -219,6 +274,7 @@ final class TaskFollowUp
                 $department = $input['department'];
                 abort_unless(in_array($department, self::destinations($task), true), 422, 'اختر قسماً متاحاً للتوزيع.');
                 $flow = self::route($actor, $task['department'], $department);
+                if (!empty($task['followUp']['publishingRevision'])) $flow['publishingRevision'] = true;
                 $target = '';
                 $text = 'حُوّلت المهمة لتوزيع قسم '.$department;
                 break;

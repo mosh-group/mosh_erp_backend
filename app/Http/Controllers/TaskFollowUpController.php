@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Task;
 use App\Support\{TaskQueueTransfer, TaskFollowUp};
 use Illuminate\Http\Request;
 
@@ -27,12 +28,23 @@ final class TaskFollowUpController extends Controller
         return $this->ok(TaskQueueTransfer::perform($request->user(), $task, TaskQueueTransfer::APPROVE_PUBLISHING, $input));
     }
 
+    public function publishReturnOptions(Request $request, string $task)
+    {
+        $options = TaskFollowUp::publishReturnOptions($request->user(), Task::findOrFail($task)->document());
+        return $this->ok($options)->header('Cache-Control', 'private, no-store');
+    }
+
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([
-            'command' => 'required|in:return_sender,request_review,request_changes,approve_review,deliver,reroute',
+            'command' => 'required|in:return_sender,publish_return,request_review,request_changes,approve_review,deliver,reroute',
             'department' => 'required_if:command,reroute|prohibited_unless:command,reroute|string|max:100',
-            'note' => 'nullable|string|max:2000',
+            'employeeId' => 'exclude_unless:command,publish_return|string|max:190',
+            'employeeIds' => 'prohibited',
+            'spentAmount' => 'prohibited',
+            'currency' => 'prohibited',
+            'note' => $request->input('command') === 'publish_return'
+                ? ['required', 'string', 'max:1000', 'regex:/[^\s\p{C}]/u'] : 'nullable|string|max:2000',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
         ]);

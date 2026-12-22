@@ -51,6 +51,8 @@ final class PlatformPrograms
         if ($search !== '') {
             $query->where(fn (Builder $match) => $match
                 ->whereLike('id', '%'.$search.'%')
+                ->orWhereLike('data->taskNo', '%'.$search.'%')
+                ->orWhereLike('data->number', '%'.$search.'%')
                 ->orWhereLike('data->title', '%'.$search.'%')
                 ->orWhereLike('data->assignee', '%'.$search.'%'));
         }
@@ -178,6 +180,7 @@ final class PlatformPrograms
 
         return [
             'id' => (string) $task->id,
+            'taskNo' => (string) (($data['taskNo'] ?? '') ?: ($data['number'] ?? '')),
             'title' => (string) ($data['title'] ?? ''),
             'status' => (string) ($data['status'] ?? $task->status ?? 'new'),
             'assignee' => ($data['sharedDistributionMode'] ?? '') === 'team' ? 'فريق عمل' : (string) ($data['assignee'] ?? ''),

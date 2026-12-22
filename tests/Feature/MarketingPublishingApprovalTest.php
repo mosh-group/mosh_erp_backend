@@ -6,6 +6,7 @@ use App\Models\{Customer, Employee, Setting, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 final class MarketingPublishingApprovalTest extends TestCase
@@ -20,21 +21,25 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->seed();
         Customer::create(['id' => 'client', 'data' => ['name' => 'Client']]);
         foreach (['lead' => 'التسويق', 'author' => 'التسويق', 'peer' => 'التسويق',
-            'publisher' => 'النشر', 'root' => 'الإدارة'] as $id => $department) {
+            'publisher' => 'النشر', 'operator' => 'النشر', 'colleague' => 'النشر', 'editor' => 'التسويق',
+            'designer' => 'التصميم', 'root' => 'الإدارة'] as $id => $department) {
+            $worker = in_array($id, ['author', 'operator', 'colleague', 'editor'], true);
             if ($id !== 'root') {
                 Employee::create(['id' => $id, 'department' => $department, 'version' => 1,
                     'data' => ['name' => $id, 'department' => $department, 'active' => true]]);
             }
             User::create([
                 'id' => 'u-'.$id, 'name' => $id, 'username' => $id === 'root' ? 'mosh_admin' : 'test_'.$id,
-                'role_id' => match ($id) {
-                    'root' => 'app_programmer', 'author' => 'role_employee', default => 'role_manager',
-                },
+                'role_id' => $id === 'root' ? 'app_programmer' : ($worker ? 'role_employee' : 'role_manager'),
                 'employee_id' => $id === 'root' ? null : $id, 'department' => $department,
                 'password' => 'Marketing-test-2026!', 'active' => true, 'is_root' => $id === 'root',
                 'must_change' => false, 'auth_version' => 1, 'version' => 1,
-                'data' => $id === 'author' ? ['globalOverrides' => ['personalTaskCompleted' => true],
-                    'moduleOverrides' => ['marketing' => ['view' => true, 'details' => true, 'status' => true]]] : [],
+                'data' => $worker
+                    ? ['globalOverrides' => ['personalTaskCompleted' => true],
+                        'moduleOverrides' => [User::departmentApp($department) => [
+                            'view' => true, 'details' => true, 'status' => true, 'assign' => false, 'edit' => false,
+                        ]]]
+                    : [],
             ]);
         }
         Setting::updateOrCreate(['id' => 'department-managers'], [
@@ -62,6 +67,162 @@ final class MarketingPublishingApprovalTest extends TestCase
     {
         return $this->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/approve-publishing',
             $fields + ['version' => 1, 'requestId' => (string) Str::uuid()]);
+    }
+
+    private function distributedPublishingTask(): Task
+    {
+        Setting::findOrFail('department-managers')->update(['value' => [
+            'التسويق' => 'lead', 'النشر' => 'publisher', 'التصميم' => 'designer',
+        ]]);
+        $task = $this->task();
+        $this->signIn('lead');
+        $this->approve()->assertOk();
+        $this->signIn('publisher');
+        $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+            '_version' => 2, 'assignmentMode' => 'manager_assigned', 'assigneeId' => 'operator',
+        ])->assertOk()->assertJsonPath('data.assigneeId', 'operator');
+        $this->signIn('operator');
+        return $task->fresh();
+    }
+
+    private function followUp(array $fields): TestResponse
+    {
+        return $this->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/follow-up', $fields + [
+            'command' => 'publish_return', 'version' => 3, 'requestId' => (string) Str::uuid(),
+        ]);
+    }
+
+    #[TestWith(['new'])]
+    #[TestWith(['received'])]
+    #[TestWith(['working'])]
+    #[TestWith(['paused'])]
+    public function test_assigned_publishing_employee_can_return_the_same_task_to_its_author(string $state): void
+    {
+        $task = $this->distributedPublishingTask();
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $version = $task->version;
+        $states = ['new', 'received', 'working', 'paused'];
+        foreach (array_slice($states, 1, array_search($state, $states, true)) as $step) {
+            $this->patchJson($url, ['_version' => $version++, 'employeeState' => $step])->assertOk();
+        }
+        $details = $this->getJson($url)->assertOk()->assertJsonPath('data.employeeState', $state);
+        $this->assertContains('publish_return', $details->json('data.followUpActions') ?? []);
+        $options = $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options')
+            ->assertOk()->assertJsonPath('data.id', self::ID)->assertJsonPath('data.version', $version)
+            ->assertJsonPath('data.senderId', 'author')->json('data.marketingEmployees');
+        $this->assertContains(['id' => 'author', 'name' => 'author'], $options);
+        $this->assertContains(['id' => 'editor', 'name' => 'editor'], $options);
+        foreach ($options as $person) {
+            $this->assertEqualsCanonicalizing(['id', 'name'], array_keys($person));
+            $this->assertNotContains($person['id'], ['operator', 'publisher', 'designer', 'lead']);
+        }
+
+        $request = ['version' => $version, 'requestId' => (string) Str::uuid(), 'note' => 'قياس الفيديو غير مناسب'];
+        $this->followUp($request)->assertOk()->assertJsonPath('data.id', self::ID)->assertJsonPath('data.stage', 'returned');
+        $this->followUp($request)->assertOk();
+        $returned = $task->fresh();
+        $this->assertSame($version + 1, $returned->version);
+        $this->assertSame('التسويق', $returned->department);
+        $this->assertSame('author', $returned->employee_id);
+        $this->assertSame('in_progress', $returned->status);
+        $data = $returned->data;
+        $this->assertSame('new', $data['employeeState']);
+        $this->assertSame('returned', $data['followUp']['stage']);
+        $this->assertSame($request['note'], $data['followUp']['note']);
+        $this->assertSame(0, $data['workTiming']['activeStartedAt']);
+        $this->assertSame($task->data['workTiming']['approvedExecutions'], $data['workTiming']['approvedExecutions']);
+        $this->assertSame('original', $data['workChat'][0]['id']);
+        $this->assertSame($request['note'], $data['workChat'][array_key_last($data['workChat'])]['text']);
+        $event = $data['history'][array_key_last($data['history'])];
+        $this->assertSame('publish_return', $event['command']);
+        $this->assertSame('operator', $event['fromEmployeeId']);
+        $this->assertSame('author', $event['toEmployeeId']);
+        $this->assertStringContainsString($request['note'], $event['text']);
+        $this->signIn('author');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.followUpActions', ['reroute'])
+            ->assertJsonPath('data.followUpDestinations', ['التصميم']);
+    }
+
+    public function test_an_alternate_marketing_employee_can_correct_and_resubmit_for_fresh_approval(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $this->followUp(['employeeId' => 'editor', 'note' => 'صحّح النص'])->assertOk();
+        $this->assertSame('editor', $task->fresh()->employee_id);
+        $this->signIn('editor');
+        $this->getJson('/api/r19/notifications')->assertOk()
+            ->assertJsonFragment(['title' => 'إرجاع من النشر: Post', 'body' => 'سبب الإرجاع: صحّح النص']);
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.followUp.stage', 'returned')
+            ->assertJsonPath('data.followUpActions', ['reroute'])->assertJsonPath('data.followUpDestinations', ['التصميم']);
+        $this->followUp(['command' => 'reroute', 'department' => 'النشر', 'version' => 4])->assertUnprocessable();
+        $this->patchJson($url, ['_version' => 4, 'employeeState' => 'working'])->assertOk();
+        $this->patchJson($url, ['_version' => 5, 'employeeState' => 'submitted'])->assertOk();
+        $this->assertSame('التسويق', $task->fresh()->department);
+        $this->approve(['version' => 6])->assertForbidden();
+        $this->signIn('lead');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.canApproveForPublishing', true);
+        $this->approve(['version' => 6])->assertOk()->assertJsonPath('data.id', self::ID);
+        $published = $task->fresh();
+        $this->assertSame('editor', $published->data['followUp']['senderId']);
+        $this->assertSame('النشر', $published->department);
+        $this->assertSame('manager', $published->data['assignmentMode']);
+        $this->assertNull($published->employee_id);
+    }
+
+    public function test_return_options_and_command_require_the_assigned_publisher_a_reason_and_an_available_employee(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options';
+        foreach (['author', 'editor', 'publisher', 'colleague', 'lead'] as $id) {
+            $this->signIn($id);
+            $this->assertContains($this->getJson($url)->status(), [403, 404], $id);
+            $this->assertContains($this->followUp(['note' => 'تصحيح'])->status(), [403, 404], $id);
+        }
+        $this->signIn('operator');
+        $this->followUp([])->assertUnprocessable();
+        $this->followUp(['note' => '  '])->assertUnprocessable();
+        $this->followUp(['note' => 'تصحيح', 'spentAmount' => 500])->assertUnprocessable();
+        $this->followUp(['note' => 'تصحيح', 'employeeIds' => ['author', 'editor']])->assertUnprocessable();
+        $this->followUp(['version' => 2, 'note' => 'تصحيح'])->assertConflict();
+        User::findOrFail('u-editor')->update(['active' => false]);
+        User::findOrFail('u-author')->update(['data' => ['moduleOverrides' => ['marketing' => ['status' => false]]]]);
+        $options = $this->getJson($url)->assertOk()->json('data.marketingEmployees');
+        $this->assertNotContains('editor', array_column($options, 'id'));
+        $this->assertNotContains('author', array_column($options, 'id'));
+        $this->followUp(['note' => 'تصحيح'])->assertUnprocessable();
+        foreach (['unknown', 'operator', 'designer', 'editor', 'lead'] as $target) {
+            $this->assertContains($this->followUp(['employeeId' => $target, 'note' => 'تصحيح'])->status(), [409, 422], $target);
+        }
+        $this->assertSame(3, $task->fresh()->version);
+        $this->assertSame('operator', $task->fresh()->employee_id);
+        $this->assertSame($task->data, $task->fresh()->data);
+    }
+
+    public function test_a_regular_department_handoff_does_not_grant_publishing_return_without_matching_approval(): void
+    {
+        $task = $this->task([
+            'employeeState' => 'received', 'department' => 'النشر', 'assigneeId' => 'operator', 'assignee' => 'operator',
+            'followUp' => ['stage' => 'routed', 'senderId' => 'author', 'senderName' => 'author',
+                'senderDepartment' => 'التسويق', 'productionDepartment' => 'النشر'],
+        ]);
+        $this->signIn('operator');
+        $approval = ['type' => 'marketing_publishing_approval', 'fromEmployeeId' => 'author',
+            'fromDepartment' => 'التسويق', 'toDepartment' => 'النشر'];
+        foreach ([[], [['fromEmployeeId' => 'editor'] + $approval],
+            [$approval, ['type' => 'task_follow_up', 'command' => 'reroute']]] as $history) {
+            $task->update(['data' => ['history' => $history] + $task->data]);
+            $details = $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk();
+            $this->assertSame(['request_review'], $details->json('data.followUpActions'));
+            $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options')->assertNotFound();
+            $this->followUp(['version' => 1, 'note' => 'تصحيح'])->assertForbidden();
+            $this->assertSame(1, $task->fresh()->version);
+        }
+        // Valid approvals already in the Publishing queue predate the explicit route flag.
+        $task->update(['data' => ['history' => [$approval, ['text' => 'تم توزيع المهمة']]] + $task->data]);
+        $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/publish-return-options')
+            ->assertOk()->assertJsonPath('data.senderId', 'author');
+        $this->followUp(['version' => 1, 'note' => 'تصحيح'])->assertOk();
+        $this->assertSame('author', $task->fresh()->employee_id);
     }
 
     public function test_approval_preserves_the_actual_submission_and_publishing_can_return_to_the_worker(): void

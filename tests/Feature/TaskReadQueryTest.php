@@ -62,7 +62,7 @@ final class TaskReadQueryTest extends TestCase
             'view' => true, 'dashboard' => true, 'create' => false, 'edit' => true,
         ]]]);
         $outside = $this->account('platform-outsider', 'mine');
-        $this->task('PLATFORM/001', ['title' => 'مرحلة التصوير', 'department' => 'MOSH MEDIA',
+        $this->task('PLATFORM/001', ['title' => 'مرحلة التصوير', 'taskNo' => 'TASK/00392', 'department' => 'MOSH MEDIA',
             'assigneeId' => $member->employee_id, 'assignee' => 'موظف المنصة', 'notes' => 'internal-storyboard']);
         $this->task('PLATFORM/002', ['title' => 'مراجعة حلقات', 'department' => 'MOSH MEDIA']);
         $this->task('PLATFORM/DELETED', ['department' => 'MOSH MEDIA', 'deletedAt' => '2026-10-02']);
@@ -79,6 +79,8 @@ final class TaskReadQueryTest extends TestCase
         $this->getJson($url.'/task-options?q='.urlencode('التصوير'))->assertOk()
             ->assertJsonPath('data.tasks.0.id', 'PLATFORM/001')->assertJsonCount(1, 'data.tasks');
         $this->getJson($url.'/task-options?q=internal-storyboard')->assertOk()->assertJsonCount(0, 'data.tasks');
+        $this->getJson($url.'/task-options?q=00392')->assertOk()->assertJsonCount(1, 'data.tasks')
+            ->assertJsonPath('data.tasks.0.taskNo', 'TASK/00392');
 
         $payload = ['name' => 'برنامج المنصة', 'participantCount' => 12, 'completedEpisodeCount' => 4,
             'taskIds' => ['PLATFORM/001', 'PLATFORM/002'], 'requestId' => 'platform-test-create-0001'];
@@ -88,7 +90,7 @@ final class TaskReadQueryTest extends TestCase
 
         $created = $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.participantCount', 12)
             ->assertJsonPath('data.completedEpisodeCount', 4)->assertJsonPath('data.taskCount', 2)
-            ->assertJsonPath('data.tasks.0', ['id' => 'PLATFORM/001', 'title' => 'مرحلة التصوير',
+            ->assertJsonPath('data.tasks.0', ['id' => 'PLATFORM/001', 'taskNo' => 'TASK/00392', 'title' => 'مرحلة التصوير',
                 'status' => 'in_progress', 'assignee' => 'موظف المنصة'])
             ->assertJsonPath('data._version', 1);
         $id = $created->json('data.id');
