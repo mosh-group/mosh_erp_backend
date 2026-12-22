@@ -228,11 +228,21 @@ final class TaskExecutionClock
         if (!$before) return;
         $wasApproved = self::approvedExecution($before);
         $isApproved = self::approvedExecution($after);
-        if (!$wasApproved && !$isApproved) return;
-
-        // A legacy approved phase is still available in the previous record when
-        // the next assignment resets the current execution fields.
-        $snapshot = self::completedSnapshot($wasApproved ? $before : $after);
+        if (($before['followUp']['stage'] ?? '') === 'final'
+            && ($after['followUp']['stage'] ?? '') === 'delivered'
+            && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
+            // Only final delivery approves the worker's latest submission.
+            // The task stays open for the sender and no review session is created.
+            $flow = $before['followUp'];
+            $snapshot = self::executionSnapshot($before, self::epoch($flow['submittedAt'] ?? null));
+            $snapshot['employeeId'] = $flow['workerId'];
+            $snapshot['employeeName'] = $flow['workerName'];
+        } else {
+            if (!$wasApproved && !$isApproved) return;
+            // A legacy approved phase is still available in the previous record when
+            // the next assignment resets the current execution fields.
+            $snapshot = self::completedSnapshot($wasApproved ? $before : $after);
+        }
         $employeeId = $snapshot['employeeId'] ?? '';
         if ($employeeId === '') return;
         $records = $after['workTiming']['approvedExecutions'] ?? [];

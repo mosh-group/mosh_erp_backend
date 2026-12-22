@@ -218,10 +218,17 @@ class RecordAccess
         return $d;
     }
     public static function taskDocuments(User $u, array $documents): array {
+        TaskFollowUp::hydrateLegacy($u, $documents);
         $executive = null;
         foreach ($documents as &$document) {
-            unset($document['pendingManagerDistribution']);
+            unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations']);
             if (ManagerTaskDistribution::pending($u, $document)) $document['pendingManagerDistribution'] = true;
+            if (isset($document['followUp'])) {
+                $document['followUpActions'] = TaskFollowUp::actions($u, $document);
+                if (in_array('reroute', $document['followUpActions'], true)) {
+                    $document['followUpDestinations'] = TaskFollowUp::destinations($document);
+                }
+            }
             if ($stage = SocialSubtaskFlow::legacyStage($u, $document)) $document['legacySocialStage'] = $stage;
             if (!PurchaseExecutiveReview::isPending($document)) continue;
             $executive ??= PurchaseExecutiveReview::name();
@@ -320,6 +327,7 @@ class RecordAccess
                 && (\App\Services\R34\CommandContext::permits('cancel-task', (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])
+                    || \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']))) return;
             if ($action === 'create' && SocialSubtaskFlow::starts($u, $d)) return;
             if ($action==='create') { abort_unless(PersonalTask::creating($u,$d)||$u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }

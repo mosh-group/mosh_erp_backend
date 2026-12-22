@@ -147,7 +147,7 @@ final class R19Notifications
         if (!$activeChange || ($self && !$pendingDistribution)) {
             return;
         }
-        $handoff = $assignment ? self::productionHandoff($previous, $task) : null;
+        $handoff = $assignment ? self::followUpHandoff($task) ?? self::productionHandoff($previous, $task) : null;
         $urgent = $assignment && self::isUrgentTask($task);
         if ($urgent && !$handoff) {
             // Ordinary urgent assignments already have a notice in sourceRows.
@@ -189,6 +189,20 @@ final class R19Notifications
         ];
 
         R19Store::put($key, $box, $box['_version']);
+    }
+
+    private static function followUpHandoff(array $task): ?array
+    {
+        $flow = $task['followUp'] ?? [];
+        return match ($flow['stage'] ?? '') {
+            'returned' => ['مهمة معادة للمتابعة: ', 'راجع سبب الإرجاع وأكمل المطلوب أو حوّل المهمة إلى القسم المناسب.'],
+            'review' => ['مطلوب مراجعتك: ', 'راجع العمل واعتمده أو اطلب تعديلاً من المنفّذ.'],
+            'changes' => ['مطلوب تعديل: ', 'راجع ملاحظات التعديل ثم أعد إرسال العمل للمراجعة.'],
+            'final' => ['مطلوب الاعتماد النهائي والتسليم: ', 'تمت الموافقة على العمل. اعتمده وسلّمه إلى المرسل.'],
+            'delivered' => ['تم تسليم العمل إليك: ', 'اعتمد مدير القسم العمل وأعاده إليك للمتابعة.'],
+            'routed' => !empty($flow['repeat']) ? ['مهمة معادة للمتابعة: ', 'عادت المهمة إليك. راجع آخر الملاحظات.'] : null,
+            default => null,
+        };
     }
 
     private static function productionHandoff(?array $previous, array $task): ?array
