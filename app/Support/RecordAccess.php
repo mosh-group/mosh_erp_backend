@@ -158,7 +158,7 @@ class RecordAccess
         if (($before['status'] ?? '') !== 'in_progress'
             || ($before['history'] ?? []) !== ($after['history'] ?? [])
             || ($before['auditTrail'] ?? []) !== ($after['auditTrail'] ?? [])
-            || array_diff($changed, ['employeeState', 'workChat', 'workTiming', 'returnedForRevision', 'reviewManager'])) {
+            || array_diff($changed, ['employeeState', 'workChat', 'workTiming', 'returnedForRevision', 'reviewManager', 'marketingApprovalIntent'])) {
             return false;
         }
 
@@ -384,7 +384,7 @@ class RecordAccess
                     && self::canExecuteTaskFromDetails($u, $old), 403);
             }
             if ($action==='delete') { abort_unless($u->globalPermission('deleteTasks') && $u->allows($module,'delete'),403); return; }
-            $worker=['employeeState','status','workTiming','workChat','attachments','notes','completedAt','completedBy','returnedForRevision','reviewManager'];
+            $worker=['employeeState','status','workTiming','workChat','attachments','notes','completedAt','completedBy','returnedForRevision','reviewManager','marketingApprovalIntent'];
             if ($chatCommand && SocialSubtaskFlow::productionMember($u, $old ?? [])
                 && !array_diff($changed, ['workChat', 'attachments'])) return;
             if (self::taskOwn($u,$d) && !array_diff($changed,$worker)) {

@@ -359,6 +359,7 @@ class BusinessRules
             }
         }
         TaskExecutionClock::apply($a,$old,$d);
+        TaskQueueTransfer::observeApprovalIntent($a, $old, $d);
         $running=!empty($d['workTiming']['activeStartedAt']);
         $finishedOwnPublication = false;
         $finishedPublication = ($d['status'] ?? '') === 'completed' && (
@@ -386,9 +387,9 @@ class BusinessRules
             $finishedOwnPublication = $justSubmitted && ($old['personalTaskKind'] ?? '') === PersonalTask::PUBLISHING
                 && PersonalTask::ownedBy($a, $old) && User::departmentApp($department) === 'social'
                 && PersonalTask::canPublish($a);
-            // Submitting a Publishing correction still needs an explicit approval, even for the manager.
+            // A publishing correction or an explicit review request needs a decision even for a manager's own work.
             $requiresPublishingApproval = $department === SocialSubtaskFlow::MARKETING
-                && !empty($old['followUp']['publishingRevision']);
+                && (!empty($old['followUp']['publishingRevision']) || isset($d['marketingApprovalIntent']));
             $managerFinishedOwnTask = $justSubmitted && !$requiresPublishingApproval && !PurchaseExecutiveReview::isRouted($d)
                 && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')

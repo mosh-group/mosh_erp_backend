@@ -94,6 +94,99 @@ final class MarketingPublishingApprovalTest extends TestCase
         ]);
     }
 
+    public function test_workdesk_recommendation_is_visible_in_the_queue_and_only_lasts_one_review_cycle(): void
+    {
+        $task = $this->task(['employeeState' => 'received']);
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->signIn('author');
+        $this->patchJson($url, ['_version' => 1, 'employeeState' => 'working'])->assertOk();
+        $this->travel(2)->minutes();
+        $this->postJson('/api/transactions', ['operations' => [[
+            'resource' => 'tasks', 'id' => self::ID, 'action' => 'update', 'version' => 2,
+            'data' => ['employeeState' => 'submitted', 'returnedForRevision' => false, 'marketingApprovalIntent' => 'publish'],
+        ]]], ['Idempotency-Key' => (string) Str::uuid()])->assertOk()
+            ->assertJsonPath('data.changes.0.data.marketingApprovalIntent', 'publish')
+            ->assertJsonPath('data.changes.0.data.workTiming.activeStartedAt', 0);
+        $this->approve(['version' => 3])->assertForbidden();
+        $this->signIn('lead');
+        $this->getJson('/api/tasks?scope=department')->assertOk()
+            ->assertJsonPath('data.0.canApproveForPublishing', true)->assertJsonPath('data.0.marketingApprovalIntent', 'publish');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.marketingApprovalIntent', 'publish');
+        $this->patchJson($url, ['_version' => 3, 'marketingApprovalIntent' => 'finish'])->assertForbidden();
+        $this->patchJson($url, ['_version' => 3, 'employeeState' => 'paused', 'returnedForRevision' => true])
+            ->assertOk()->assertJsonMissingPath('data.marketingApprovalIntent');
+
+        $this->signIn('author');
+        $this->patchJson($url, ['_version' => 4, 'employeeState' => 'submitted', 'returnedForRevision' => false,
+            'marketingApprovalIntent' => 'finish'])->assertOk()->assertJsonPath('data.marketingApprovalIntent', 'finish');
+        $this->signIn('lead');
+        $this->approve(['version' => 3])->assertConflict();
+        // The manager can still publish after the employee requested completion.
+        $this->approve(['version' => 5])->assertOk();
+        $this->assertSame('النشر', $task->fresh()->department);
+        $this->assertArrayNotHasKey('marketingApprovalIntent', $task->fresh()->data);
+    }
+
+    public function test_publication_request_can_be_finished_without_publishing_by_the_manager(): void
+    {
+        $task = $this->task(['employeeState' => 'paused']);
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->signIn('author');
+        $this->patchJson($url, ['_version' => 1, 'employeeState' => 'submitted', 'marketingApprovalIntent' => 'publish'])
+            ->assertOk()->assertJsonPath('data.employeeState', 'submitted');
+        $this->signIn('lead');
+        $this->patchJson($url, ['_version' => 2, 'employeeState' => 'finished', 'status' => 'awaiting_invoice',
+            'closedFromDepartment' => 'التسويق', 'department' => 'المحاسبة', 'returnedForRevision' => false])->assertOk();
+        $this->assertSame('pending', $task->fresh()->data['pricingStatus']);
+        $this->assertArrayNotHasKey('marketingApprovalIntent', $task->fresh()->data);
+    }
+
+    public function test_only_the_assigned_marketer_can_recommend_a_route_during_submission(): void
+    {
+        $task = $this->task(['employeeState' => 'paused']);
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->signIn('author');
+        $this->patchJson($url, ['_version' => 1, 'marketingApprovalIntent' => 'publish'])->assertForbidden();
+        $this->patchJson($url, ['_version' => 1, 'employeeState' => 'submitted', 'marketingApprovalIntent' => 'bad'])
+            ->assertUnprocessable();
+        $this->signIn('lead');
+        $this->patchJson($url, ['_version' => 1, 'employeeState' => 'submitted', 'marketingApprovalIntent' => 'finish'])
+            ->assertForbidden();
+        $this->signIn('author');
+        $this->patchJson($url, ['_version' => 1, 'employeeState' => 'submitted'])->assertOk()
+            ->assertJsonMissingPath('data.marketingApprovalIntent');
+        $this->patchJson($url, ['_version' => 2, 'marketingApprovalIntent' => 'publish'])->assertForbidden();
+        $this->assertSame(2, $task->fresh()->version);
+    }
+
+    public function test_manager_explicitly_requesting_publication_of_own_work_must_decide_before_routing(): void
+    {
+        $task = $this->task(['assigneeId' => 'lead', 'assignee' => 'lead',
+            'assignmentMode' => 'manager_self', 'employeeState' => 'paused']);
+        $this->signIn('lead');
+        $this->patchJson('/api/tasks/'.rawurlencode(self::ID), ['_version' => 1, 'employeeState' => 'submitted',
+            'marketingApprovalIntent' => 'publish'])->assertOk()
+            ->assertJsonPath('data.canApproveForPublishing', true)->assertJsonPath('data.employeeState', 'submitted');
+        $this->approve(['version' => 2])->assertOk();
+        $this->assertSame('lead', $task->fresh()->data['followUp']['senderId']);
+    }
+
+    public function test_approval_intent_does_not_apply_to_a_different_department_or_a_shared_role(): void
+    {
+        $task = $this->task(['employeeState' => 'paused', 'assigneeId' => 'operator', 'assignee' => 'operator',
+            'department' => 'النشر']);
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $this->signIn('operator');
+        $submit = ['_version' => 1, 'employeeState' => 'submitted', 'marketingApprovalIntent' => 'finish'];
+        $this->patchJson($url, $submit)->assertForbidden();
+        $task->update(['department' => 'التسويق', 'employee_id' => 'author', 'data' => [
+            'department' => 'التسويق', 'assigneeId' => 'author', 'assignee' => 'author', 'sharedDistributionChild' => true,
+        ] + $task->data]);
+        $this->signIn('author');
+        $this->patchJson($url, $submit)->assertForbidden();
+        $this->assertSame(1, $task->fresh()->version);
+    }
+
     public function test_a_publication_correction_can_go_to_design_for_missing_information_then_back_for_fresh_approval(): void
     {
         $task = $this->distributedPublishingTask();

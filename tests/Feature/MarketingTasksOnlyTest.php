@@ -77,6 +77,9 @@ final class MarketingTasksOnlyTest extends TestCase
         $this->getJson('/api/customer-packages')->assertForbidden();
         $this->patchJson('/api/tasks/ordinary', ['_version' => 1, 'title' => 'Changed'])->assertForbidden();
         $this->patchJson('/api/tasks/ordinary', ['_version' => 1, 'employeeState' => 'working'])->assertOk();
+        $this->patchJson('/api/tasks/ordinary', ['_version' => 2, 'employeeState' => 'submitted',
+            'marketingApprovalIntent' => 'finish'])->assertOk()->assertJsonPath('data.marketingApprovalIntent', 'finish');
+        $this->getJson('/api/tasks')->assertOk()->assertJsonCount(0, 'data');
         $this->assertSame(self::HIDDEN, $user->fresh()->data);
     }
 

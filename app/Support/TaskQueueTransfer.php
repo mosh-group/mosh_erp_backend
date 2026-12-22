@@ -63,6 +63,33 @@ final class TaskQueueTransfer
             && RecordAccess::readable($actor, 'tasks', $task, 'details');
     }
 
+    /** A recommendation belongs to one submission. It never authorizes or determines the manager's decision. */
+    public static function observeApprovalIntent(User $actor, ?array $before, array &$task): void
+    {
+        $intent = $task['marketingApprovalIntent'] ?? null;
+        $prior = $before['marketingApprovalIntent'] ?? null;
+        $sameWorker = ($before['assigneeId'] ?? '') === ($task['assigneeId'] ?? '')
+            && ($before['department'] ?? '') === ($task['department'] ?? '');
+        if ($intent === $prior) {
+            // Full forms and chat can echo an existing recommendation. A new review must never inherit it.
+            if ($prior === null || !$sameWorker || ($before['employeeState'] ?? '') !== 'submitted'
+                || !self::submittedForApproval($task)) {
+                unset($task['marketingApprovalIntent']);
+            }
+            return;
+        }
+
+        BusinessRules::need(in_array($intent, ['publish', 'finish'], true), 'اختر اعتماد النشر أو اعتماد الإنجاز.');
+        abort_unless($sameWorker && ($before['assigneeId'] ?? '') === (string) $actor->employee_id
+            && in_array($before['employeeState'] ?? '', ['working', 'paused'], true)
+            && ($before['status'] ?? '') === 'in_progress' && ManagerTaskDistribution::ordinaryWork($before)
+            && empty($before['parentTaskId']) && self::submittedForApproval($task)
+            && !TaskFollowUp::requiresReview($task), 403, 'يحدّد موظف التسويق نوع الاعتماد عند تسليم مهمته فقط.');
+
+        // A limited employee view may not include the siblings that identify an older accounting package.
+        if (BusinessRules::legacyAccountingPackage($task)) unset($task['marketingApprovalIntent']);
+    }
+
     /** A configured employee alone does not guarantee anyone can open the queue. */
     public static function destinations(?string $only = null): array
     {
