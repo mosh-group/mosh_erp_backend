@@ -220,6 +220,8 @@ class RecordAccess
     public static function taskDocuments(User $u, array $documents): array {
         $executive = null;
         foreach ($documents as &$document) {
+            unset($document['pendingManagerDistribution']);
+            if (ManagerTaskDistribution::pending($u, $document)) $document['pendingManagerDistribution'] = true;
             if ($stage = SocialSubtaskFlow::legacyStage($u, $document)) $document['legacySocialStage'] = $stage;
             if (!PurchaseExecutiveReview::isPending($document)) continue;
             $executive ??= PurchaseExecutiveReview::name();

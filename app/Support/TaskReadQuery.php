@@ -343,7 +343,8 @@ final class TaskReadQuery
             self::includeSocialQueue($owners, $user, 'details');
         }))
             ->get()->filter(fn (Task $task) => RecordAccess::readable($user, 'tasks', $task->document(), 'details'));
-        return $this->documents($user, $rows);
+        return array_values(array_filter($this->documents($user, $rows),
+            fn (array $task) => empty($task['pendingManagerDistribution'])));
     }
 
     public function completedMine(User $user): array

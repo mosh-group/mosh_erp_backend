@@ -34,7 +34,7 @@ return [
         'USR-01M8B9RSQYAF7Y13V9THM9PDD3' => 'EMP/00497',
     ],
     'key_account_task_destinations' => [
-        'design' => ['department' => 'التصميم', 'employeeId' => 'EMP/00492', 'label' => 'وليد حداد — التصميم'],
+        'design' => ['department' => 'التصميم', 'label' => 'قسم التصميم'],
         'photo' => ['department' => 'التصوير', 'label' => 'قسم التصوير'],
     ],
     'frontend_origins' => array_filter(array_map('trim', explode(',', env('FRONTEND_ORIGINS', 'http://localhost:8080,http://127.0.0.1:8080')))),

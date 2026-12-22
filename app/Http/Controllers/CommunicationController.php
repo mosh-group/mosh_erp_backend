@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
-use App\Models\{User,StoredFile,FileLink,Task};
-use App\Support\{Audit,R19Store,RecordAccess,SocialSubtaskFlow,TaskReadQuery};
+use App\Models\{User,StoredFile,FileLink,Task,Setting};
+use App\Support\{Audit,DepartmentManagers,ManagerTaskDistribution,R19Store,RecordAccess,SocialSubtaskFlow,TaskReadQuery};
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
@@ -42,13 +42,17 @@ class CommunicationController extends Controller
   // Keep normal polling lightweight. Hidden Marketing sections need the actual assignment to check access.
   $checkAssignment=SocialSubtaskFlow::canReceiveSocialTasks($user)
    && (!$user->allows('marketing','view') || !$user->allows('marketing','details'));
-  $tasks=$user->employee_id ? TaskReadQuery::assignedInbox(Task::query(),$user)
+  $tasks=$user->employee_id ? Setting::readOnlySnapshot(function () use ($user,$checkAssignment) {
+   $manager=in_array((string)$user->employee_id,DepartmentManagers::effective(),true);
+   return TaskReadQuery::assignedInbox(Task::query(),$user)
    ->where('status','in_progress')->whereNull('data->deletedAt')
-   ->select(['id','department','employee_id','version'])->when($checkAssignment,fn($q)=>$q->addSelect('data'))->get()
+   ->select(['id','department','employee_id','version'])->when($manager||$checkAssignment,fn($q)=>$q->addSelect('data'))->get()
+   ->reject(fn($task)=>$manager && ManagerTaskDistribution::pending($user,$task->document()))
    ->filter(fn($t)=>$checkAssignment && $t->department===SocialSubtaskFlow::MARKETING
        ? RecordAccess::readable($user,'tasks',$t->document(),'details')
        : $user->allows(User::departmentApp((string)$t->department),'details'))
-   ->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values() : [];
+   ->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values();
+  }) : [];
   $latestIncoming = [];
   foreach (['chat', 'mail'] as $kind) {
    $latest = (clone $q)->where('m.kind', $kind)->select('m.id', 'm.created_at')

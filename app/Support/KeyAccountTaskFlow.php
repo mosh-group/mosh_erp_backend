@@ -190,21 +190,12 @@ final class KeyAccountTaskFlow
     private static function assignment(array $target, array $task): array
     {
         $department = $target['department'];
-        $id = $target['employeeId'] ?? '';
-        $employee = $id !== '' ? Employee::find($id) : null;
-        if ($id !== '') {
-            abort_unless($employee && R19HrAccess::activeEmployee($employee) && empty($employee->data['archivedAt'])
-                && empty($employee->data['deletedAt']) && ($employee->data['department'] ?? '') === $department,
-                409, 'الموظف المحدد غير متاح حالياً في القسم المستهدف.');
-        }
-        abort_if(($task['department'] ?? '') === $department && ($task['assigneeId'] ?? '') === $id, 409,
+        abort_if(($task['department'] ?? '') === $department && empty($task['assigneeId']), 409,
             'المهمة موجودة بالفعل عند هذه الجهة.');
 
-        return [
-            'department' => $department, 'assigneeId' => $id, 'assignee' => $employee?->data['name'] ?? '',
-            'assignmentMode' => $id !== '' ? 'direct' : 'manager', 'employeeState' => 'new', 'status' => 'in_progress',
-            'reviewManager' => '', 'returnedForRevision' => false,
-        ];
+        $patch = ['department' => $department, 'status' => 'in_progress'];
+        ManagerTaskDistribution::queue($patch);
+        return $patch;
     }
 
     private static function summary(User $actor, Task $row): array
