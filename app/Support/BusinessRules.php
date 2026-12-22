@@ -230,11 +230,7 @@ class BusinessRules
         if (!empty($task['sharedDistributionRoot']) && $destination === 'المهمات') return;
 
         // Keep the queue department-based even when both departments currently share one manager.
-        $task['assignee'] = $task['assigneeId'] = $task['reviewManager'] = '';
-        $task['assignmentMode'] = 'manager';
-        $task['employeeState'] = 'new';
-        $task['returnedForRevision'] = false;
-        unset($task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
+        ManagerTaskDistribution::queue($task);
     }
 
     // Both the regular form and a distribution batch create their root through this path.
@@ -277,8 +273,9 @@ class BusinessRules
         R19TaskPriority::apply($a,$old,$d);
         $statuses=['new','in_progress','completed','awaiting_invoice','invoiced','cancelled','archived_invoiced','archived_no_invoice','shared_container'];
         self::need(in_array($d['status']??'in_progress',$statuses,true),'حالة المهمة غير صالحة.');
-        self::routeDepartmentTransfer($old, $d);
         $administrativeTakeover = AdminTaskTakeover::permitsAssignment($a, $old, $d);
+        $selfSelection = !$administrativeTakeover && ManagerTaskDistribution::route($a, $old, $d);
+        self::routeDepartmentTransfer($old, $d);
         if ($administrativeTakeover) {
             unset($d['approvalRoute'], $d['approvalIndex'], $d['reviewState'], $d['managerFinalPending']);
         }
@@ -329,7 +326,7 @@ class BusinessRules
             : ($a->allows(RecordAccess::module('tasks', $old), 'approve') || $a->manages($old['department'] ?? ''));
         if ($old&&$state!==$prior&&!$cancellationCommand
             && !\App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])) {
-            $reassigned=($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
+            $reassigned=$selfSelection||($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
             if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign')
                 || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']),403);

@@ -63,6 +63,136 @@ final class DepartmentTaskRoutingTest extends TestCase
             ['Idempotency-Key' => (string) Str::uuid()]);
     }
 
+    private function legacyAssignment(string $id, array $fields = []): Task
+    {
+        $data = $fields + ['assigneeId' => 'manager', 'assignee' => 'manager', 'assignmentMode' => 'direct']
+            + $this->task($id);
+        return Task::create(['id' => $id, 'department' => $data['department'], 'status' => $data['status'],
+            'employee_id' => $data['assigneeId'], 'data' => $data, 'version' => 1]);
+    }
+
+    public function test_manager_by_id_or_name_and_department_transfers_wait_for_distribution(): void
+    {
+        Setting::findOrFail('department-managers')->update(['value' => [
+            'التصميم' => 'manager', 'التصوير' => 'manager', 'الإدارة' => 'manager',
+        ]]);
+        foreach (['BY-ID' => ['assigneeId' => 'manager'], 'BY-NAME' => ['assignee' => 'manager']] as $id => $selection) {
+            $this->postJson('/api/tasks', $selection + ['assignmentMode' => 'direct'] + $this->task($id))
+                ->assertCreated()->assertJsonPath('data.assignmentMode', 'manager')
+                ->assertJsonPath('data.assigneeId', '')->assertJsonPath('data.assignee', '');
+            $this->assertNull(Task::findOrFail($id)->employee_id);
+        }
+        $this->batch([['id' => 'BY-ID', '_version' => 1, 'department' => 'التصوير', 'assigneeId' => 'manager',
+            'assignmentMode' => 'manager_assigned']])->assertOk();
+        $this->patchJson('/api/tasks/BY-NAME', ['_version' => 1, 'department' => 'الإدارة',
+            'assignee' => 'manager', 'assignmentMode' => 'direct'])->assertOk()->assertJsonPath('data.assigneeId', '');
+        foreach (['BY-ID' => 'التصوير', 'BY-NAME' => 'الإدارة'] as $id => $department) {
+            $row = Task::findOrFail($id);
+            $this->assertSame($department, $row->department);
+            $this->assertNull($row->employee_id);
+            $this->assertSame('manager', $row->data['assignmentMode']);
+        }
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(2, 'data.items')
+            ->assertJsonFragment(['source' => 'التصوير'])->assertJsonFragment(['source' => 'الإدارة']);
+        $this->patchJson('/api/tasks/BY-ID', ['_version' => 2, 'assigneeId' => 'photo',
+            'assignmentMode' => 'manager_assigned'])->assertOk()->assertJsonPath('data.assigneeId', 'photo');
+        $this->patchJson('/api/tasks/BY-NAME', ['_version' => 2, 'assigneeId' => 'executive',
+            'assignmentMode' => 'direct'])->assertOk()->assertJsonPath('data.assigneeId', 'executive');
+    }
+
+    public function test_only_the_effective_manager_can_choose_self_from_an_existing_queue(): void
+    {
+        $claim = ['assigneeId' => 'manager', 'assignmentMode' => 'manager_self'];
+        $this->postJson('/api/tasks', $claim + $this->task('BYPASS'))->assertUnprocessable();
+        $this->postJson('/api/tasks', $this->task('WAIT'))->assertCreated();
+        $this->signIn('design', 'التصميم');
+        $this->patchJson('/api/tasks/WAIT', ['_version' => 1] + $claim)->assertForbidden();
+        $this->patchJson('/api/tasks/WAIT', ['_version' => 1, 'assigneeId' => 'design'] + $claim)->assertForbidden();
+        $this->patchJson('/api/tasks/WAIT', ['_version' => 1, 'assigneeId' => 'manager', 'assignmentMode' => 'direct'])
+            ->assertOk()->assertJsonPath('data.assigneeId', '');
+        $this->actingAs(User::findOrFail('user-manager'));
+        $this->patchJson('/api/tasks/WAIT', ['_version' => 2] + $claim)->assertOk()->assertJsonPath('data.assignmentMode', 'manager_self');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', 'WAIT');
+        $this->patchJson('/api/tasks/WAIT', ['_version' => 3, 'employeeState' => 'received'])->assertOk();
+    }
+
+    public function test_supervisor_role_in_same_department_is_not_the_effective_department_manager(): void
+    {
+        $this->signIn('design', 'التصميم');
+        $this->postJson('/api/tasks', ['assigneeId' => 'design', 'assignmentMode' => 'direct'] + $this->task('SUPERVISOR'))
+            ->assertCreated()->assertJsonPath('data.assigneeId', 'design')->assertJsonMissingPath('data.pendingManagerDistribution');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', 'SUPERVISOR');
+        $this->patchJson('/api/tasks/SUPERVISOR', ['_version' => 1, 'employeeState' => 'received'])->assertOk();
+        $this->patchJson('/api/tasks/SUPERVISOR', ['_version' => 2, 'assignmentMode' => 'manager_assigned',
+            'assigneeId' => 'manager', 'employeeState' => 'new'])->assertOk()
+            ->assertJsonPath('data.assigneeId', '')->assertJsonPath('data.assignmentMode', 'manager');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(0, 'data.items');
+        $this->actingAs(User::findOrFail('user-manager'));
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskEvent', 'distribution');
+    }
+
+    public function test_old_direct_design_handoff_is_distributed_without_rewriting_or_duplicating_work(): void
+    {
+        $old = $this->legacyAssignment('HANDOFF', ['employeeState' => 'received',
+            'keyAccountFlow' => ['status' => 'tracking', 'destination' => 'design'],
+            'workTiming' => ['sessions' => [['workerId' => 'sender', 'durationMs' => 900]]]]);
+        $this->getJson('/api/tasks/HANDOFF')->assertOk()->assertJsonPath('data.pendingManagerDistribution', true);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
+        $inbox = '/api/r19/notifications';
+        $notice = $this->getJson($inbox)->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskEvent', 'distribution')->json('data.items.0.id');
+        $this->getJson($inbox)->assertOk()->assertJsonPath('data.items.0.id', $notice);
+        $this->assertSame(1, $old->fresh()->version);
+        $this->patchJson('/api/tasks/HANDOFF', ['_version' => 1, 'employeeState' => 'working',
+            'pendingManagerDistribution' => false])->assertConflict();
+        $this->patchJson('/api/tasks/HANDOFF', ['_version' => 1, 'assigneeId' => 'manager', 'assignmentMode' => 'manager_self',
+            'employeeState' => 'new', 'pendingManagerDistribution' => true])->assertOk()
+            ->assertJsonPath('data.assigneeId', 'manager')->assertJsonMissingPath('data.pendingManagerDistribution');
+        $this->assertArrayNotHasKey('pendingManagerDistribution', $old->fresh()->data);
+        $this->assertSame('tracking', $old->fresh()->data['keyAccountFlow']['status']);
+        $this->getJson($inbox)->assertOk()->assertJsonCount(0, 'data.items');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', 'HANDOFF');
+        $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(1, 'data.assignedTasks');
+        $this->patchJson('/api/tasks/HANDOFF', ['_version' => 2, 'employeeState' => 'working'])->assertOk();
+    }
+
+    public function test_older_assignments_are_visible_only_to_the_right_manager_and_can_go_to_a_staff_member(): void
+    {
+        $this->legacyAssignment('EDIT', ['assignmentMode' => 'manager_assigned']);
+        $this->legacyAssignment('OLD', ['assignmentMode' => null]);
+        $this->getJson('/api/tasks/EDIT')->assertOk()->assertJsonPath('data.pendingManagerDistribution', true);
+        $this->getJson('/api/tasks/OLD')->assertOk()->assertJsonPath('data.pendingManagerDistribution', true);
+        $this->patchJson('/api/tasks/EDIT', ['_version' => 1, 'employeeState' => 'received'])->assertConflict();
+        $this->patchJson('/api/tasks/EDIT', ['_version' => 1, 'assigneeId' => 'design', 'assignmentMode' => 'manager_assigned'])
+            ->assertOk()->assertJsonPath('data.assigneeId', 'design');
+        $this->signIn('design', 'التصميم');
+        $this->getJson('/api/tasks/OLD')->assertOk()->assertJsonMissingPath('data.pendingManagerDistribution');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', 'EDIT');
+    }
+
+    public function test_active_work_special_workflows_and_explicit_self_selections_are_not_requeued(): void
+    {
+        foreach ([
+            ['assignmentMode' => 'manager_self'], ['employeeState' => 'working'], ['employeeState' => 'paused'],
+            ['employeeState' => 'submitted'], ['origin' => 'personal-task'], ['customerPackageId' => 'pkg'],
+            ['socialFlow' => ['stage' => 'production']], ['keyAccountFlow' => ['status' => 'pending']],
+            ['workTiming' => ['sessions' => [['workerId' => 'manager']]]], ['workTiming' => ['totalMs' => 5000]],
+            ['returnedForRevision' => true],
+            ['history' => [['type' => 'admin_task_takeover', 'toEmployeeId' => 'manager']]],
+        ] as $index => $fields) {
+            $row = $this->legacyAssignment('SKIP-'.$index, $fields);
+            $this->getJson('/api/tasks/'.$row->id)->assertOk()->assertJsonMissingPath('data.pendingManagerDistribution');
+        }
+        $this->legacyAssignment('RESTRICTED');
+        $manager = User::findOrFail('user-manager');
+        $manager->update(['data' => ['moduleOverrides' => ['design' => ['assign' => false]]]]);
+        $this->actingAs($manager->fresh());
+        $this->getJson('/api/tasks/RESTRICTED')->assertOk()->assertJsonMissingPath('data.pendingManagerDistribution');
+    }
+
     public function test_department_distribution_is_independent_of_the_general_tasks_section(): void
     {
         $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canOpenTasksSection', false)
@@ -180,8 +310,9 @@ final class DepartmentTaskRoutingTest extends TestCase
     public function test_last_package_item_keeps_a_distribution_alert_when_created_by_its_own_manager(): void
     {
         $inbox = '/api/r19/notifications';
-        $this->postJson('/api/tasks', ['assigneeId' => 'manager', 'assignmentMode' => 'manager_self']
-            + $this->task('ORDINARY'))->assertCreated();
+        $this->postJson('/api/tasks', $this->task('ORDINARY'))->assertCreated();
+        $this->patchJson('/api/tasks/ORDINARY', ['_version' => 1, 'assigneeId' => 'manager',
+            'assignmentMode' => 'manager_self'])->assertOk();
         $this->getJson($inbox)->assertOk()->assertJsonPath('data.items', []);
 
         $this->employee('sales', 'المبيعات');
@@ -289,10 +420,11 @@ final class DepartmentTaskRoutingTest extends TestCase
 
     public function test_self_assignment_does_not_follow_the_manager_into_the_receiving_department(): void
     {
-        $this->postJson('/api/tasks', ['assigneeId' => 'manager', 'assignmentMode' => 'manager_self']
-            + $this->task('SELF'))->assertCreated();
-        $this->batch([['id' => 'SELF', '_version' => 1, 'department' => 'التصوير']])->assertStatus(422);
-        $this->batch([['id' => 'SELF', '_version' => 1, 'department' => 'التصوير',
+        $this->postJson('/api/tasks', $this->task('SELF'))->assertCreated();
+        $this->patchJson('/api/tasks/SELF', ['_version' => 1, 'assigneeId' => 'manager',
+            'assignmentMode' => 'manager_self'])->assertOk();
+        $this->batch([['id' => 'SELF', '_version' => 2, 'department' => 'التصوير']])->assertStatus(422);
+        $this->batch([['id' => 'SELF', '_version' => 2, 'department' => 'التصوير',
             'assignee' => '', 'assigneeId' => '', 'assignmentMode' => 'manager']])->assertOk();
         $task = Task::findOrFail('SELF');
         $this->assertSame('التصوير', $task->department);
@@ -323,7 +455,7 @@ final class DepartmentTaskRoutingTest extends TestCase
     public function test_replacing_manager_changes_eligible_assignees_without_rewriting_past_assignments(): void
     {
         foreach (['ASSIGNED', 'QUEUED'] as $id) $this->postJson('/api/tasks', $this->task($id, 'التصوير'))->assertCreated();
-        $this->patchJson('/api/tasks/ASSIGNED', ['_version' => 1, 'assigneeId' => 'manager'])->assertOk();
+        $this->patchJson('/api/tasks/ASSIGNED', ['_version' => 1, 'assigneeId' => 'manager', 'assignmentMode' => 'manager_self'])->assertOk();
         $this->managers('photo');
         $this->patchJson('/api/tasks/QUEUED', ['_version' => 1, 'assigneeId' => 'photo'])->assertForbidden();
         $this->signIn('photo', 'التصوير');

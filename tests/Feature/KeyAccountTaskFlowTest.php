@@ -78,11 +78,12 @@ final class KeyAccountTaskFlowTest extends TestCase
         ]);
     }
 
-    public function test_people_can_route_their_assigned_tasks_to_the_design_manager_or_photography_inbox(): void
+    public function test_people_can_route_their_assigned_tasks_to_the_design_or_photography_inbox(): void
     {
         $owner = $this->account('KEY', 'التسويق');
         $other = $this->account('OTHER');
         $designer = $this->account('DESIGN', 'التصميم');
+        $designer->update(['role_id' => 'role_manager', 'data' => []]);
         Setting::findOrFail('department-managers')->update(['value' => ['التصميم' => $designer->employee_id]]);
         $designTask = $this->task('DESIGN', $owner, ['employeeState' => 'received', 'customerId' => 'TEST-KEY-CLIENT']);
         $photoTask = $this->task('PHOTO', $owner, ['customer' => '', 'customerId' => 'TEST-KEY-CLIENT']);
@@ -99,7 +100,8 @@ final class KeyAccountTaskFlowTest extends TestCase
         $this->command($designTask, 'route', 'key-route-own-design', ['destination' => 'design'])->assertOk();
         $this->command($designTask, 'route', 'key-route-own-stale', ['destination' => 'photo'])->assertConflict();
         $saved = $designTask->fresh();
-        $this->assertSame($designer->employee_id, $saved->employee_id);
+        $this->assertNull($saved->employee_id);
+        $this->assertSame('manager', $saved->data['assignmentMode']);
         $this->assertSame('التصميم', $saved->department);
         $this->assertSame('new', $saved->data['employeeState']);
         $this->assertSame('tracking', $saved->data['keyAccountFlow']['status']);
@@ -114,6 +116,14 @@ final class KeyAccountTaskFlowTest extends TestCase
 
         $this->signInAs($designer);
         $this->getJson(self::API)->assertForbidden();
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.taskEvent', 'distribution')->assertJsonPath('data.items.0.taskId', $designTask->id);
+        $this->postJson('/api/transactions', ['operations' => [[
+            'resource' => 'tasks', 'id' => $designTask->id, 'action' => 'update',
+            'version' => $saved->version, 'data' => ['assigneeId' => $designer->employee_id, 'assignmentMode' => 'manager_self'],
+        ]]], ['Idempotency-Key' => 'key-design-self'])->assertOk();
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonCount(0, 'data.items');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', $designTask->id);
         foreach (['received', 'working', 'submitted'] as $state) {
             $this->postJson('/api/transactions', ['operations' => [[

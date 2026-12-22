@@ -105,6 +105,11 @@ final class R19Notifications
         $taskId = (string) ($task['id'] ?? $previous['id'] ?? '');
         $from = self::waitingDepartment($previous);
         $to = self::waitingDepartment($task);
+        if ($previous && ManagerTaskDistribution::pending($actor, $previous)
+            && (!$task || !ManagerTaskDistribution::pending($actor, $task))) {
+            $from = $previous['department'];
+            self::removeRoutineNotices((string) $actor->employee_id, $taskId);
+        }
         if ($from !== $to) self::syncDistribution($taskId, $from, $to, $task);
         $before = self::taskRecipients($previous ?? []);
         $after = self::taskRecipients($task ?? []);
@@ -344,8 +349,7 @@ final class R19Notifications
             && CustomerPackages::permissions($user)['link'];
     }
 
-    // The distribution board also accepts tasks assigned directly to its manager.
-    // Those already get their own assignment or urgent notification.
+    // Unassigned rows are department-wide. Older direct assignments are resolved per viewer.
     private static function waitingDepartment(?array $task): ?string
     {
         if (!$task || ($task['status'] ?? '') !== 'in_progress' || !self::routineTaskVisible($task)
@@ -362,13 +366,8 @@ final class R19Notifications
 
     private static function distributionDepartments(User $user, array $managed): array
     {
-        if (!$managed || $user->must_change || !empty($user->employee?->data['archivedAt'])) return [];
-        return array_values(array_filter($managed, function (string $department) use ($user) {
-            $module = User::departmentApp($department);
-            return $user->allows($module, 'view') && $user->allows($module, 'assign')
-                && RecordAccess::taskDepartmentAccess($user, $department, 'list') === 'all'
-                && RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'all';
-        }));
+        return array_values(array_filter($managed, fn (string $department) =>
+            ManagerTaskDistribution::canDistribute($user, $department)));
     }
 
     private static function distributionNotice(User $user, array $task, ?array $existing = null): array
@@ -463,6 +462,13 @@ final class R19Notifications
         $remindAtIso = $remindAt->toIso8601String();
         if ($user->employee_id) foreach (TaskReadQuery::assignedInbox(Task::query(), $user)->get() as $task) {
             $d = $task->document();
+            if (ManagerTaskDistribution::pending($user, $d)) {
+                $existing = $waiting[$task->id] ?? null;
+                $d['updatedAt'] ??= $d['createdAt'] ?? $task->updated_at;
+                $notice = self::distributionNotice($user, $d, ($existing['source'] ?? '') === $d['department'] ? $existing : null);
+                $result[$notice['id']] = $notice;
+                continue;
+            }
             if (($d['dueDate'] ?? '') === $dueToday && self::canSeeDeadlineReminder($user, $d)) {
                 $notice = self::deadlineReminder($user, $d, $dueToday, $remindAtIso);
                 $result[$notice['id']] = $notice;
@@ -669,7 +675,8 @@ final class R19Notifications
             $taskId = (string) ($notice['taskId'] ?? '');
             $task = $taskSnapshots === null ? Task::find($taskId) : $taskSnapshots->get($taskId);
             if (($notice['taskEvent'] ?? '') === 'distribution') {
-                $department = $task ? self::waitingDepartment($task->document()) : null;
+                $d = $task?->document();
+                $department = $d && ManagerTaskDistribution::pending($user, $d) ? $d['department'] : self::waitingDepartment($d);
                 return $department && $department === ($notice['source'] ?? '')
                     && in_array(self::owner($user), $notice['recipientIds'] ?? [], true)
                     && in_array($department, $boards ?? self::distributionDepartments($user, self::managedDepartments($user)), true);
@@ -687,6 +694,7 @@ final class R19Notifications
                     && in_array(self::owner($user), $notice['recipientIds'] ?? [], true)
                     && self::canSeeDeadlineReminder($user, $d);
             }
+            if ($task && ManagerTaskDistribution::pending($user, $task->document())) return false;
             if (in_array($notice['taskEvent'] ?? '', ['assignment', 'update'], true)) {
                 return ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE
                     && in_array(self::owner($user), $notice['recipientIds'] ?? [], true)
