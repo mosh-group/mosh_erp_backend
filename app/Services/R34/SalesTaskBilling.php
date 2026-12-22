@@ -3,7 +3,7 @@
 namespace App\Services\R34;
 
 use App\Models\{AuditEvent, Customer, Invoice, Quotation, Setting, Task, User};
-use App\Support\{BusinessRules, Money, PersonalTask, RecordAccess, Records};
+use App\Support\{BusinessRules, Money, PersonalTask, RecordAccess, Records, TaskPricing};
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -15,17 +15,23 @@ final class SalesTaskBilling
 
     private const COMPLETED = ['completed', 'awaiting_invoice', 'invoiced', 'archived_invoiced'];
 
-    private static function authorize(User $actor): void
+    private static function authorize(User $actor, bool $approved): void
     {
-        abort_unless($actor->canBillSalesTasks(), 403, 'فوترة مهام المبيعات غير متاحة لهذا الحساب.');
+        abort_unless($approved ? TaskPricing::canBill($actor) : $actor->canBillSalesTasks(), 403, 'الفوترة غير متاحة لهذا الحساب.');
     }
 
-    private static function ownedTasks(User $actor): Builder
+    private static function ownedTasks(User $actor, bool $approved): Builder
     {
+        if ($approved) {
+            return Task::query()->whereNull('parent_id')->where('department', 'المحاسبة')
+                ->where('status', 'awaiting_invoice')->whereIn('data->pricingStatus', ['approved', 'free']);
+        }
         $legacy = AuditEvent::where('actor_id', $actor->id)->where('resource', 'tasks')
             ->where('action', 'create')->select('record_id');
 
-        return Task::query()->whereNull('parent_id')->where(function (Builder $query) use ($actor, $legacy): void {
+        return Task::query()->whereNull('parent_id')->whereNull('data->pricingStatus')
+            ->where(fn (Builder $rows) => $rows->whereNull('data->customerPackageId')->orWhere('data->customerPackageId', ''))
+            ->where(function (Builder $query) use ($actor, $legacy): void {
             $query->where('data->creatorId', (string) $actor->id)
                 ->orWhere(fn (Builder $rows) => $rows->whereNull('data->creatorId')->whereIn('id', $legacy));
         });
@@ -36,12 +42,12 @@ final class SalesTaskBilling
         return RecordAccess::taskDepartmentAccess($actor, $task->data['department'] ?? null, 'details') !== 'none';
     }
 
-    public static function listing(User $actor, int $page, int $perPage): array
+    public static function listing(User $actor, int $page, int $perPage, bool $approved = false): array
     {
-        self::authorize($actor);
+        self::authorize($actor, $approved);
 
-        return Setting::readOnlySnapshot(function () use ($actor, $page, $perPage): array {
-            $tasks = self::ownedTasks($actor)->whereIn('status', [...self::COMPLETED, 'in_progress'])
+        return Setting::readOnlySnapshot(function () use ($actor, $page, $perPage, $approved): array {
+            $tasks = self::ownedTasks($actor, $approved)->whereIn('status', [...self::COMPLETED, 'in_progress'])
                 ->orderByDesc('updated_at')->orderByDesc('id')->get()
                 ->filter(fn (Task $task) => self::canSeeBillingTask($actor, $task) && self::ready($task))->values();
             $total = $tasks->count();
@@ -53,20 +59,23 @@ final class SalesTaskBilling
         });
     }
 
-    public static function draft(User $actor, string $taskId, ?string $reviewKey): array
+    public static function draft(User $actor, string $taskId, ?string $reviewKey, bool $approved = false): array
     {
-        self::authorize($actor);
+        self::authorize($actor, $approved);
 
-        return DB::transaction(function () use ($actor, $taskId, $reviewKey): array {
+        return DB::transaction(function () use ($actor, $taskId, $reviewKey, $approved): array {
             // Finance and task transactions acquire this lock before changing source records.
             DB::table('app_locks')->where('id', 'business')->lockForUpdate()->first();
-            $task = self::ownedTasks($actor)->lockForUpdate()->findOrFail($taskId);
+            self::authorize($actor->refresh(), $approved);
+            $task = self::ownedTasks($actor, $approved)->lockForUpdate()->findOrFail($taskId);
+            abort_if(($task->data['pricingStatus'] ?? '') === 'free', 409, 'المهمة معتمدة مجاناً ولا تُصدر لها فاتورة.');
             abort_unless(self::canSeeBillingTask($actor, $task), 403, 'فوترة هذه المهمة غير متاحة لهذا الحساب.');
             abort_unless(self::ready($task), 409, 'أكمل اعتماد تنفيذ المهمة أولاً.');
 
             $quote = self::quotation($task);
             $existing = self::invoice($task, $quote);
             if ($existing) {
+                abort_if($approved && !self::pricedInvoice($task, $existing), 409, self::REVIEW_INVOICE);
                 return ['taskId' => (string) $task->id, 'invoice' => self::invoiceSummary($existing), 'created' => false];
             }
             abort_if(in_array($task->status, ['invoiced', 'archived_invoiced'], true), 409, 'هذه المهمة مفوترة مسبقاً.');
@@ -94,7 +103,9 @@ final class SalesTaskBilling
                     'createdBy' => $actor->name,
                 ],
             ];
-            if ($quote) {
+            if ($approved) {
+                $data['finance21']['pricedTaskId'] = (string) $task->id;
+            } elseif ($quote) {
                 $data['source'] = $details['sourceNo'];
                 $data['finance21']['sourceId'] = (string) $quote->id;
             }
@@ -113,7 +124,7 @@ final class SalesTaskBilling
     private static function ready(Task $task): bool
     {
         $data = $task->data;
-        if (PersonalTask::matches($data) || !empty($data['deletedAt']) || !empty($data['parentTaskId']) || !empty($data['sharedDistributionChild'])
+        if (PersonalTask::matches($data) || !empty($data['customerPackageId']) || !empty($data['deletedAt']) || !empty($data['parentTaskId']) || !empty($data['sharedDistributionChild'])
             || !in_array($data['status'] ?? '', [...self::COMPLETED, 'in_progress'], true)) {
             return false;
         }
@@ -149,8 +160,21 @@ final class SalesTaskBilling
         return $id ? Quotation::find((string) $id) : null;
     }
 
+    private const REVIEW_INVOICE = 'توجد فاتورة سابقة مرتبطة بالمهمة أو بأمر البيع. راجعها في المحاسبة قبل إنشاء مسودة أخرى.';
+
+    private static function pricedInvoice(Task $task, Invoice $invoice): bool
+    {
+        return (string) ($invoice->data['finance21']['pricedTaskId'] ?? '') === (string) $task->id;
+    }
+
     private static function invoice(Task $task, ?Quotation $quote): ?Invoice
     {
+        if (($task->data['pricingStatus'] ?? '') === 'approved') {
+            // The protected link and finance status are authoritative, even if a display label changed.
+            $signed = Invoice::where('data->finance21->pricedTaskId', (string) $task->id)
+                ->where('data->finance21->status', '<>', 'cancelled')->first();
+            if ($signed) return $signed;
+        }
         $query = Invoice::query()->where(function (Builder $rows) use ($task, $quote): void {
             $rows->whereJsonContains('data->finance21->taskIds', (string) $task->id);
             if (ctype_digit((string) $task->id) && strlen((string) $task->id) < 15) {
@@ -191,6 +215,17 @@ final class SalesTaskBilling
             'title' => $data['title'] ?? '', 'customer' => $data['customer'] ?? '', 'sourceNo' => $quote?->data['number'] ?? '',
             'billingState' => 'ready', 'billingMessage' => '', 'invoice' => $invoice ? self::invoiceSummary($invoice) : null,
             'currency' => '', 'lines' => [], 'total' => null];
+        if (in_array($data['pricingStatus'] ?? '', ['approved', 'free'], true)) {
+            $decision = TaskPricing::decision((string) $task->id);
+            $item['pricing'] = $decision;
+            if ($invoice && !self::pricedInvoice($task, $invoice)) {
+                return array_replace($item, ['billingState' => 'needs_details', 'billingMessage' => self::REVIEW_INVOICE]);
+            }
+            if ($data['pricingStatus'] === 'free') {
+                return array_replace($item, ['billingState' => 'free', 'total' => 0,
+                    'currency' => $decision['final']['currency'], 'billingMessage' => 'مجانية بقرار المدير التنفيذي']);
+            }
+        }
         if ($invoice || in_array($task->status, ['invoiced', 'archived_invoiced'], true)) {
             $item['billingState'] = ($item['invoice']['status'] ?? '') === 'posted' || !$invoice ? 'invoiced' : 'draft';
             $item['currency'] = $invoice?->data['currency'] ?? '';
@@ -233,7 +268,13 @@ final class SalesTaskBilling
         abort_unless((Customer::find($customerId)?->data['name'] ?? '') === $customer, 422,
             'بيانات العميل المرتبط بالمهمة غير متطابقة.');
 
-        if ($quote || !empty($data['salesOrderId'])) {
+        if (($data['pricingStatus'] ?? '') === 'approved') {
+            $price = TaskPricing::decision((string) $task->id)['final'];
+            $sourceNo = ($data['taskNo'] ?? '') ?: ($data['number'] ?? $task->id);
+            $currency = $price['currency'];
+            $lines = [['name' => ($data['title'] ?? '') ?: $sourceNo, 'description' => (string) $sourceNo,
+                'qty' => 1, 'price' => $price['amount'], 'discount' => 0, 'tax' => 0]];
+        } elseif ($quote || !empty($data['salesOrderId'])) {
             abort_unless(($quote?->data['status'] ?? '') === 'order', 422, 'اعتمد عرض المبيعات المرتبط بالمهمة أولاً.');
             $quoteCustomerId = (string) ($quote->customer_id ?: ($quote->data['customerId'] ?? ''));
             abort_unless($quoteCustomerId === '' || $quoteCustomerId === $customerId, 422, 'عرض المبيعات مرتبط بسجل عميل آخر.');

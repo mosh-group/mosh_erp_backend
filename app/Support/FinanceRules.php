@@ -37,6 +37,8 @@ class FinanceRules
                 $f=array_merge($d['finance21'],['id'=>'INV:'.$d['id'],'kind'=>'customer','party'=>$d['customer'],'number'=>$d['number']??'']);
                 self::doc($u,$old['finance21']??null,$f);
                 $d['finance21']=$f; $d['currency']=$f['currency']; $d['total']=$f['total']/(10**($f['currency']==='JOD'?3:2));
+                CustomerPackages::guardInvoice($old, $d);
+                TaskPricing::guardInvoice($old, $d);
             } else {self::need(in_array($d['kind']??'',['vendor','employee','expense'],true),'نوع مستند مالي غير صالح.');self::doc($u,$old,$d);}
         }
         if ($res==='cash-accounts') {

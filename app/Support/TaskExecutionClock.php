@@ -228,7 +228,9 @@ final class TaskExecutionClock
         if (!$before) return;
         $wasApproved = self::approvedExecution($before);
         $isApproved = self::approvedExecution($after);
-        if (($before['followUp']['stage'] ?? '') === 'final'
+        if (\App\Services\R34\CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, (string) $after['id'])) {
+            $snapshot = self::completedSnapshot($before);
+        } elseif (($before['followUp']['stage'] ?? '') === 'final'
             && ($after['followUp']['stage'] ?? '') === 'delivered'
             && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
             // Only final delivery approves the worker's latest submission.

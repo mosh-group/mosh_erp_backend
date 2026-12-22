@@ -55,7 +55,24 @@ class Records
         $allowed=array_merge($spec['fields'],['id','_version','createdAt','createdBy','updatedAt','updatedBy']);
         if ($resource === 'tasks') {
             // Full-form clients may echo projections. The server owns the route and recipients.
-            unset($input['followUpActions'], $input['followUpDestinations']);
+            unset($input['approvedInvoiceId']);
+            $proposal = $input['pricing'] ?? null;
+            unset($input['pricing']);
+            abort_if($proposal !== null && $old !== null, 403, 'يُقترح السعر عند الإنشاء فقط.');
+            if (\App\Services\R34\CommandContext::permits(TaskPricing::COMMAND, (string) $id)) {
+                $allowed[] = 'pricingStatus';
+            } else {
+                unset($input['pricingStatus']);
+            }
+            unset($input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing']);
+            if (is_array($input['history'] ?? null)) {
+                foreach (array_slice($input['history'], count($old['history'] ?? [])) as $event) {
+                    $type = $event['type'] ?? null;
+                    $command = is_string($type) ? (TaskQueueTransfer::EVENTS[$type] ?? null) : null;
+                    abort_if($command && !\App\Services\R34\CommandContext::permits($command, (string) $id),
+                        403, 'سجل الإرسال يُنشأ عند إرسال المهمة فقط.');
+                }
+            }
             if (\App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $id)) {
                 $allowed[] = 'followUp';
             } else {
@@ -102,6 +119,7 @@ class Records
         self::identity($resource,$new,$old);
         RecordAccess::write($actor,$resource,$action==='create'?'create':'edit',$old,$new);
         BusinessRules::validate($actor,$resource,$old,$new);
+        if ($resource === 'tasks' && $proposal !== null) TaskPricing::propose($actor, $new, $proposal);
         $now=now()->toIso8601String();
         $new['createdAt']=$old['createdAt']??$now; $new['createdBy']=$old['createdBy']??$actor->name;
         $new['updatedAt']=$resource==='work-presence'?now()->getTimestampMs():$now; $new['updatedBy']=$actor->name;
@@ -119,7 +137,8 @@ class Records
             if($resource==='tasks'&&$column==='employee_id')$keys[$column]=['assigneeId'];
             $value=null; foreach ($keys[$column]??[] as $key) if (!empty($new[$key])) { $value=(string)$new[$key]; break; }
             if ($resource === 'invoices' && $column === 'customer_id') {
-                if (\App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $id)) {
+                if (\App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $id)
+                    || \App\Services\R34\CommandContext::permits(CustomerPackages::DRAFT_CONTEXT, (string) $id)) {
                     $value = $new['finance21']['partyId'];
                 } elseif ($retainedInvoiceCustomer) {
                     $value = $retainedInvoiceCustomer;

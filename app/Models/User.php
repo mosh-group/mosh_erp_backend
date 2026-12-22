@@ -200,6 +200,10 @@ class User extends LaravelUser implements Authenticatable
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'taskCreationDepartments'=>null, // Standard creation mode, including on older clients.
             'canBillSalesTasks'=>$this->canBillSalesTasks(),
+            'canSetTaskPrice'=>\App\Support\TaskPricing::canPropose($this),
+            'canApproveTaskPricing'=>\App\Support\TaskPricing::canApprove($this),
+            'canBillApprovedTasks'=>\App\Support\TaskPricing::canBill($this),
+            'taskPricingNeedsExecutive'=>$this->root() && !\App\Support\TaskPricing::executive(),
             'customerPackagePermissions'=>\App\Support\CustomerPackages::permissions($this),
             'canViewCompanyAccountDirectory'=>\App\Support\AccountAccess::canViewCompanyDirectory($this),
             'completedPackageTasksOnly'=>$this->completedPackageTasksOnly(),

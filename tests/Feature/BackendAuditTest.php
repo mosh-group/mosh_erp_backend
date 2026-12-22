@@ -378,11 +378,15 @@ class BackendAuditTest extends TestCase
         $this->deleteJson('/api/quotations/ORDER',['_version'=>$q['_version']])->assertConflict();
         $this->postJson('/api/quotations',['customer'=>'Client','lines'=>[['type'=>'note','description'=>'']]])->assertUnprocessable();
     }
-    public function test_b21_only_accounting_bills_packages_and_appointed_manager_can_cross_departments(): void {
+    public function test_b21_finishing_a_child_requires_executive_pricing_and_appointed_manager_can_cross_departments(): void {
         $u=$this->actor(['design'=>['edit'=>true,'approve'=>true,'list'=>true,'details'=>true]]);
         $parent=$this->task();$this->task(['id'=>'CHILD','parentTaskId'=>'TASK','status'=>'completed']);
         $this->as($u);$this->change('tasks','TASK',['status'=>'awaiting_invoice'])->assertForbidden();
-        $this->as($this->root);$this->change('tasks','TASK',['status'=>'awaiting_invoice'])->assertOk();
+        // An ordinary parent with a subtask is not a priced customer package.
+        $this->as($this->root);
+        $this->change('tasks','TASK',['status'=>'awaiting_invoice'])->assertConflict()
+            ->assertJsonPath('message','المهمة بانتظار قرار التسعير من المدير التنفيذي.');
+        $this->assertSame('pending',Task::findOrFail('TASK')->data['pricingStatus']);
         $this->employee('MANAGER','المبيعات');$this->setting('department-managers',['التصميم'=>'MANAGER'])->assertOk();
         $this->task(['id'=>'MANAGER-TASK','assigneeId'=>'MANAGER','assignee'=>'MANAGER']);
         $this->task(['id'=>'ID-ONLY','assigneeId'=>$u->employee_id]);

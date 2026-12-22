@@ -23,6 +23,18 @@ final class CustomerPackageController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
+    public function pricing(Request $request, string $id): JsonResponse
+    {
+        return $this->ok(CustomerPackages::pricing($request->user(), $id, $request->all()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function invoiceDraft(Request $request, string $id): JsonResponse
+    {
+        return $this->ok(CustomerPackages::invoiceDraft($request->user(), $id, $request->all()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function store(Request $request): JsonResponse
     {
         return $this->ok(CustomerPackages::create($request->user(), $request->all()), 201)

@@ -81,7 +81,9 @@ class TransactionController extends Controller
             ||($before['department']??'')!==$after['followUpFromDepartment']
             ||(!RecordAccess::readable($actor,'tasks',$before)
                 && !RecordAccess::canExecuteTaskFromDetails($actor, $before))) return null;
-        return ['resource'=>'tasks','id'=>$change['id'],'data'=>null,'outcome'=>'follow_up'];
+        $receipt = ['resource'=>'tasks','id'=>$change['id'],'data'=>null,'outcome'=>'follow_up'];
+        if (($after['pricingStatus'] ?? '') === 'pending') $receipt['pricingStatus'] = 'pending';
+        return $receipt;
     }
     public function undo(Request $r,string $id) {
         $tx=DB::table('transactions')->where('id',$id)->first(); abort_unless($tx,404);
