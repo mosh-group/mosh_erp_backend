@@ -470,7 +470,7 @@ final class TaskFollowUpTest extends TestCase
 
         $user = User::findOrFail('u-requester');
         $data = $user->data;
-        $data['globalOverrides']['createTasks'] = true;
+        $data['globalOverrides']['createGeneralTasks'] = true;
         $data['moduleOverrides']['sales'] = ['view' => true, 'list' => true];
         $user->update(['data' => $data]);
         $this->asUser('requester')->postJson('/api/tasks', [
@@ -538,7 +538,7 @@ final class TaskFollowUpTest extends TestCase
         foreach (['requester', 'editing'] as $id) {
             $user = User::findOrFail('u-'.$id);
             $data = $user->data;
-            $data['globalOverrides']['createTasks'] = true;
+            $data['globalOverrides']['createGeneralTasks'] = true;
             $data['moduleOverrides']['sales'] = ['view' => true, 'list' => true];
             $user->update(['data' => $data]);
             $taskId = 'direct-'.$id;

@@ -89,7 +89,7 @@ final class CustomerPackages
                 && $actor->allows($department, 'view') && $actor->allows($department, 'list')
                 && $actor->allows($department, 'details')));
 
-        $create = ($actor->active && !$actor->must_change && $actor->globalPermission('createTasks'))
+        $create = ($actor->active && !$actor->must_change && $actor->legacyTaskCreationGrant())
             || ($view && in_array($department, ['admin', 'sales'], true) && $actor->allows($department, 'create'));
         $pricing = $view && ($actor->root() || in_array($department, ['admin', 'sales', 'accounting'], true));
 
@@ -97,7 +97,7 @@ final class CustomerPackages
             'view' => $view,
             'create' => $create,
             'link' => $view && ($actor->root() || (in_array($department, ['admin', 'marketing'], true)
-                && ($actor->globalPermission('createTasks') || $actor->allows($department, 'create')))),
+                && ($actor->legacyTaskCreationGrant() || $actor->allows($department, 'create')))),
             'pricing' => $pricing,
             'price' => $view && ($actor->root() || ($create && in_array($department, ['admin', 'sales'], true))),
             'bill' => $view && ($actor->root() || (in_array($department, ['admin', 'accounting'], true)

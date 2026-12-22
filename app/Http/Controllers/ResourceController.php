@@ -130,15 +130,9 @@ class ResourceController extends Controller
             return $this->ok($data)->header('Cache-Control', 'private, no-store');
         });
     }
-    public function createOwnTask(Request $r) {
-        $input = $r->validate([
-            'title' => 'required|string|max:500',
-            'description' => 'nullable|string|max:20000',
-            'dueDate' => 'nullable|date_format:Y-m-d',
-            'personalTaskKind' => 'sometimes|required|in:general,'.PersonalTask::PUBLISHING,
-            'requestId' => 'required|string',
-        ]);
-        return $this->ok(PersonalTask::create($r->user(), $input), 201)->header('Cache-Control', 'private, no-store');
+    // Keep a clear denial for older clients that still expose the removed button.
+    public function createOwnTask(): never {
+        abort(403, PersonalTask::CREATION_DISABLED);
     }
     public function completedOwnTasks(Request $r) {
         abort_unless($r->user()->globalPermission('personalTaskCompleted'), 403, 'لا تملك صلاحية عرض مهامك المنجزة.');

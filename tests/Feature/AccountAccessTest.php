@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, User};
+use App\Models\{Employee, Setting, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
@@ -55,7 +55,77 @@ final class AccountAccessTest extends TestCase
         ]);
     }
 
-    public function test_personal_task_permissions_default_for_publishers_and_can_be_changed_independently(): void
+    public function test_general_task_defaults_follow_department_and_current_marketing_manager_not_old_checkboxes(): void
+    {
+        $lead = $this->createAccount('LEAD', 'التصميم', 'role_manager');
+        $replacement = $this->createAccount('NEW-LEAD', 'التسويق');
+        $assignments = Setting::findOrFail('department-managers');
+        $assignments->update(['value' => ['التسويق' => $lead->employee_id]]);
+        foreach ([
+            [$this->createAccount('ROOT', 'IT', 'app_programmer', ['is_root' => true]), true],
+            [$this->createAccount('ADMIN', 'IT', 'role_admin'), true],
+            [$this->createAccount('SALES', 'المبيعات'), true],
+            [$this->createAccount('OFFICE', 'الإدارة'), true],
+            [$this->createAccount('DESIGN', 'التصميم', 'role_manager'), false],
+            [$this->createAccount('MARKETING', 'التسويق', 'role_manager'), false],
+            [$lead, true], [$replacement, false],
+        ] as [$account, $expected]) {
+            $account->update(['data' => ['globalOverrides' => ['createTasks' => !$expected]]]);
+            $this->signInAs($account);
+            $this->getJson('/api/auth/me')->assertOk()
+                ->assertJsonPath('data.generalTaskDefault', $expected)
+                ->assertJsonPath('data.canCreateGeneralTask', $expected)
+                ->assertJsonPath('data.effectivePermissions.globals.createTasks', $expected);
+        }
+        $assignments->update(['value' => ['التسويق' => $replacement->employee_id]]);
+        $this->assertFalse($lead->fresh()->canCreateGeneralTask());
+        $this->assertTrue($replacement->fresh()->canCreateGeneralTask());
+    }
+
+    public function test_general_task_override_is_individual_and_retains_other_creation_permissions(): void
+    {
+        $root = $this->createAccount('ROOT', 'الإدارة', 'app_programmer', ['is_root' => true]);
+        $designer = $this->createAccount('DESIGN', 'التصميم', 'role_employee', [
+            'data' => ['globalOverrides' => ['createTasks' => false]],
+        ]);
+        $sales = $this->createAccount('SALES', 'المبيعات', 'role_employee', [
+            'data' => ['globalOverrides' => ['createTasks' => true]],
+        ]);
+        $this->signInAs($root);
+        foreach ([[$designer, true], [$sales, false]] as [$account, $grant]) {
+            $path = '/api/users/'.$account->id.'/permissions';
+            $this->putJson($path, ['_version' => 1, 'moduleOverrides' => [],
+                'globalOverrides' => ['createTasks' => !$grant, 'createGeneralTasks' => $grant],
+            ])->assertOk()->assertJsonPath('data.canCreateGeneralTask', $grant)
+                ->assertJsonPath('data.generalTaskDefault', !$grant)
+                ->assertJsonPath('data.customerPackagePermissions.create', !$grant);
+            $this->putJson($path, ['_version' => 2, 'moduleOverrides' => [],
+                'globalOverrides' => ['createTasks' => !$grant, 'personalTaskCreate' => true],
+            ])->assertOk()->assertJsonPath('data.canCreateGeneralTask', $grant)
+                ->assertJsonPath('data.globalOverrides.createTasks', !$grant);
+            $this->putJson($path, ['_version' => 3, 'moduleOverrides' => [],
+                'globalOverrides' => ['createTasks' => !$grant, 'createGeneralTasks' => null, 'personalTaskCreate' => true],
+            ])->assertOk()->assertJsonPath('data.canCreateGeneralTask', !$grant)
+                ->assertJsonMissingPath('data.globalOverrides.createGeneralTasks')
+                ->assertJsonPath('data.personalTaskCreate', false);
+            $this->putJson($path, ['_version' => 4, 'moduleOverrides' => [], 'globalOverrides' => []])
+                ->assertOk()->assertJsonPath('data.globalOverrides', []);
+        }
+    }
+
+    public function test_relinking_an_account_returns_the_new_employee_department_default_immediately(): void
+    {
+        $root = $this->createAccount('ROOT', 'الإدارة', 'app_programmer', ['is_root' => true]);
+        $account = $this->createAccount('STAFF', 'التصميم');
+        $this->assertFalse($account->canCreateGeneralTask());
+        Employee::create(['id' => 'SALES', 'department' => 'المبيعات',
+            'data' => ['name' => 'SALES', 'department' => 'المبيعات', 'active' => true]]);
+        $this->signInAs($root);
+        $this->patchJson('/api/users/'.$account->id, ['_version' => 1, 'employeeId' => 'SALES'])->assertOk()
+            ->assertJsonPath('data.generalTaskDefault', true)->assertJsonPath('data.canCreateGeneralTask', true);
+    }
+
+    public function test_publisher_permissions_preserve_completed_tasks_and_calendar_but_disable_personal_creation(): void
     {
         $firas = $this->createAccount('FIRAS', 'النشر');
         $sharif = $this->createAccount('SHARIF', 'النشر');
@@ -71,10 +141,10 @@ final class AccountAccessTest extends TestCase
             $publisher = $account->id !== $other->id;
             $this->getJson('/api/auth/me')->assertOk()
                 ->assertJsonPath('data.canAccessPublishingCalendar', $account->id === $firas->id)
-                ->assertJsonPath('data.personalTaskCreate', $publisher)
+                ->assertJsonPath('data.personalTaskCreate', false)
                 ->assertJsonPath('data.personalTaskCompleted', $publisher)
-                ->assertJsonPath('data.canPublishPersonalTask', $publisher)
-                ->assertJsonPath('data.effectivePermissions.globals.personalTaskCreate', $publisher)
+                ->assertJsonPath('data.canPublishPersonalTask', false)
+                ->assertJsonPath('data.effectivePermissions.globals.personalTaskCreate', false)
                 ->assertJsonPath('data.effectivePermissions.globals.personalTaskCompleted', $publisher);
         }
 
@@ -84,12 +154,13 @@ final class AccountAccessTest extends TestCase
                 '_version' => $account->version,
                 'globalOverrides' => ['personalTaskCreate' => $create, 'personalTaskCompleted' => $completed],
                 'moduleOverrides' => [],
-            ])->assertOk()->assertJsonPath('data.personalTaskCreate', $create)
+            ])->assertOk()->assertJsonPath('data.personalTaskCreate', false)
+                ->assertJsonMissingPath('data.globalOverrides.personalTaskCreate')
                 ->assertJsonPath('data.personalTaskCompleted', $completed);
         }
 
         $this->signInAs($other);
-        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.personalTaskCreate', true)
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.personalTaskCreate', false)
             ->assertJsonPath('data.personalTaskCompleted', false)->assertJsonPath('data.canPublishPersonalTask', false);
     }
 
@@ -145,6 +216,9 @@ final class AccountAccessTest extends TestCase
         }
 
         $path = '/api/users/'.$local->id;
+        $this->putJson($path.'/permissions', ['_version' => 1, 'moduleOverrides' => [],
+            'globalOverrides' => ['createGeneralTasks' => true],
+        ])->assertForbidden();
         $this->patchJson($path, ['_version' => 1, 'name' => 'Updated'])->assertOk()->assertJsonPath('data._version', 2);
         $this->postJson($path.'/password', array_replace($changePassword, ['_version' => 2]))
             ->assertOk()->assertJsonPath('data.mustChange', true);

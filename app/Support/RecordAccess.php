@@ -365,8 +365,16 @@ class RecordAccess
                     || \App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])
                     || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']))) return;
-            if ($action === 'create' && SocialSubtaskFlow::starts($u, $d)) return;
-            if ($action==='create') { abort_unless(PersonalTask::creating($u,$d)||$u->globalPermission('createTasks')||$u->allows($module,'create'),403); return; }
+            if ($action === 'create') {
+                if (SocialSubtaskFlow::starts($u, $d)) return;
+                // Records and BusinessRules validate the actual parent, package or approved order.
+                // A destination department's create permission alone cannot start a standalone task.
+                $linked = !empty($d['parentTaskId']) || !empty($d['customerPackageId']) || filled($d['salesOrderId'] ?? null);
+                abort_unless($linked
+                    ? $u->legacyTaskCreationGrant() || $u->allows($module, 'create')
+                    : $u->canCreateGeneralTask(), 403, 'لا تملك صلاحية إنشاء هذه المهمة.');
+                return;
+            }
             if ($old && PurchaseExecutiveReview::isPending($old) &&
                 ($action === 'delete' || PurchaseExecutiveReview::changesReview($old, $new))) {
                 abort_unless($action === 'edit' && PurchaseExecutiveReview::canWriteDecision($u, $old, $new, $changed), 403,
