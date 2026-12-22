@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\SessionIdle;
 use Illuminate\Contracts\Session\Session;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -92,13 +93,9 @@ final class WebPushSubscription extends Model
         return hash('sha256', $sessionId);
     }
 
-    public static function sessionExpiry(): Carbon
+    public static function sessionExpiry(Session $session): Carbon
     {
-        $security = Setting::valueOf('security', ['sessionMinutes' => 480]);
-        $appMinutes = max(5, (int) ($security['sessionMinutes'] ?? 480));
-        $cookieMinutes = max(1, (int) config('session.lifetime'));
-
-        return now()->addMinutes(min($appMinutes, $cookieMinutes));
+        return now()->setTimestamp(SessionIdle::expiresAt($session));
     }
 
     public static function rememberIn(Session $session, string $bindingId): void
@@ -121,7 +118,7 @@ final class WebPushSubscription extends Model
             ->where('user_id', $user->id)
             ->where('auth_version', $user->auth_version)
             ->where('expires_at', '>', now())
-            ->update(['expires_at' => self::sessionExpiry()]);
+            ->update(['expires_at' => self::sessionExpiry($session)]);
 
         if ($updated) {
             self::rememberIn($session, $marker['id']);

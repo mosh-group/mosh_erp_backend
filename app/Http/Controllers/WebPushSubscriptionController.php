@@ -51,7 +51,8 @@ final class WebPushSubscriptionController extends Controller
         $actor = $request->user();
         $sessionHash = WebPushSubscription::sessionHash($request->session()->getId());
         $endpointHash = hash('sha256', $endpoint);
-        $binding = DB::transaction(function () use ($actor, $sessionHash, $endpointHash, $endpoint, $input) {
+        $expiry = WebPushSubscription::sessionExpiry($request->session());
+        $binding = DB::transaction(function () use ($actor, $sessionHash, $endpointHash, $endpoint, $input, $expiry) {
             // Serialize updates so a provider endpoint can never stay bound to two accounts.
             abort_unless(DB::table('app_locks')->where('id', 'business')->increment('revision') === 1, 503);
             $current = $actor->fresh();
@@ -77,7 +78,7 @@ final class WebPushSubscriptionController extends Controller
                 'auth_token' => $input['keys']['auth'],
                 'language' => $input['language'],
                 'sound' => (bool) $input['sound'],
-                'expires_at' => WebPushSubscription::sessionExpiry(),
+                'expires_at' => $expiry,
             ])->save();
 
             return $binding;

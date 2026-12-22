@@ -121,10 +121,10 @@ class ApiTest extends TestCase
 
     public function test_platform_backup_manager_covers_only_the_department_until_the_manager_returns(): void
     {
-        $root = $this->setupRoot();
         $department = 'MOSH MEDIA';
         $day = now(config('app.timezone'))->setTime(10, 0);
         $this->travelTo($day);
+        $this->setupRoot();
         foreach (['PRIMARY'=>'التصميم','BACKUP'=>'التصوير','WORKER'=>$department] as $id=>$assigned) {
             Employee::create([
                 'id'=>$id, 'department'=>$assigned, 'version'=>1,
@@ -153,7 +153,7 @@ class ApiTest extends TestCase
                 'data'=>['id'=>$id,'assigneeId'=>'WORKER','department'=>$assigned,'status'=>'in_progress','employeeState'=>'submitted','title'=>$id]]);
         }
         $backup=User::findOrFail('USER-BACKUP');
-        $this->actingAs($backup)->withSession(['auth_version'=>1,'last_activity'=>time()]);
+        $this->actingAs($backup)->withSession(['auth_version'=>1,'last_activity'=>now()->getTimestamp()]);
         $this->getJson('/api/tasks')->assertOk()->assertJsonMissing(['id'=>'PENDING']);
         $this->putJson($backupRoute,array_replace($selection,['requestId'=>'forbidden-backup-change']))->assertForbidden();
         $primary=Employee::findOrFail('PRIMARY');
@@ -186,6 +186,7 @@ class ApiTest extends TestCase
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId'=>'PENDING']);
 
         $this->travelTo($day->copy()->addDay());
+        $this->postJson('/api/auth/login', ['username'=>$backup->username,'password'=>'Synthetic-password123!'])->assertOk();
         $this->assertFalse($backup->manages($department));
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonMissing(['taskId'=>'PENDING']);
         $this->getJson('/api/tasks')->assertOk()->assertJsonMissing(['id'=>'PENDING']);

@@ -48,7 +48,7 @@ final class WebPushSubscriptionTest extends TestCase
         $this->postJson(self::ROUTE, $this->subscription())->assertStatus(503);
     }
 
-    public function test_same_session_renews_the_encrypted_subscription_and_preserves_its_baseline(): void
+    public function test_same_session_updates_the_subscription_without_extending_its_deadline(): void
     {
         $this->signIn($this->makeUser('alice'));
         $input = $this->subscription();
@@ -71,7 +71,7 @@ final class WebPushSubscriptionTest extends TestCase
             ->assertOk()->assertJsonPath('data.bindingId', $id);
         $after = $before->fresh();
         $this->assertTrue($after->bound_at->equalTo($before->bound_at));
-        $this->assertTrue($after->expires_at->greaterThan($before->expires_at));
+        $this->assertTrue($after->expires_at->equalTo($before->expires_at));
         $this->assertSame('en', $after->language);
         $this->assertFalse($after->sound);
 
@@ -106,15 +106,16 @@ final class WebPushSubscriptionTest extends TestCase
         $this->travel(2)->minutes();
         $this->getJson('/api/r19/notifications?background=1')->assertOk();
         $this->getJson('/api/communication/counts?background=1')->assertOk();
+        $this->getJson('/api/auth/me')->assertOk();
         $this->assertTrue($before->fresh()->expires_at->equalTo($before->expires_at));
 
-        $this->getJson('/api/auth/me')->assertOk();
+        $this->postJson('/api/auth/activity', [], ['X-Mosh-Account' => 'USR-PUSH-alice'])->assertOk();
         $after = $before->fresh();
         $this->assertTrue($after->bound_at->equalTo($before->bound_at));
         $this->assertTrue($after->expires_at->greaterThan($before->expires_at));
 
         $this->travel(10)->seconds();
-        $this->getJson('/api/auth/me')->assertOk();
+        $this->postJson('/api/auth/activity', [], ['X-Mosh-Account' => 'USR-PUSH-alice'])->assertOk();
         $this->assertTrue($after->fresh()->expires_at->equalTo($after->expires_at));
     }
 

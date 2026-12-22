@@ -64,6 +64,7 @@ Route::prefix('api')->group(function () {
         Route::get('ui/branding',[\App\Http\Controllers\R35BrandingController::class,'show']);
         Route::put('ui/branding',[\App\Http\Controllers\R35BrandingController::class,'update'])->middleware('throttle:12,1');
         Route::post('auth/logout',[AuthController::class,'logout']);
+        Route::post('auth/activity',[AuthController::class,'activity']);
         Route::get('auth/me',[AuthController::class,'me']);
         Route::post('auth/welcome',[AuthController::class,'acknowledgeWelcome']);
         Route::patch('auth/password',[AuthController::class,'password']);

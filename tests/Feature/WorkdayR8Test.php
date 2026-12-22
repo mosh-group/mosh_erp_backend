@@ -125,6 +125,7 @@ class WorkdayR8Test extends TestCase
     public function test_coverage_is_complete_only_after_known_tracking_start(): void {
         $this->presence('active');$this->assertFalse($this->report()['complete']);
         $this->travelTo(Carbon::parse('2026-09-30T09:00:00+03:00'));$this->clock=now()->getTimestampMs();
+        $this->postJson('/api/auth/login',['username'=>'qa-e1','password'=>'Test-only-Secret123!'])->assertOk();
         $w=$this->report();$this->assertTrue($w['complete']);$this->assertEmpty($w['attendance']);$this->assertEmpty($w['activities']);
     }
 }

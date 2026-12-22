@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, User};
+use App\Models\{Employee, Setting, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Testing\TestResponse;
@@ -57,55 +57,86 @@ final class PersistentAccountSessionTest extends TestCase
         return $cookie;
     }
 
-    private function reopenWithRememberCookie(TestResponse $login): void
+    public function test_legacy_recaller_never_opens_an_account_and_is_cleared_on_status(): void
     {
-        $name = Auth::getRecallerName();
-        $cookie = $login->getCookie($name, false);
-        $this->assertNotNull($cookie);
-        $this->assertTrue($cookie->isHttpOnly());
-        $this->assertGreaterThan(time() + 86400, $cookie->getExpiresTime());
-        $this->withUnencryptedCookie($name, $cookie->getValue());
-        $this->withUnencryptedCookie(config('session.cookie'), '');
-        app('session.store')->flush();
-        Auth::forgetGuards();
-    }
-
-    public function test_remembered_account_resumes_after_session_loss_and_cannot_return_after_logout(): void
-    {
-        $account = $this->account('remembered');
-        $login = $this->signIn($account);
-        $this->reopenWithRememberCookie($login);
-        $probe = $this->getJson('/api/auth/session')->assertOk()
-            ->assertJsonPath('data.accountId', $account->id)->assertJsonPath('data.resumeRequired', true);
-        $this->assertEmpty($probe->headers->getCookies());
-        $this->reopenWithRememberCookie($login);
-        $resume = $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', true)
-            ->assertJsonPath('data.accountId', $account->id)->assertSessionHas('auth_version', 1);
-        $this->reuseCookie($resume);
-        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.id', $account->id);
-        $this->postJson('/api/auth/logout')->assertOk()->assertCookieExpired(Auth::getRecallerName());
-        $this->reopenWithRememberCookie($login);
-        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
-    }
-
-    public function test_remembered_session_stays_open_after_overnight_inactivity(): void
-    {
-        $account = $this->account('overnight');
-        $login = $this->signIn($account);
-        $this->reuseCookie($login);
-        $name = Auth::getRecallerName();
-        $this->withUnencryptedCookie($name, $login->getCookie($name, false)->getValue());
-        $session = app('session.store');
-        $session->put('last_activity', time() - 86400);
-        $session->save();
-        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.accountId', $account->id);
-        $account->refresh()->setRememberToken(null);
+        $account = $this->account('legacy');
+        $account->setRememberToken('legacy-fixture-token');
         $account->save();
+        $name = Auth::getRecallerName();
+        $this->withCookie($name, implode('|', [
+            $account->id, $account->getRememberToken(), Auth::hashPasswordForCookie($account->getAuthPassword()),
+        ]));
+
+        $probe = $this->getJson('/api/auth/session?idle=1')->assertOk()
+            ->assertJsonPath('data.authenticated', false)->assertJsonPath('data.idleSeconds', 0);
+        $this->assertEmpty($probe->headers->getCookies());
+        $this->assertFalse(Auth::viaRemember());
         Auth::forgetGuards();
-        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', false);
+        $this->getJson('/api/auth/status')->assertOk()
+            ->assertJsonPath('data.authenticated', false)->assertJsonPath('data.accountId', null)
+            ->assertCookieExpired($name);
+        $this->assertFalse(Auth::viaRemember());
+        Auth::forgetGuards();
+        $this->getJson('/api/auth/me')->assertUnauthorized();
     }
 
-    public function test_password_change_and_freeze_revoke_old_remembered_access(): void
+    public function test_only_activity_for_the_right_account_renews_a_live_session(): void
+    {
+        $this->freezeTime();
+        $account = $this->account('activity');
+        $headers = [self::ACCOUNT_HEADER => $account->id];
+        $this->reuseCookie($this->signIn($account));
+        $start = now()->getTimestamp();
+        $this->travel(14399)->seconds();
+
+        $probe = $this->getJson('/api/auth/session?idle=1')->assertOk()
+            ->assertJsonPath('data.idleSeconds', 1)->assertSessionHas('last_activity', $start);
+        $this->assertEmpty($probe->headers->getCookies());
+        $this->getJson('/api/auth/status')->assertOk()->assertSessionHas('last_activity', $start);
+        $this->getJson('/api/bootstrap')->assertOk()->assertSessionHas('last_activity', $start);
+        $this->postJson('/api/auth/activity')->assertConflict()->assertSessionHas('last_activity', $start);
+        $this->postJson('/api/auth/activity', [], [self::ACCOUNT_HEADER => 'wrong'])
+            ->assertConflict()->assertSessionHas('last_activity', $start);
+
+        $this->postJson('/api/auth/activity', ['last_activity' => $start + 86400], $headers)
+            ->assertOk()->assertJsonPath('data.idleSeconds', 14400)
+            ->assertSessionHas('last_activity', $start + 14399);
+        $this->travel(14399)->seconds();
+        $this->getJson('/api/auth/session?idle=1')->assertOk()->assertJsonPath('data.idleSeconds', 1);
+        $this->travel(1)->second();
+        $this->getJson('/api/auth/session?idle=1')->assertOk()
+            ->assertJsonPath('data.authenticated', false)->assertJsonPath('data.idleSeconds', 0);
+        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', false);
+        $this->postJson('/api/auth/activity', [], $headers)->assertUnauthorized()->assertSessionMissing('last_activity');
+    }
+
+    public function test_a_shorter_security_policy_still_applies(): void
+    {
+        $this->freezeTime();
+        Setting::findOrFail('security')->update(['value' => ['sessionMinutes' => 15]]);
+        $account = $this->account('short');
+        $this->reuseCookie($this->signIn($account));
+        $this->postJson('/api/auth/activity', [], [self::ACCOUNT_HEADER => $account->id])
+            ->assertOk()->assertJsonPath('data.idleSeconds', 900);
+        $this->travel(15)->minutes();
+        $this->getJson('/api/auth/me')->assertUnauthorized();
+    }
+
+    public function test_existing_settings_and_legacy_clients_are_capped_at_four_hours(): void
+    {
+        $account = $this->account('admin');
+        $account->update(['is_root' => true, 'role_id' => 'app_programmer']);
+        $settings = Setting::findOrFail('security');
+        $settings->update(['value' => array_replace($settings->value, ['sessionMinutes' => 480])]);
+        $this->reuseCookie($this->signIn($account));
+        $this->getJson('/api/auth/security')->assertOk()->assertJsonPath('data.sessionMinutes', 240);
+        $this->getJson('/api/bootstrap')->assertOk()->assertJsonPath('data.security.sessionMinutes', 240);
+        $this->patchJson('/api/auth/security', ['sessionMinutes' => 480])
+            ->assertOk()->assertJsonPath('data.sessionMinutes', 240);
+        $this->assertSame(240, $settings->fresh()->value['sessionMinutes']);
+    }
+
+    public function test_password_change_rotates_the_session_and_freeze_revokes_access(): void
     {
         $account = $this->account('revoke');
         $login = $this->signIn($account);
@@ -113,36 +144,43 @@ final class PersistentAccountSessionTest extends TestCase
         $changed = $this->patchJson('/api/auth/password', [
             'current_password' => self::PASSWORD, 'password' => 'Changed-fixture-123!',
             'password_confirmation' => 'Changed-fixture-123!',
-        ])->assertOk();
-        $this->reopenWithRememberCookie($login);
-        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
-        $this->reopenWithRememberCookie($changed);
-        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', true);
+        ])->assertOk()->assertCookieMissing(Auth::getRecallerName());
+        app('session.store')->flush();
+        $this->reuseCookie($login);
+        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', false);
+        $this->reuseCookie($changed);
+        $this->getJson('/api/auth/status')->assertOk()->assertJsonPath('data.authenticated', true);
         $account->refresh()->update(['active' => false]);
-        $this->reopenWithRememberCookie($changed);
-        $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
+        $this->reuseCookie($changed);
+        $this->getJson('/api/auth/session?idle=1')->assertJsonPath('data.frozen', true)
+            ->assertJsonPath('data.idleSeconds', 0);
         $account->update(['active' => true]);
-        $this->reopenWithRememberCookie($changed);
+        $this->reuseCookie($changed);
         $this->getJson('/api/auth/status')->assertJsonPath('data.authenticated', false);
     }
 
-    public function test_temporary_password_does_not_remember_an_account(): void
+    public function test_temporary_password_allows_activity_only_within_the_restricted_session(): void
     {
         $account = $this->account('temporary');
         $account->update(['must_change' => true]);
-        $this->signIn($account)->assertCookieMissing(Auth::getRecallerName());
+        $this->reuseCookie($this->signIn($account)->assertCookieMissing(Auth::getRecallerName()));
+        $this->postJson('/api/auth/activity', [], [self::ACCOUNT_HEADER => $account->id])->assertOk();
+        $this->getJson('/api/communication/directory')->assertForbidden();
     }
 
-    public function test_valid_session_cookie_can_resume_and_explicit_logout_prevents_it(): void
+    public function test_session_cookie_is_browser_only_and_explicit_logout_prevents_reuse(): void
     {
         $account = $this->account('first');
-        $login = $this->signIn($account);
+        $login = $this->postJson('/api/auth/login', [
+            'username' => $account->username, 'password' => self::PASSWORD, 'remember' => true,
+        ])->assertOk()->assertCookieMissing(Auth::getRecallerName());
         $cookie = $this->reuseCookie($login);
-        $this->assertGreaterThan(time(), $cookie->getExpiresTime());
+        $this->assertSame(0, $cookie->getExpiresTime());
         $this->assertTrue($cookie->isHttpOnly());
 
-        $this->getJson('/api/auth/status')->assertOk()
+        $status = $this->getJson('/api/auth/status')->assertOk()
             ->assertJsonPath('data.authenticated', true)->assertJsonPath('data.accountId', $account->id);
+        $this->assertSame(0, $status->getCookie(config('session.cookie'), false)->getExpiresTime());
         $this->getJson('/api/auth/me', [self::ACCOUNT_HEADER => $account->id])->assertOk()
             ->assertJsonPath('data.id', $account->id);
 

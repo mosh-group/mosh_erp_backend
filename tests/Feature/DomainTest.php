@@ -45,6 +45,7 @@ class DomainTest extends TestCase
     {
         $this->travelTo(\Illuminate\Support\Carbon::parse('2026-11-28 10:30:00','Asia/Damascus'));
         config(['app.timezone'=>'Asia/Damascus']);
+        $this->postJson('/api/auth/login', ['username'=>'admin','password'=>'Secure-test123!'])->assertOk();
         $this->employee('LEAVE-WORKER');
         $this->user('LEAVE-WORKER');
         $this->login('LEAVE-WORKER');
@@ -79,6 +80,7 @@ class DomainTest extends TestCase
         $this->assertSame([],Employee::find('LEAVE-WORKER')->data['leaveRecords']??[]);
 
         $this->travelTo(\Illuminate\Support\Carbon::parse('2026-11-29 10:30:00','Asia/Damascus'));
+        $this->postJson('/api/auth/login', ['username'=>'admin','password'=>'Secure-test123!'])->assertOk();
         $url = '/api/hr-requests/'.$request['id'];
         while ($request['status'] === 'pending') {
             $last = $request['stageIndex'] === count($request['route']) - 1;

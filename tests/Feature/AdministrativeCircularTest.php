@@ -34,7 +34,7 @@ final class AdministrativeCircularTest extends TestCase
 
     private function signIn(User $account): void
     {
-        $this->actingAs($account->fresh())->withSession(['auth_version' => 1, 'last_activity' => time()]);
+        $this->actingAs($account->fresh())->withSession(['auth_version' => 1, 'last_activity' => now()->getTimestamp()]);
     }
 
     private function payload(int $days = 2): array
