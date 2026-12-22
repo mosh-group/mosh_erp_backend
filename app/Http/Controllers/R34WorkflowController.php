@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use Illuminate\Http\Request;
-use App\Services\R34\{Hierarchy,Approvals,TaskChatReceipts,TaskConversation,Cancellation,Deadline};
+use App\Services\R34\{Hierarchy,Approvals,TaskChatReceipts,TaskConversation,Cancellation,CancellationScope,Deadline};
 use App\Support\RecordAccess;
 final class R34WorkflowController extends Controller
 {
@@ -45,21 +45,27 @@ final class R34WorkflowController extends Controller
     {
         $validated = $request->validate(['taskId' => 'required|string|max:190']);
         $actor = $request->user();
-        $task = TaskConversation::task($actor, $validated['taskId'], false)->document();
+        $row = TaskConversation::task($actor, $validated['taskId'], false);
+        $task = $row->document();
         $permissions = [];
         foreach ($task['workChat'] ?? [] as $message) {
             $permissions[] = ['id' => $message['id'] ?? '', 'canModify' => TaskConversation::canModerate($actor, $task, $message)];
         }
         $canPost = TaskConversation::canPost($actor, $task);
         $canCancelDirectly = Cancellation::canCancelDirectly($actor, $task);
-        return $this->ok([
+        $response = [
             'task' => RecordAccess::document($actor, 'tasks', $task),
             'messagePermissions' => $permissions,
             'canPost' => $canPost,
             'canAttach' => $canPost && TaskConversation::canAttach($actor, $task),
             'canCancel' => $canCancelDirectly || (Cancellation::manager($actor, $task) && Cancellation::cancellable($task)),
             'canCancelDirectly' => $canCancelDirectly,
-        ]);
+        ];
+        if ($response['canCancel'] && $request->boolean('cancellationPreview')) {
+            $response['cancellationPreview'] = CancellationScope::inspect($actor, $row, $canCancelDirectly)->preview($actor, $row);
+            return $this->ok($response)->header('Cache-Control', 'no-store, private');
+        }
+        return $this->ok($response);
     }
     public function cancelRequest(Request $r){$v=$r->validate(['taskId'=>'required|string|max:190']);return $this->ok(Cancellation::request($r->user(),$v['taskId'],$r->all()),201);}
     public function cancellations(Request $r){return $this->ok(Cancellation::overview($r->user()));}

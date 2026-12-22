@@ -18,7 +18,8 @@ final class Cancellation
     {
         return $actor->active && !$actor->must_change
             && RecordAccess::readable($actor, 'tasks', $task, 'details')
-            && ($actor->root() || ($actor->manages($task['department'] ?? '')
+            && ($actor->root() || (empty($actor->employee?->data['archivedAt']) && empty($actor->employee?->data['deletedAt'])
+                && $actor->manages($task['department'] ?? '')
                 && $actor->allows(RecordAccess::module('tasks', $task), 'edit')));
     }
 
@@ -88,7 +89,8 @@ final class Cancellation
         return $actor->active && !$actor->must_change
             && (string) $actor->id === $request['executiveUserId']
             && (string) $actor->employee_id === $request['executiveEmployeeId']
-            && Hierarchy::get()['executiveId'] === $request['executiveEmployeeId'];
+            && Hierarchy::get()['executiveId'] === $request['executiveEmployeeId']
+            && (string) self::approver($request['executiveEmployeeId'])?->id === (string) $actor->id;
     }
 
     private static function pending(array $request): bool
@@ -115,6 +117,15 @@ final class Cancellation
         return $request;
     }
 
+    private static function managesRequest(User $actor, array $request): bool
+    {
+        if (!self::isRequester($actor, $request) || !self::manager($actor, $request)) return false;
+        foreach ($request['cascadeChildren'] as $child) {
+            if (!self::manager($actor, $child)) return false;
+        }
+        return true;
+    }
+
     private static function project(User $actor, array $request, array $approvers = []): array
     {
         $account = self::isAccountRequest($request);
@@ -126,12 +137,18 @@ final class Cancellation
         $data = Arr::only($request, ['id', 'taskId', 'taskTitle', 'department', 'customer', 'reason',
             'requestedById', 'requestedBy', 'executiveUserId', 'executiveEmployeeId', 'executiveName',
             'createdAt', 'expiresAt', 'status', 'attempts', 'decidedAt', 'decidedBy', 'rejectReason', '_version']);
+        $currentExecutive = $executive && self::isLegacyExecutive($actor, $request);
+        $group = !empty($request['cascadeChildren']);
+        if ($group && ($reviewer || $currentExecutive || self::managesRequest($actor, $request))) {
+            $data['cascadeChildren'] = $request['cascadeChildren'];
+        }
         $pending = self::pending($request);
         if ($data['status'] === 'pending' && !$pending) $data['status'] = 'expired';
 
         $data['approvalMode'] = $account ? 'account' : 'code';
-        $data['canConfirm'] = $pending && !$account && self::isRequester($actor, $request);
-        $data['canReadCode'] = $pending && $executive && self::isLegacyExecutive($actor, $request);
+        $data['canConfirm'] = $pending && !$account && self::isRequester($actor, $request)
+            && (!$group || isset($data['cascadeChildren']));
+        $data['canReadCode'] = $pending && $currentExecutive;
         $data['canApprove'] = $pending && $reviewer;
         $data['canReject'] = $data['canApprove'] || $data['canReadCode'];
         $data['attemptsRemaining'] = $account ? 0 : max(0, self::ATTEMPTS - (int) ($request['attempts'] ?? 0));
@@ -154,12 +171,13 @@ final class Cancellation
         return ['items' => $items, 'pendingCount' => count(array_filter($items, fn ($row) => $row['canReadCode'] || $row['canApprove']))];
     }
 
-    private static function hasLiveChildren(string $taskId): bool
+    /** Re-check the original requester and the exact scope they reviewed, including old single-task requests. */
+    private static function reviewedScope(Task $task, array $request): ?CancellationScope
     {
-        return Task::where('parent_id', $taskId)->orWhere('data->parentTaskId', $taskId)
-            ->get(['id', 'data', 'status'])
-            ->contains(fn (Task $child) => empty($child->data['deletedAt'])
-                && !self::cancelled(['status' => $child->data['status'] ?? $child->status]));
+        $requester = User::find($request['requestedById']);
+        if (!$requester || !self::isRequester($requester, $request) || !self::manager($requester, $task->document())) return null;
+        $scope = CancellationScope::inspect($requester, $task, false);
+        return $scope->matches($request['cascadeToken'] ?? null) ? $scope : null;
     }
 
     public static function request(User $actor, string $taskId, array $input): array
@@ -167,12 +185,15 @@ final class Cancellation
         Validator::make($input, [
             'reason' => 'required|string|min:3|max:3000',
             'approvalMode' => 'sometimes|in:account,code',
+            'cascadeToken' => 'sometimes|string|size:64',
         ])->validate();
         $result = R19Store::commit($actor, 'r34:cancel:request:'.$taskId, $input, function ($tx) use ($actor, $taskId, $input) {
-            $task = Task::findOrFail($taskId)->document();
+            $row = Task::findOrFail($taskId);
+            $task = $row->document();
             abort_unless(self::manager($actor, $task), 403);
             abort_unless(self::cancellable($task), 409, 'لا يمكن طلب إلغاء مهمة منجزة أو مؤرشفة أو بانتظار الاعتماد أو الفوترة.');
-            abort_if(self::hasLiveChildren($taskId), 409, 'ألغِ المهام الفرعية أولاً قبل إلغاء المهمة الأم.');
+            $scope = CancellationScope::inspect($actor, $row, false);
+            $scope->requireConfirmation($input);
 
             $account = ($input['approvalMode'] ?? 'code') === 'account';
             $id = (string) Str::ulid();
@@ -184,13 +205,17 @@ final class Cancellation
                 'createdAt' => now()->toIso8601String(), 'expiresAt' => null, 'status' => 'pending', 'attempts' => 0,
                 'approvalMode' => $account ? 'account' : 'code', 'taskFingerprint' => self::fingerprint($task),
             ];
+            if ($scope->children) {
+                $request['cascadeChildren'] = $scope->children;
+                $request['cascadeToken'] = $scope->token;
+            }
             if ($account) {
                 $available = array_filter(self::accountApprovers(), fn (User $reviewer) =>
                     (string) $reviewer->id !== (string) $actor->id && (string) $reviewer->employee_id !== (string) $actor->employee_id);
                 abort_unless($available, 422, 'اربط المدير العام أو التنفيذي بحساب نشط يستطيع مراجعة الطلب.');
             } else {
                 $exec = (string) Hierarchy::get()['executiveId'];
-                $executive = Hierarchy::userFor($exec);
+                $executive = self::approver($exec);
                 abort_unless($executive, 422, 'حدد المدير التنفيذي وحسابه من تبعية المدراء أولاً.');
                 abort_if((string) $executive->id === (string) $actor->id || (string) $actor->employee_id === $exec, 403,
                     'لا يمكن إصدار رمز لاعتماد إلغاء طلبك بنفسك.');
@@ -210,7 +235,7 @@ final class Cancellation
             abort_if($recent >= 20, 429, 'وصلت إلى الحد الوقائي لطلبات الإلغاء. أعد المحاولة لاحقاً.');
             R19Store::put(self::PREFIX.$id, $request, 0);
             Audit::record($actor, 'tasks', 'task-cancellation', $id, 'requested', null,
-                Arr::except($request, ['codeHash', 'encryptedCode']), $tx);
+                Arr::except($request, ['codeHash', 'encryptedCode', 'cascadeToken']), $tx);
             return ['id' => $id];
         });
         return self::project($actor, self::row($result['id']));
@@ -226,18 +251,27 @@ final class Cancellation
             'request' => self::project($actor, $request)];
     }
 
+    /** Older approval screens only display the parent, so cannot approve a group. */
+    private static function requireGroupReview(array $request, array $input): void
+    {
+        abort_if(!empty($request['cascadeChildren']) && ($input['confirmCascade'] ?? false) !== true,
+            409, 'حدّث الصفحة وراجع المهام الفرعية ثم أكّد إلغاءها مع المهمة الرئيسية.');
+    }
+
     public static function confirm(User $actor, string $id, array $input): array
     {
         Validator::make($input, ['code' => ['required', 'string', 'regex:/^[0-9]{5}$/D']])->validate();
         // Keep the secret out of the generic transaction input and audit.
         $safe = ['requestId' => $input['requestId'] ?? '', 'proof' => self::codeHash($input['code'], $id)];
+        if (isset($input['confirmCascade'])) $safe['confirmCascade'] = $input['confirmCascade'] === true;
         $result = R19Store::commit($actor, 'r34:cancel:confirm:'.$id, $safe, function ($tx) use ($actor, $id, $input) {
             $request = self::row($id);
             abort_unless(!self::isAccountRequest($request) && self::isRequester($actor, $request), 403);
             abort_unless($request['status'] === 'pending', 409, 'الطلب غير معلق أو استُخدم سابقاً.');
+            self::requireGroupReview($request, $input);
             $fail = function (string $status, string $message, int $http = 409) use (&$request, $id) {
                 $request['status'] = $status;
-                unset($request['encryptedCode'], $request['codeHash']);
+                unset($request['encryptedCode'], $request['codeHash'], $request['cascadeToken']);
                 R19Store::put(self::PREFIX.$id, $request, $request['_version']);
                 return ['error' => $message, 'http' => $http];
             };
@@ -258,40 +292,43 @@ final class Cancellation
                 R19Store::put(self::PREFIX.$id, $request, $request['_version']);
                 return ['error' => 'الرمز غير صحيح. المحاولات المتبقية: '.(self::ATTEMPTS - $request['attempts']), 'http' => 422];
             }
-            if (self::hasLiveChildren((string) $task->id)) {
-                return $fail('invalidated', 'ظهرت مهمة فرعية لم تُلغ. أعد مراجعة المهمة.');
-            }
-            self::approveRequest($actor, $task, $request, 'executive-code', $tx);
-            return ['taskId' => (string) $task->id];
+            $scope = self::reviewedScope($task, $request);
+            if (!$scope) return $fail('invalidated', CancellationScope::CHANGED);
+            return self::approveRequest($actor, $task, $scope, $request, 'executive-code', $tx);
         });
         if (isset($result['error'])) abort($result['http'], $result['error']);
-        return self::decisionResponse($actor, $id, $result['taskId'], []);
+        return self::decisionResponse($actor, $id, $result, []);
     }
 
     public static function approve(User $actor, string $id, array $input): array
     {
-        $result = R19Store::commit($actor, 'r34:cancel:approve:'.$id, $input, function ($tx) use ($actor, $id) {
+        $result = R19Store::commit($actor, 'r34:cancel:approve:'.$id, $input, function ($tx) use ($actor, $id, $input) {
             $request = self::row($id);
             abort_unless(self::isAccountRequest($request) && self::canReview($actor, $request, self::accountApprovers()), 403);
             abort_unless(self::pending($request), 409, 'الطلب لم يعد قيد المراجعة.');
+            self::requireGroupReview($request, $input);
             $task = Task::findOrFail($request['taskId']);
             $data = $task->document();
             if (!self::cancellable($data) || !hash_equals($request['taskFingerprint'], self::fingerprint($data))) {
                 self::saveDecision($actor, $request, 'invalidated', $tx);
                 return ['error' => 'تغيرت المهمة منذ الطلب. أعد طلب إلغائها.'];
             }
-            abort_if(self::hasLiveChildren((string) $task->id), 409, 'ألغِ المهام الفرعية أولاً قبل إلغاء المهمة الأم.');
-            self::approveRequest($actor, $task, $request, 'account', $tx);
-            return ['taskId' => (string) $task->id];
+            $scope = self::reviewedScope($task, $request);
+            if (!$scope) {
+                self::saveDecision($actor, $request, 'invalidated', $tx);
+                return ['error' => CancellationScope::CHANGED];
+            }
+            return self::approveRequest($actor, $task, $scope, $request, 'account', $tx);
         });
         if (isset($result['error'])) abort(409, $result['error']);
         $approvers = self::accountApprovers();
         abort_unless(self::canReview($actor, self::row($id), $approvers), 403);
-        return self::decisionResponse($actor, $id, $result['taskId'], $approvers);
+        return self::decisionResponse($actor, $id, $result, $approvers);
     }
 
-    private static function decisionResponse(User $actor, string $id, string $taskId, array $approvers): array
+    private static function decisionResponse(User $actor, string $id, array $result, array $approvers): array
     {
+        $taskId = $result['taskId'];
         $request = self::row($id);
         $task = Task::findOrFail($taskId)->document();
         if (!RecordAccess::readable($actor, 'tasks', $task, 'details')) {
@@ -300,13 +337,28 @@ final class Cancellation
         } else {
             $task = RecordAccess::document($actor, 'tasks', $task);
         }
-        return ['request' => self::project($actor, $request, $approvers), 'task' => $task];
+        return ['request' => self::project($actor, $request, $approvers), 'task' => $task,
+            'cancelledIds' => $result['cancelledIds'] ?? [$taskId]];
     }
 
-    private static function approveRequest(User $actor, Task $task, array $request, string $method, string $tx): void
+    private static function approveRequest(User $actor, Task $task, CancellationScope $scope, array $request, string $method, string $tx): array
     {
-        self::archiveTask($actor, $task, $method, $request, $tx);
+        $result = self::archiveGroup($actor, $task, $scope, $method, $request, $tx);
         self::saveDecision($actor, $request, 'approved', $tx, $method === 'executive-code' ? 'confirmed' : 'approved');
+        return $result;
+    }
+
+    private static function archiveGroup(User $actor, Task $task, CancellationScope $scope, string $method, array $request, string $tx): array
+    {
+        $ids = [(string) $task->id];
+        if ($scope->rows) $request['cascadeRootId'] = (string) $task->id;
+        foreach (array_reverse($scope->rows) as $child) {
+            self::archiveTask($actor, $child, $method, $request, $tx);
+            $ids[] = (string) $child->id;
+        }
+        self::archiveTask($actor, $task, $method, $request, $tx);
+        self::invalidatePending($actor, array_fill_keys($ids, true), $tx, $request['id'] ?? null);
+        return ['taskId' => (string) $task->id, 'cancelledIds' => $ids];
     }
 
     private static function saveDecision(User $actor, array $request, string $status, string $tx, ?string $auditAction = null): void
@@ -315,7 +367,7 @@ final class Cancellation
         $request['decidedAt'] = now()->toIso8601String();
         $request['decidedBy'] = $actor->name;
         $request['decidedById'] = (string) $actor->id;
-        unset($request['codeHash'], $request['encryptedCode']);
+        unset($request['codeHash'], $request['encryptedCode'], $request['cascadeToken']);
         R19Store::put(self::PREFIX.$request['id'], $request, $request['_version']);
         Audit::record($actor, 'tasks', 'task-cancellation', $request['id'], $auditAction ?? $status, null, $request, $tx);
     }
@@ -361,9 +413,14 @@ final class Cancellation
             ], $tx);
             $ids[$task->id] = true;
         }
+        self::invalidatePending($actor, $ids, $tx);
+    }
+
+    private static function invalidatePending(User $actor, array $ids, string $tx, ?string $exceptId = null): void
+    {
         if (!$ids) return;
         foreach (R19Store::prefixed(self::PREFIX) as $request) {
-            if (isset($ids[$request['taskId']]) && self::pending($request)) {
+            if ($request['id'] !== $exceptId && isset($ids[$request['taskId']]) && self::pending($request)) {
                 self::saveDecision($actor, $request, 'invalidated', $tx);
             }
         }
@@ -378,10 +435,10 @@ final class Cancellation
             'requestId' => $request['id'] ?? null, 'reason' => $request['reason'],
             'requestedBy' => $request['requestedBy'], 'requestedById' => $request['requestedById'],
             'executedBy' => $actor->name, 'executedById' => (string) $actor->id,
-            'at' => $at, 'method' => $method, 'priorStatus' => $previous['status'],
+            'at' => $at, 'method' => $method, 'priorStatus' => $previous['status'] ?? $task->status,
             'priorEmployeeState' => $state,
-        ] + Arr::only($request, ['executiveName', 'executiveUserId', 'packageId']);
-        $pause = $state === 'working' || ($method === 'customer-package' && $state === 'submitted');
+        ] + Arr::only($request, ['executiveName', 'executiveUserId', 'packageId', 'cascadeRootId']);
+        $pause = in_array($state, ['working', 'submitted'], true);
         self::writeTask($actor, $task, 'cancel-task', [
             'status' => 'cancelled', 'employeeState' => $pause ? 'paused' : $state,
             'cancellation' => $cancellation, 'archivedAt' => $at, 'archivedBy' => $actor->name,
@@ -401,6 +458,7 @@ final class Cancellation
     private static function commandInput(array $input): array
     {
         return Validator::make($input, ['taskId' => 'required|string|max:190', 'reason' => 'required|string|min:3|max:3000',
+            'cascadeToken' => 'sometimes|string|size:64',
             '_version' => 'required|integer|min:1', 'requestId' => 'required|string'])->validate();
     }
 
@@ -418,19 +476,17 @@ final class Cancellation
     {
         $input = self::commandInput($input);
         $taskId = $input['taskId'];
-        R19Store::commit($actor, 'r34:cancel:direct:'.$taskId, $input, function ($tx) use ($actor, $input, $taskId) {
+        $result = R19Store::commit($actor, 'r34:cancel:direct:'.$taskId, $input, function ($tx) use ($actor, $input, $taskId) {
             $task = self::generalManagerTask($actor, $taskId);
             abort_unless((int) $input['_version'] === $task->version, 409, 'تغيرت المهمة. حدّثها قبل الإلغاء.');
             abort_unless(self::cancellable($task->document()), 409, 'لا يمكن إلغاء المهمة في حالتها الحالية.');
-            abort_if(self::hasLiveChildren($taskId), 409, 'ألغِ المهام الفرعية أولاً قبل إلغاء المهمة الأم.');
-            self::archiveTask($actor, $task, 'general-manager', ['reason' => trim($input['reason']),
+            $scope = CancellationScope::inspect($actor, $task, true);
+            $scope->requireConfirmation($input);
+            return self::archiveGroup($actor, $task, $scope, 'general-manager', ['reason' => trim($input['reason']),
                 'requestedBy' => $actor->name, 'requestedById' => (string) $actor->id], $tx);
-            foreach (R19Store::prefixed(self::PREFIX) as $request) {
-                if ($request['taskId'] === $taskId && self::pending($request)) self::saveDecision($actor, $request, 'invalidated', $tx);
-            }
-            return ['taskId' => $taskId];
         });
-        return ['task' => RecordAccess::document($actor, 'tasks', self::generalManagerTask($actor, $taskId)->document())];
+        return ['task' => RecordAccess::document($actor, 'tasks', self::generalManagerTask($actor, $taskId)->document()),
+            'cancelledIds' => $result['cancelledIds'] ?? [$taskId]];
     }
 
     public static function restore(User $actor, array $input): array
@@ -452,12 +508,17 @@ final class Cancellation
 
             $priorStatus = $data['cancellation']['priorStatus'] ?? null;
             $priorState = $data['cancellation']['priorEmployeeState'] ?? $data['employeeState'] ?? 'new';
-            if (!in_array($priorStatus, ['new', 'in_progress', 'shared_container'], true)) {
+            // A group can include already delivered, unbilled subtasks. Do not reopen them as new work.
+            $groupChild = !empty($data['cancellation']['cascadeRootId'])
+                && $data['cancellation']['cascadeRootId'] !== $taskId;
+            if (!in_array($priorStatus, ['new', 'in_progress', 'shared_container'], true)
+                && !($groupChild && $priorStatus === 'completed')) {
                 $priorStatus = !empty($data['sharedDistributionRoot']) || !empty($data['sharedTeamContainer'])
                     ? 'shared_container' : 'in_progress';
             }
             $restoredState = match ($priorState) {
                 'new', 'received', 'paused' => $priorState,
+                'finished' => $groupChild ? 'finished' : 'paused',
                 default => 'paused',
             };
             $reason = trim($input['reason']);
