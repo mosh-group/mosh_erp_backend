@@ -1,7 +1,7 @@
 <?php
 namespace App\Support;
 
-use App\Models\{Task,User};
+use App\Models\{Task,User,WorkPresence};
 
 /**
  * R7: execution is timed by the server from employeeState transitions.
@@ -93,10 +93,13 @@ final class TaskExecutionClock
         return $starts;
     }
 
-    /** Called under the same business transaction lock for both kinds of start. */
-    private static function ensureAvailable(string $worker, string $taskId): void
+    /** Called under the business transaction lock for tasks, shares and direct work. */
+    public static function ensureAvailable(string $worker, ?string $taskId = null): void
     {
-        $other = Task::where('id', '!=', $taskId)->where('data->status', 'in_progress');
+        BusinessRules::need(!WorkPresence::where('employee_id', $worker)->where('data->directWork', true)->exists(),
+            'أنهِ المهمة الجانبية وسجّل تفاصيلها أولاً.');
+        $other = Task::where('data->status', 'in_progress');
+        if ($taskId !== null) $other->where('id', '!=', $taskId);
         $message = 'توجد مهمة أخرى قيد العمل لهذا الموظف؛ أوقفها مؤقتاً أولاً.';
         BusinessRules::need(!(clone $other)->where('employee_id', $worker)->where('data->employeeState', 'working')->exists(), $message);
         $teams = $other->where('data->socialFlow->stage', 'production')

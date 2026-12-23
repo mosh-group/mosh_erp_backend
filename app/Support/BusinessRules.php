@@ -38,9 +38,10 @@ class BusinessRules
             case 'admin-decisions': case 'admin-meetings':
                 if (!empty($d['time'])) Validator::make($d,['time'=>'date_format:H:i'])->validate(); break;
             case 'work-presence':
-                Validator::make($d,['mode'=>'required|in:active,break,off','noWork'=>'sometimes|boolean'])->validate();
+                Validator::make($d,['mode'=>'required|in:active,break,off','noWork'=>'sometimes|boolean','directWork'=>'sometimes|boolean'])->validate();
                 if ($d['mode']!=='active') $d['noWork']=false;
                 $now=now()->getTimestampMs();
+                DirectWork::apply($actor, $old, $d, $now);
                 foreach (['startedAt','breakAt','endedAt','noWorkAt'] as $key) $d[$key]=$old[$key]??0;
                 if (!empty($d['noWork'])&&empty($old['noWork'])) $d['noWorkAt']=$now;
                 if (($d['mode']??'')!==($old['mode']??'')) {
