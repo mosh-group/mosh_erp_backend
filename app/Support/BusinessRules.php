@@ -206,7 +206,7 @@ class BusinessRules
     {
         return R19HrAccess::activeEmployee($employee) && empty($employee->data['archivedAt']) && empty($employee->data['deletedAt'])
             && (($employee->data['department'] ?? '') === $department
-                || (DepartmentManagers::effective()[$department] ?? '') === (string) $employee->id);
+                || (DepartmentManagers::workEffective()[$department] ?? '') === (string) $employee->id);
     }
 
     private static function routeDepartmentTransfer(?array $old, array &$task): void
@@ -338,13 +338,13 @@ class BusinessRules
             || \App\Services\R34\CommandContext::permits('restore-task', (string) $d['id']);
         $reviewAuthorized = fn () => $executiveReview
             ? PurchaseExecutiveReview::canReview($a, $old)
-            : ($a->allows(RecordAccess::module('tasks', $old), 'approve') || $a->manages($old['department'] ?? ''));
+            : ($a->allowsWork(RecordAccess::module('tasks', $old), 'approve') || $a->managesWork($old['department'] ?? ''));
         if ($old&&$state!==$prior&&!$cancellationCommand
             && !\App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])
             && !\App\Services\R34\CommandContext::permits(SocialSubtaskFlow::COMMAND, (string) $d['id'])) {
             $reassigned=$selfSelection||($d['assigneeId']??'')!==($old['assigneeId']??'')||($d['department']??'')!==($old['department']??'');
             $restored=str_starts_with($old['status']??'','archived_')&&($d['status']??'')==='in_progress';
-            if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allows(RecordAccess::module('tasks',$old),'assign')
+            if ($state==='new'&&($reassigned||$restored)) abort_unless($a->allowsWork(RecordAccess::module('tasks',$old),'assign')
                 || \App\Services\R34\CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, (string) $d['id'])
                 || \App\Services\R34\CommandContext::permits(KeyAccountTaskFlow::COMMAND, (string) $d['id']),403);
             elseif ($prior==='submitted'&&$state==='paused'&&!empty($d['returnedForRevision'])) {abort_unless($reviewAuthorized(),403);self::need(($d['assigneeId']??'')===($old['assigneeId']??''),'أعد العمل إلى الموظف المكلف نفسه.');}
@@ -379,7 +379,7 @@ class BusinessRules
         if (($d['employeeState']??'')==='submitted') {
             self::need(!$running,'أوقف مؤقت العمل قبل التسليم.');
             $department = $old['department'] ?? '';
-            $managerId = (string)(DepartmentManagers::effective()[$d['department']] ?? '');
+            $managerId = (string)(DepartmentManagers::workEffective()[$d['department']] ?? '');
             $isChild = !empty($old['parentTaskId']);
             $justSubmitted = in_array($prior, ['working', 'paused'], true)
                 && ($old['status'] ?? '') === 'in_progress' && ($d['status'] ?? '') === 'in_progress'
@@ -394,7 +394,7 @@ class BusinessRules
                 && $managerId !== '' && $managerId === (string)$a->employee_id
                 && $managerId === (string)($old['assigneeId'] ?? '') && $managerId === (string)($d['assigneeId'] ?? '')
                 && ($old['parentTaskId'] ?? '') === ($d['parentTaskId'] ?? '')
-                && $a->manages($department)
+                && $a->managesWork($department)
                 && ($isChild || (empty($old['sharedDistributionRoot']) && empty($old['sharedTeamContainer'])
                     && !self::legacyAccountingPackage($old)));
             if ($managerFinishedOwnTask || $finishedOwnPublication) {

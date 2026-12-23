@@ -80,6 +80,9 @@ Route::prefix('api')->group(function () {
             Route::patch($kind.'/{id}',[AccountController::class,'update'])->defaults('accounts',$kind);
             Route::delete($kind.'/{id}',[AccountController::class,'destroy'])->defaults('accounts',$kind);
         }
+        Route::get('work-delegations', [\App\Http\Controllers\WorkDelegationController::class, 'index']);
+        Route::post('work-delegations', [\App\Http\Controllers\WorkDelegationController::class, 'change']);
+        Route::get('work-delegations/task-actions', [\App\Http\Controllers\WorkDelegationController::class, 'taskActions']);
         Route::put('hr/department-managers', [\App\Http\Controllers\DepartmentManagerController::class, 'update']);
         Route::put('hr/department-managers/backup', [\App\Http\Controllers\DepartmentManagerController::class, 'updateBackup']);
         Route::get('hr/account-status/{employeeId}', [\App\Http\Controllers\HrAccountStatusController::class, 'show'])->where('employeeId', '.+');

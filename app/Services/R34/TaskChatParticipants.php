@@ -38,7 +38,7 @@ final class TaskChatParticipants
                 $accounts[] = PurchaseExecutiveReview::recipient()?->id;
             } elseif (($data['status'] ?? '') === 'in_progress'
                 && ($waitingAssignment || ($data['employeeState'] ?? '') === 'submitted')) {
-                $employees[] = DepartmentManagers::effective()[$data['department'] ?? ''] ?? null;
+                $employees[] = DepartmentManagers::workEffective()[$data['department'] ?? ''] ?? null;
             }
 
             $validId = static fn ($id) => (is_string($id) || is_int($id)) && filled($id);

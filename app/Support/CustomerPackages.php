@@ -89,15 +89,18 @@ final class CustomerPackages
                 && $actor->allows($department, 'view') && $actor->allows($department, 'list')
                 && $actor->allows($department, 'details')));
 
+        $marketingTerm = DepartmentManagers::workCoverage()['manual'][SocialSubtaskFlow::MARKETING] ?? null;
+        $canDistribute = $marketingTerm && $marketingTerm['delegateUserId'] === (string) $actor->id;
+        $delegated = $marketingTerm && $marketingTerm['managerUserId'] === (string) $actor->id;
         $create = ($actor->active && !$actor->must_change && $actor->legacyTaskCreationGrant())
             || ($view && in_array($department, ['admin', 'sales'], true) && $actor->allows($department, 'create'));
         $pricing = $view && ($actor->root() || in_array($department, ['admin', 'sales', 'accounting'], true));
 
         return [
-            'view' => $view,
+            'view' => $view || $canDistribute,
             'create' => $create,
-            'link' => $view && ($actor->root() || (in_array($department, ['admin', 'marketing'], true)
-                && ($actor->legacyTaskCreationGrant() || $actor->allows($department, 'create')))),
+            'link' => $canDistribute || (!$delegated && $view && ($actor->root() || (in_array($department, ['admin', 'marketing'], true)
+                && ($actor->legacyTaskCreationGrant() || $actor->allows($department, 'create'))))),
             'pricing' => $pricing,
             'price' => $view && ($actor->root() || ($create && in_array($department, ['admin', 'sales'], true))),
             'bill' => $view && ($actor->root() || (in_array($department, ['admin', 'accounting'], true)

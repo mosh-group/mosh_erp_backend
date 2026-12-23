@@ -28,7 +28,7 @@ final class TaskIdReservations
             array_keys($user->data['moduleOverrides'] ?? []),
         ));
         foreach ($modules as $module) {
-            if ($module !== 'dashboard' && $user->allows($module, 'create')) return true;
+            if ($module !== 'dashboard' && $user->allowsWork($module, 'create')) return true;
         }
         return false;
     }

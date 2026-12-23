@@ -2,7 +2,8 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\{AuditEvent, Setting, Task, User};
+use App\Models\{AuditEvent, Task, User};
+use App\Support\DepartmentManagers;
 use Illuminate\Http\Request;
 
 final class MarketingTaskTrackingController extends Controller
@@ -12,11 +13,11 @@ final class MarketingTaskTrackingController extends Controller
         $user = $request->user();
         $employeeId = (string)$user->employee_id;
         $marketing = 'التسويق';
-        $managerId = (string)(Setting::valueOf('department-managers')[$marketing] ?? '');
-        $isManager = $employeeId !== '' && $employeeId === $managerId && $user->manages($marketing);
+        $managerId = (string)(DepartmentManagers::workEffective()[$marketing] ?? '');
+        $isManager = $employeeId !== '' && $employeeId === $managerId && $user->managesWork($marketing);
         $isEmployee = User::departmentApp((string)$user->department) === 'marketing';
         abort_unless($user->active && $employeeId !== '' && ($isEmployee || $isManager)
-            && $user->allows('marketing', 'view'), 403);
+            && $user->allowsWork('marketing', 'view'), 403);
 
         $followUp = $request->boolean('followUp');
         if ($followUp) abort_unless($isManager, 403);

@@ -43,14 +43,17 @@ class CommunicationController extends Controller
   $checkAssignment=SocialSubtaskFlow::canReceiveSocialTasks($user)
    && (!$user->allows('marketing','view') || !$user->allows('marketing','details'));
   $tasks=$user->employee_id ? Setting::readOnlySnapshot(function () use ($user,$checkAssignment) {
-   $manager=in_array((string)$user->employee_id,DepartmentManagers::effective(),true);
+   $coverage=DepartmentManagers::workCoverage();
+   $manager=in_array((string)$user->employee_id,$coverage['effective'],true);
+   $delegated=in_array((string)$user->id,array_column($coverage['manual'],'managerUserId'),true);
    return TaskReadQuery::assignedInbox(Task::query(),$user)
    ->where('status','in_progress')->whereNull('data->deletedAt')
-   ->select(['id','department','employee_id','version'])->when($manager||$checkAssignment,fn($q)=>$q->addSelect('data'))->get()
-   ->reject(fn($task)=>$manager && ManagerTaskDistribution::pending($user,$task->document()))
+   ->select(['id','department','employee_id','version'])->when($manager||$delegated||$checkAssignment,fn($q)=>$q->addSelect('data'))->get()
+   ->reject(fn($task)=>($manager && ManagerTaskDistribution::pending($user,$task->document()))
+       || ($delegated && ManagerTaskDistribution::awaitingDelegate($task->document())))
    ->filter(fn($t)=>$checkAssignment && $t->department===SocialSubtaskFlow::MARKETING
        ? RecordAccess::readable($user,'tasks',$t->document(),'details')
-       : $user->allows(User::departmentApp((string)$t->department),'details'))
+       : $user->allowsWork(User::departmentApp((string)$t->department),'details'))
    ->map(fn($t)=>['id'=>(string)$t->id,'version'=>(int)$t->version])->values();
   }) : [];
   $latestIncoming = [];

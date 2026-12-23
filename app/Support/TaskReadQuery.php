@@ -18,9 +18,33 @@ final class TaskReadQuery
         return new self(in_array((new Task)->getConnection()->getDriverName(), ['mysql', 'mariadb'], true));
     }
 
+    /** Refine a personal-owner predicate before adding any shared assignments.
+     * Keep manager-only queues visible to the current manager after handover and
+     * drop them from a previous manager's inbox even without a task mutation. */
+    private static function routeManagerQueues(Builder|QueryBuilder $owners, User $user): void
+    {
+        $managerMap = DepartmentManagers::workEffective();
+        if (!$managerMap) return;
+        $managed = array_keys($managerMap, (string) $user->employee_id, true);
+        $others = array_diff(array_keys($managerMap), $managed);
+        $column = \Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn());
+        $queue = static fn ($query, $departments) => $query
+            ->whereNotNull('status')->where('status', 'in_progress')
+            ->whereNotNull('employee_id')->whereNotNull($column)->whereIn($column, $departments)
+            ->whereNull('data->deletedAt')->whereNull('data->archivedAt')
+            ->where(fn ($slot) => $slot
+                ->where(fn ($social) => $social->whereNotNull('data->socialFlow->stage')
+                    ->whereIn('data->socialFlow->stage', ManagerTaskDistribution::REVIEW_STAGES))
+                ->orWhere(fn ($final) => $final->whereNotNull('data->followUp->stage')
+                    ->where('data->followUp->stage', 'final')));
+        if ($others) $owners->whereNot(fn ($other) => $queue($other, $others));
+        if ($managed) $owners->orWhere(fn ($mine) => $queue($mine, $managed));
+    }
+
     // Key Accounts share the queue until claim. Production staff leave it individually.
     private static function includeSocialQueue(Builder|QueryBuilder $owners, User $user, string $action = 'list'): void
     {
+        self::routeManagerQueues($owners, $user);
         if ($user->active && !$user->must_change && $user->employee) {
             $departments = array_filter(SocialSubtaskFlow::productionDepartments($user), fn ($department) =>
                 BusinessRules::taskEmployeeEligible($user->employee, $department)
@@ -142,7 +166,7 @@ final class TaskReadQuery
                 $query->whereRaw('1 = 0');
                 return;
             }
-            $acting = DepartmentManagers::actingDepartments($user);
+            $acting = DepartmentManagers::workActingDepartments($user);
             $query->where(function (Builder $candidates) use ($acting, $department, $owner, $employee, $user) {
                 $candidates->whereRaw("$owner = ?", [$employee]);
                 self::includeSocialQueue($candidates, $user);
@@ -153,15 +177,17 @@ final class TaskReadQuery
 
         if ($scope === 'department') {
             $managed = array_keys(array_filter(
-                DepartmentManagers::effective(),
+                DepartmentManagers::workEffective(),
                 fn($id) => $employee !== '' && (string)$id === $employee
             ));
             $departments = array_unique(array_merge([(string)$user->department], $managed));
             if (in_array('', $departments, true)) $departments[] = null;
             $query->where(function (Builder $candidates) use ($department, $departments, $owner, $employee, $user) {
                 $this->whereDepartments($candidates, $department, $departments);
-                if ($employee !== '') $candidates->orWhereRaw("$owner = ?", [$employee]);
-                self::includeSocialQueue($candidates, $user);
+                if ($employee !== '') $candidates->orWhere(function (Builder $extra) use ($owner, $employee, $user) {
+                    $extra->whereRaw("$owner = ?", [$employee]);
+                    self::includeSocialQueue($extra, $user);
+                });
             });
         }
 
@@ -356,7 +382,7 @@ final class TaskReadQuery
     {
         $employee = (string) $user->employee_id;
         if (!$user->active || $user->must_change || $employee === '' || !$user->employee) return [];
-        $managed = array_filter(array_keys(DepartmentManagers::effective(), $employee, true),
+        $managed = array_filter(array_keys(DepartmentManagers::workEffective(), $employee, true),
             fn (string $department) => ManagerTaskDistribution::canDistribute($user, $department));
         $rows = $this->undeleted()->where('status', 'in_progress')
             ->whereIn('data->followUp->stage', ['review', 'final'])

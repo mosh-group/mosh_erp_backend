@@ -1,14 +1,15 @@
 <?php
 namespace App\Http\Controllers;
 
-use App\Support\R19Notifications;
+use App\Support\{R19Notifications, WorkDelegations};
 use Illuminate\Http\Request;
 
 final class R19NotificationController extends Controller
 {
     public function index(Request $request)
     {
-        return \App\Models\Setting::readOnlySnapshot(fn () => $this->ok(R19Notifications::inbox($request->user())))
+        return \App\Models\Setting::readOnlySnapshot(fn () => $this->ok(R19Notifications::inbox($request->user())
+            + ['workDelegationStamp'=>WorkDelegations::stamp($request->user())]))
             ->header('Cache-Control', 'private, no-store');
     }
 

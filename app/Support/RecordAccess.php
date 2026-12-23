@@ -10,7 +10,8 @@ class RecordAccess
     }
     public static function taskOwn(User $u,array $d): bool {
         $assigned=array_key_exists('assigneeId',$d)?$d['assigneeId']:($d['employeeId']??'');
-        return (string)($u->employee_id??'')!=='' && (string)$assigned===(string)$u->employee_id;
+        return (string)($u->employee_id??'')!=='' && (string)$assigned===(string)$u->employee_id
+            && !ManagerTaskDistribution::awaitingDelegate($d);
     }
     public static function module(string $resource, array $d=[]): string {
         if ($resource==='tasks') return User::departmentApp($d['department']??'tasks');
@@ -86,19 +87,24 @@ class RecordAccess
         if (!$u->active) return 'none';
         if ($u->root()) return 'all';
         $module = User::departmentApp($department ?? 'tasks');
+        $manual = DepartmentManagers::workCoverage()['manual'][$department ?? ''] ?? null;
+        if ($manual) {
+            if ($manual['managerUserId'] === (string) $u->id) return 'mine';
+            if ($manual['delegateUserId'] === (string) $u->id && in_array($action, ['list','details'], true)) return 'all';
+        }
         foreach (['view',$action] as $permission) {
             if (data_get($u->data,'moduleOverrides.'.$module.'.'.$permission)===false) return 'none';
         }
-        if (in_array($department, DepartmentManagers::actingDepartments($u), true)) return $u->allows($module,$action) ? 'all' : 'mine';
+        if (in_array($department, DepartmentManagers::workActingDepartments($u), true)) return $u->allows($module,$action) ? 'all' : 'mine';
         $scope = $u->taskScope();
         if ($scope === 'mine') return 'mine';
         // Legacy account grants can widen an employee's configured scope. Only
         // the effective manager of this specific department may use that wider view.
         if (($u->role_id === 'role_employee' || ($u->role?->data['scope'] ?? '') === 'department_limited')
-            && !$u->manages($department ?? '')) return 'mine';
+            && !$u->managesWork($department ?? '')) return 'mine';
         if ($scope === 'department') {
             $department ??= '';
-            return ($department === $u->department || $u->manages($department)) && $u->allows($module,$action) ? 'all' : 'mine';
+            return ($department === $u->department || $u->managesWork($department)) && $u->allows($module,$action) ? 'all' : 'mine';
         }
         return $u->allows($module,$action) || $u->globalPermission('viewAllTasks') ? 'all' : 'mine';
     }
@@ -110,7 +116,7 @@ class RecordAccess
         $origin = $task['followUpFromDepartment'] ?? '';
         return ($task['department'] ?? '') === 'المهمات' && ($task['status'] ?? '') === 'in_progress'
             && ($task['employeeState'] ?? '') === 'finished' && ($task['assigneeId'] ?? null) === ''
-            && is_string($origin) && $origin !== '' && $user->taskScope() === 'all' && $user->manages($origin)
+            && is_string($origin) && $origin !== '' && $user->taskScope() === 'all' && $user->managesWork($origin)
             && $user->allows('tasks', 'view') && $user->allows('tasks', 'list') && $user->allows('tasks', $action)
             && $user->allows('tasks', 'edit') && $user->allows('tasks', 'assign');
     }
@@ -141,7 +147,7 @@ class RecordAccess
 
     public static function canChangeTaskState(User $user, array $task): bool
     {
-        return $user->allows(self::module('tasks', $task), 'status') || self::usesAssignedExecution($user, $task);
+        return $user->allowsWork(self::module('tasks', $task), 'status') || self::usesAssignedExecution($user, $task);
     }
 
     public static function canExecuteTaskFromDetails(User $user, array $task): bool
@@ -253,7 +259,13 @@ class RecordAccess
                 }
             }
             if ($stage = SocialSubtaskFlow::legacyStage($u, $document)) $document['legacySocialStage'] = $stage;
-            if (!PurchaseExecutiveReview::isPending($document)) continue;
+            if (!PurchaseExecutiveReview::isPending($document)) {
+                if (($document['employeeState'] ?? '') === 'submitted' && ($document['status'] ?? '') === 'in_progress') {
+                    $manager = DepartmentManagers::workEffective()[$document['department'] ?? ''] ?? '';
+                    if ($manager !== '') $document['reviewManager'] = ManagerTaskDistribution::managerName($manager);
+                }
+                continue;
+            }
             $executive ??= PurchaseExecutiveReview::name();
             $document['purchaseExecutiveReview'] = true;
             $document['reviewExecutive'] = $document['reviewManager'] = $executive;
@@ -289,7 +301,7 @@ class RecordAccess
                 $parents[$index] = (string)$task['parentTaskId'];
             }
         }
-        if (!$parents || (!$u->manages('التسويق') && !$u->allows('marketing','assign'))) return $documents;
+        if (!$parents || (!$u->managesWork('التسويق') && !$u->allowsWork('marketing','assign'))) return $documents;
         $participating = Task::whereIn('parent_id', array_values(array_unique($parents)))
             ->where('data->sharedNodeType','department')
             ->get(['parent_id','department','data'])
@@ -369,9 +381,9 @@ class RecordAccess
                 if (SocialSubtaskFlow::starts($u, $d)) return;
                 // Records and BusinessRules validate the actual parent, package or approved order.
                 // A destination department's create permission alone cannot start a standalone task.
-                $linked = !empty($d['parentTaskId']) || !empty($d['customerPackageId']) || filled($d['salesOrderId'] ?? null);
-                abort_unless($linked
-                    ? $u->legacyTaskCreationGrant() || $u->allows($module, 'create')
+                $linkedWork = !empty($d['parentTaskId']) || !empty($d['customerPackageId']);
+                abort_unless($linkedWork || filled($d['salesOrderId'] ?? null)
+                    ? $u->legacyTaskCreationGrant() || ($linkedWork ? $u->allowsWork($module, 'create') : $u->allows($module, 'create'))
                     : $u->canCreateGeneralTask(), 403, 'لا تملك صلاحية إنشاء هذه المهمة.');
                 return;
             }
@@ -396,14 +408,14 @@ class RecordAccess
             if ($chatCommand && SocialSubtaskFlow::productionMember($u, $old ?? [])
                 && !array_diff($changed, ['workChat', 'attachments'])) return;
             if (self::taskOwn($u,$d) && !array_diff($changed,$worker)) {
-                if (array_intersect($changed,['employeeState','status','workTiming','returnedForRevision'])) abort_unless($u->allows($module,'status'),403);
+                if (array_intersect($changed,['employeeState','status','workTiming','returnedForRevision'])) abort_unless($u->allowsWork($module,'status'),403);
                 if (in_array('attachments',$changed,true)) {
-                    abort_unless($chatCommand || $u->allows($module, 'attachments'), 403);
+                    abort_unless($chatCommand || $u->allowsWork($module, 'attachments'), 403);
                 }
                 abort_if(in_array($new['status']??'',['awaiting_invoice','invoiced','no_invoice','cancelled'],true),403); return;
             }
-            abort_unless($u->allows($module,'edit')||$u->manages($d['department']??''),403);
-            if (array_intersect($changed,['department','assignee','assigneeId','assignmentMode','sharedDistributionRoot'])) abort_unless($u->allows($module,'assign')||$u->manages($d['department']),403);
+            abort_unless($u->allowsWork($module,'edit')||$u->managesWork($d['department']??''),403);
+            if (array_intersect($changed,['department','assignee','assigneeId','assignmentMode','sharedDistributionRoot'])) abort_unless($u->allowsWork($module,'assign')||$u->managesWork($d['department']),403);
             return;
         }
         if (in_array($resource,['hr-requests','hr-approvals'],true)) {

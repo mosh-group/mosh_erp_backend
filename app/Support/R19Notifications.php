@@ -15,6 +15,7 @@ final class R19Notifications
     private const ROUTINE_TASK_NOTICE_SOURCE = 'task-transaction-v1';
     private const PACKAGE_DISTRIBUTION = 'customer-package-distribution';
     public const CLIENT_APPROVAL_REMINDER = 'key-account-client-approval';
+    private const WORK_ENDING = 'work-delegation-ending';
 
     public static function publishCircular(User $actor, array $input): array
     {
@@ -348,7 +349,7 @@ final class R19Notifications
 
     private static function canSeeTask(User $user, array $document): bool
     {
-        return empty($document['deletedAt']) && (RecordAccess::own($user, $document)
+        return empty($document['deletedAt']) && (RecordAccess::taskOwn($user, $document)
             || (isset($document['socialFlow']) && SocialSubtaskFlow::inQueue($user, $document)))
             && RecordAccess::readable($user, 'tasks', $document, 'details');
     }
@@ -361,15 +362,15 @@ final class R19Notifications
         return empty($task['deletedAt']) && ($task['status'] ?? '') === 'in_progress'
             && ($task['employeeState'] ?? '') === 'submitted'
             && in_array($task['department'] ?? '', $managed, true)
-            && $user->allows($module, 'view') && $user->allows($module, 'approve')
+            && $user->allowsWork($module, 'view') && $user->allowsWork($module, 'approve')
             && RecordAccess::readable($user, 'tasks', $task, 'details');
     }
 
     private static function managedDepartments(User $user): array
     {
         if (!$user->active || !$user->employee_id) return [];
-        return array_keys(array_filter(DepartmentManagers::effective(),
-            fn ($id, $department) => $id === (string)$user->employee_id && $user->manages($department), ARRAY_FILTER_USE_BOTH));
+        return array_keys(array_filter(DepartmentManagers::workEffective(),
+            fn ($id, $department) => $id === (string)$user->employee_id && $user->managesWork($department), ARRAY_FILTER_USE_BOTH));
     }
 
     private static function canDistributePackages(User $user, ?array $managed = null): bool
@@ -421,7 +422,7 @@ final class R19Notifications
     // normal notification polling loop sees both arrivals and departures.
     private static function syncDistribution(string $id, ?string $from, ?string $to, ?array $task): void
     {
-        $managers = DepartmentManagers::effective();
+        $managers = DepartmentManagers::workEffective();
         $ids = array_filter([$managers[$from] ?? null, $managers[$to] ?? null]);
         if (!$ids) return;
         foreach (User::whereIn('employee_id', $ids)->where('active', true)->get() as $user) {
@@ -430,7 +431,7 @@ final class R19Notifications
             $items = array_filter($box['items'], fn ($notice) =>
                 ($notice['taskEvent'] ?? '') !== 'distribution' || ($notice['taskId'] ?? '') !== $id);
             if ($to && ($managers[$to] ?? null) === (string) $user->employee_id
-                && Setting::readOnlySnapshot(fn () => $user->manages($to) && self::distributionDepartments($user, [$to]))) {
+                && Setting::readOnlySnapshot(fn () => $user->managesWork($to) && self::distributionDepartments($user, [$to]))) {
                 $notice = self::distributionNotice($user, $task);
                 $items[$notice['id']] = $notice;
             }
@@ -485,6 +486,20 @@ final class R19Notifications
     {
         $result = [];
         $recipient = self::owner($user);
+        foreach (DepartmentManagers::workCoverage()['manual'] as $department => $grant) {
+            if (!in_array((string)$user->id, [$grant['delegateUserId'], $grant['managerUserId']], true)) continue;
+            $at = \Illuminate\Support\Carbon::parse($grant['endsAt'])->subMinutes(15);
+            if (now()->lt($at)) continue;
+            $id = self::id(self::WORK_ENDING.':'.$grant['id'].':'.$user->id);
+            $result[$id] = [
+                'id'=>$id, 'type'=>self::WORK_ENDING, 'sourceId'=>$grant['id'],
+                'title'=>'اقترب انتهاء تفويض إدارة العمل في قسم '.$department,
+                'body'=>'ينتهي تفويض '.$grant['delegateName'].' وتعود إدارة العمل إلى '.$grant['managerName']
+                    .' الساعة '.$at->copy()->addMinutes(15)->setTimezone('Asia/Damascus')->format('H:i').'.',
+                'source'=>'تفويض إدارة العمل', 'taskId'=>'', 'recipientIds'=>[$recipient],
+                'urgent'=>false, 'details'=>'', 'createdAt'=>$at->toIso8601String(),
+            ];
+        }
         // A date-only deadline lasts through the selected day. Midnight at
         // its start is 24 hours before the next midnight in Damascus.
         $remindAt = now('Asia/Damascus')->startOfDay();
@@ -512,6 +527,20 @@ final class R19Notifications
             $base = ['type' => 'task', 'taskId' => (string) $task->id, 'recipientIds' => [$recipient],
                 'source' => (string) ($d['department'] ?? 'مدير القسم'), 'sourceId' => '',
                 'details' => '', 'urgent' => $urgent];
+            // Role handoffs can occur without a task edit or a new transaction notice.
+            // Reuse the normal assignment key so polling cannot duplicate the alert.
+            if ((string) $task->employee_id !== $recipient && ($d['assigneeId'] ?? '') === $recipient
+                && self::canSeeRoutineTask($user, $d)) {
+                $id = self::id('task:'.$task->id.':'.$user->id.':assignment:'.(int) $task->version);
+                [$prefix, $message] = self::followUpHandoff($d) ?? self::productionHandoff(null, $d)
+                    ?? (($d['socialFlow']['stage'] ?? '') === 'distribution'
+                        ? ['مهمة بانتظار التوزيع: ', 'اختر موظفاً أو أكثر من قسم التسويق لاستلام المهمة.']
+                        : ['مهمة بانتظار اعتماد النشر: ', 'راجع المهمة واختر مسؤول النشر عند الاعتماد.']);
+                $result[$id] = $base + ['id'=>$id, 'taskEvent'=>'assignment',
+                    'eventSource'=>self::ROUTINE_TASK_NOTICE_SOURCE, 'title'=>$prefix.$title, 'body'=>$message,
+                    'createdAt'=>self::iso($d['updatedAt'] ?? null, $task->created_at)];
+                continue;
+            }
             // R21 attention policy: routine task assignment belongs in the task inbox, not
             // the alert center. An alert is created only for a real attention event:
             // urgency (at creation or when enabled later) or a revision return below.
@@ -569,13 +598,16 @@ final class R19Notifications
             // Reconcile existing work and changes in manager/leave coverage even
             // when no task write has occurred since the last inbox refresh.
             $boards = self::distributionDepartments($user, $managed);
-            $unassigned = Task::whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $managed)->whereNull('employee_id')
+            $former = array_column(array_intersect_key(DepartmentManagers::workCoverage()['manual'], array_flip($boards)), 'managerId');
+            $unassigned = Task::whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $managed)
+                ->where(fn ($slots) => $slots->whereNull('employee_id')->orWhereIn('employee_id', $former))
                 ->whereIn('status', ['new', 'in_progress'])
                 ->where(fn ($query) => $query->where('data->dueDate', $dueToday)
                     ->orWhere(fn ($queue) => $queue->where('status', 'in_progress')->whereIn(\Illuminate\Support\Facades\DB::raw(SocialDepartments::taskColumn()), $boards)));
             foreach ($unassigned->get() as $task) {
                 $d = $task->document();
-                if (in_array(self::waitingDepartment($d), $boards, true)) {
+                $slot = ManagerTaskDistribution::pending($user, $d) ? $d['department'] : self::waitingDepartment($d);
+                if (in_array($slot, $boards, true)) {
                     $existing = $waiting[$task->id] ?? null;
                     $d['updatedAt'] ??= $d['createdAt'] ?? $task->updated_at;
                     $notice = self::distributionNotice($user, $d, ($existing['source'] ?? '') === $d['department'] ? $existing : null);
@@ -695,6 +727,13 @@ final class R19Notifications
     private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null, ?bool $packageManager = null): bool
     {
         if (!$user->active) return false;
+        if (($notice['type'] ?? '') === self::WORK_ENDING) {
+            foreach (DepartmentManagers::workCoverage()['manual'] as $grant) {
+                if ($grant['id'] === $notice['sourceId']
+                    && in_array((string)$user->id, [$grant['delegateUserId'], $grant['managerUserId']], true)) return true;
+            }
+            return false;
+        }
         if (($notice['type'] ?? '') === self::PACKAGE_DISTRIBUTION) {
             return self::addressed($user, $notice) && ($packageManager ?? self::canDistributePackages($user));
         }
@@ -781,7 +820,7 @@ final class R19Notifications
                 && ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE) {
                 $urgentHandoffs[$notice['taskId']] = TaskExecutionClock::epoch($notice['createdAt']);
             }
-            if (($notice['type'] ?? '') === self::PACKAGE_DISTRIBUTION) {
+            if (in_array($notice['type'] ?? '', [self::PACKAGE_DISTRIBUTION, self::WORK_ENDING], true)) {
                 unset($items[$id]);
                 continue;
             }

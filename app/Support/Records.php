@@ -64,7 +64,7 @@ class Records
             } else {
                 unset($input['pricingStatus']);
             }
-            unset($input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing'],
+            unset($input['_workDelegated'], $input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing'],
                 $input['executionRoster'], $input['followUpEmployees'], $input['transferEmployees']);
             if (is_array($input['history'] ?? null)) {
                 foreach (array_slice($input['history'], count($old['history'] ?? [])) as $event) {
@@ -130,6 +130,7 @@ class Records
             foreach (array_slice($new['history'],count($history)) as $entry) { if (!is_array($entry)) continue; $entry['by']=$actor->name; $entry['time']=$now; $history[]=$entry; }
             $new['history']=$history;
         }
+        if ($resource === 'tasks') DelegatedTaskLog::observe($actor, $old, $new, $tx);
         $row??=new $class(['id'=>(string)$id,'version'=>0]);
         $attrs=['data'=>$new,'version'=>$row->version+1,'department'=>$new['department']??$new['sourceDepartment']??null,
             'status'=>is_string($new['status']??null)?$new['status']:null];
