@@ -65,7 +65,7 @@ class Records
             } else {
                 unset($input['pricingStatus']);
             }
-            unset($input['_workDelegated'], $input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing'],
+            unset($input['handoffAvailable'], $input['_workDelegated'], $input['followUpActions'], $input['followUpDestinations'], $input['adminTransferDestinations'], $input['canApproveForPublishing'],
                 $input['executionRoster'], $input['followUpEmployees'], $input['transferEmployees']);
             if (is_array($input['history'] ?? null)) {
                 foreach (array_slice($input['history'], count($old['history'] ?? [])) as $event) {

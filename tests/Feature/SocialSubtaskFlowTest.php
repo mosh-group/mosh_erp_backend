@@ -217,6 +217,59 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
     }
 
+    public function test_package_publishing_queue_assigns_without_approval(): void
+    {
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data'=>['customerPackageId'=>(string)Str::ulid(),'packageItemType'=>'reel']+$parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $send = fn ($employee='') => $this->postJson('/api/r34/tasks/'.self::ID.'/handoff', [
+            'department'=>'النشر','employeeId'=>$employee,'version'=>$this->task()->version,'requestId'=>(string)Str::uuid()]);
+        $send()->assertOk();
+        $this->assertStage('production_assignment',self::PUBLISHING,'E-MARKETING');
+        $this->signIn('MARKETING');
+        $send('E-DESIGNER')->assertUnprocessable();
+        $send('E-SHARIF')->assertOk();
+        $this->assertStage('publishing',self::PUBLISHING,'E-SHARIF');
+        $this->assertSame('E-KEY',$this->task()->data['socialFlow']['keyAccountId']);
+    }
+
+    public function test_flexible_handoff_package_round_trip_and_publication(): void
+    {
+        $package = (string) Str::ulid();
+        $key = '_mosh_private_customer_package_'.$package;
+        Setting::create(['id' => $key, 'version' => 1, 'value' => [
+            'id' => $package, 'customerId' => 'CLIENT', 'name' => 'Page', 'number' => 'PKG-01',
+            'budget' => '200.00', 'currency' => 'EUR', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'createdAt' => now()->toIso8601String(),
+        ]]);
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data' => ['customerPackageId' => $package, 'packageItemType' => 'reel'] + $parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $send = fn ($dept,$employee='') => $this->postJson('/api/r34/tasks/'.self::ID.'/handoff', [
+            'department'=>$dept,'employeeId'=>$employee,'note'=>'ملاحظة','version'=>$this->task()->version,'requestId'=>(string)Str::uuid()]);
+        $send('التصميم','E-DESIGNER')->assertOk();
+        $this->signIn('DESIGNER');
+        $send('التصوير')->assertOk();
+        $this->signIn('PHOTO');
+        $this->command('assign',['employeeId'=>'E-PHOTOGRAPHER'])->assertOk();
+        $this->signIn('PHOTOGRAPHER');
+        $this->assertSame('E-DESIGNER',$this->task()->data['socialFlow']['handoffFrom']['id']);
+        $send('التصميم','E-DESIGNER')->assertOk();
+        $this->signIn('DESIGNER');
+        $send('النشر','E-FIRAS')->assertOk();
+        $this->assertArrayNotHasKey('approvedBy',$this->task()->data['socialFlow']);
+        $this->signIn('FIRAS');
+        $this->detail()->assertOk()->assertJsonPath('data.currency', 'EUR');
+        $this->command('publish', ['spentAmount' => '199.99'])->assertOk();
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.packageBudget.remainingAmount', '0.01');
+        $this->command('complete')->assertOk();
+        $this->assertSame('199.99', Setting::findOrFail($key)->value['spentAmount']);
+        $this->assertSame('in_progress', $parent->fresh()->status);
+    }
+
     public function test_published_subtask_uses_the_package_from_its_parent_and_only_charges_once(): void
     {
         $package = (string) Str::ulid();
@@ -650,6 +703,39 @@ final class SocialSubtaskFlowTest extends TestCase
             $this->assertInbox(true);
             $this->completeProduction($department, $manager);
         }
+    }
+
+    public function test_package_requester_can_transfer_and_accept_without_production_manager_but_not_publish(): void
+    {
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data' => ['customerPackageId' => (string) Str::ulid(), 'packageItemType' => 'reel'] + $parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assignWorker('التصميم', 'WALID', 'DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.packageTask', true)
+            ->assertJsonPath('data.actions', ['accept','revise','route']);
+        $this->command('route', ['department' => 'النشر'])->assertUnprocessable();
+        $this->command('route', ['department' => 'التصوير', 'note' => 'صور المنتج'])->assertOk();
+        $this->assignWorker('التصوير', 'PHOTO', 'PHOTOGRAPHER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertOk();
+        $this->signIn('DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->command('accept')->assertOk();
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
+        $this->command('revise', ['note' => 'تعديل اللون'])->assertOk();
+        $this->signIn('DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->command('accept')->assertOk();
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->assertStage('approval', self::MARKETING, 'E-MARKETING');
     }
 
     public function test_requester_can_reach_the_first_designer_after_photography_and_editing_on_the_same_task(): void

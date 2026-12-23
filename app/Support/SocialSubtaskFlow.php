@@ -112,13 +112,14 @@ final class SocialSubtaskFlow
         return $task;
     }
 
-    /** Publishing actions require manager approval and the current publishing assignee. */
+    /** The assigned publisher needs approval or a server-verified package handoff. */
     private static function canReportPublication(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
         return ($flow['stage'] ?? '') === 'publishing'
             && ($task['department'] ?? '') === self::PUBLISHING
-            && !empty($flow['approvedBy']) && !empty($flow['approvedAt'])
+            && ((!empty($flow['approvedBy']) && !empty($flow['approvedAt']))
+                || (!empty($flow['packageSentBy']) && CustomerPackages::includesTask($task)))
             && ($flow['publisherId'] ?? '') === (string) $actor->employee_id
             && ($task['assigneeId'] ?? '') === (string) $actor->employee_id
             && PersonalTask::canPublish($actor);
@@ -220,7 +221,7 @@ final class SocialSubtaskFlow
         return !array_filter($former);
     }
 
-    private static function publishers(): array
+    public static function publishers(): array
     {
         $users = User::with(['employee', 'role'])->whereKey(array_keys(config('mosh.personal_publishing_accounts', [])))->get();
         $members = [];
@@ -280,7 +281,7 @@ final class SocialSubtaskFlow
     }
 
     /** Resolve the current HR manager again at each handoff. */
-    private static function productionManagers(?string $target = null, ?string $from = null): array
+    public static function productionManagers(?string $target = null, ?string $from = null): array
     {
         return Setting::readOnlySnapshot(function () use ($target, $from) {
             $departments = self::routingDepartments($from);
@@ -529,7 +530,7 @@ final class SocialSubtaskFlow
     /** Applies only before distribution, including older unassigned production queues. */
     private static function assignmentActions(User $actor, array $task): array
     {
-        if (!self::manager($actor, $task['department'])) return [];
+        if (!self::manager($actor, $task['department']) || !empty($task['socialFlow']['publishingQueue'])) return [];
         $flow = $task['socialFlow'];
         $marketing = $flow['stage'] === 'distribution';
         $actions = [$marketing ? 'distribute' : 'assign'];
@@ -570,14 +571,14 @@ final class SocialSubtaskFlow
     private static function transferEmployees(User $actor, array $task, array $managers): array
     {
         $flow = $task['socialFlow'];
-        if ($flow['stage'] !== 'key_account' || ($flow['keyAccountIds'] ?? []) !== [(string) $actor->employee_id]
+        if (!in_array($flow['stage'], ['key_account', 'requester_review'], true) || ($flow['keyAccountIds'] ?? []) !== [(string) $actor->employee_id]
             || ($task['keyAccountFlow']['status'] ?? '') === 'approved'
             || !self::marketingAssignment($actor, $task)) return [];
         return array_values(array_filter(TaskExecutionRoster::employees($task),
             fn ($person) => isset($managers[$person['department']])));
     }
 
-    private static function actions(User $actor, array $task): array
+    public static function actions(User $actor, array $task): array
     {
         abort_unless($actor->active && !$actor->must_change && !empty($task['socialFlow'])
             && RecordAccess::readable($actor, 'tasks', $task, 'details'), 404);
@@ -594,7 +595,8 @@ final class SocialSubtaskFlow
                 ? ['send_requester', !empty($task['socialFlow']['directProduction']) ? 'assign' : 'revise'] : [],
             'requester_review' => $assigned && $task['department'] === self::MARKETING
                 && ($task['socialFlow']['keyAccountId'] ?? '') === (string) $actor->employee_id
-                && self::canReceiveSocialTasks($actor) ? ['accept', 'revise'] : [],
+                && self::canReceiveSocialTasks($actor)
+                ? (CustomerPackages::includesTask($task) ? ['accept', 'revise', 'route'] : ['accept', 'revise']) : [],
             'production_approval' => self::manager($actor, $task['department']) ? ['finalize', 'revise'] : [],
             'approval' => self::manager($actor, self::MARKETING) ? ['return', 'approve']
                 : (self::inQueue($actor, $task) ? ['route'] : []),
@@ -642,6 +644,7 @@ final class SocialSubtaskFlow
         $actions = self::actions($actor, $task);
         $data = ['id' => (string) $task['id'], 'version' => $task['_version'], 'actions' => $actions]
             + $task['socialFlow'];
+        $data['packageTask'] = CustomerPackages::includesTask($task);
         if (array_intersect(['return', 'distribute'], $actions)) $data = array_replace($data, self::marketingDirectory());
         if (in_array('approve', $actions, true)) $data['publishers'] = self::publishers();
         if (in_array('publish_transfer', $actions, true)) {
@@ -881,6 +884,13 @@ final class SocialSubtaskFlow
                 }
                 break;
             case 'accept':
+                if (CustomerPackages::includesTask($task)) {
+                    $id = self::requesterId($flow);
+                    $text = 'اعتمد موظف التسويق عمل قسم '.$flow['productionDepartment'].' ضمن الباقة';
+                    $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id],
+                        'deliveredProduction' => self::delivery($flow)];
+                    break;
+                }
                 $department = $flow['productionDepartment'];
                 $id = self::productionManagerId($department);
                 $flow['stage'] = 'production_approval';
@@ -986,7 +996,8 @@ final class SocialSubtaskFlow
                 ];
         }
         // A queue redirect or another question must not turn unfinished work into a publication approval.
-        if (!empty($task['socialFlow']['needsExecution']) && $command !== 'finalize') $flow['needsExecution'] = true;
+        if (!empty($task['socialFlow']['needsExecution']) && $command !== 'finalize'
+            && !($command === 'accept' && isset($flow['deliveredProduction']))) $flow['needsExecution'] = true;
         $name = '';
         if ($id !== '') {
             $employee = Employee::find($id);
@@ -1003,6 +1014,21 @@ final class SocialSubtaskFlow
             $text = 'سُحب طلب المراجعة السابق و'.$text;
         }
         $history = $text.' — '.($recipients ?? ($name ?: 'مدير القسم')).($note !== '' ? "\n".$note : '');
+        if ($command === 'route' || $command === 'reroute') {
+            $flow['handoffFrom'] = ['id'=>(string) $actor->employee_id,'name'=>$actor->name,'department'=>$task['department']];
+        } elseif (!in_array($command, ['assign','distribute','claim'], true)) {
+            unset($flow['handoffFrom'], $flow['assignedByName'], $flow['assignedById']);
+        }
+        if (in_array($command, ['assign','distribute'], true)) {
+            $flow['assignedByName'] = $actor->name;
+            if ($command === 'assign' && !isset($task['socialFlow']['handoffFrom'])) {
+                $origin = $task['socialFlow']['senderId'] ?? $flow['keyAccountId'] ?? '';
+                if ($origin !== '') $flow['handoffFrom'] = ['id'=>$origin,'name'=>ManagerTaskDistribution::managerName($origin),
+                    'department'=>$task['socialFlow']['senderDepartment'] ?? self::MARKETING];
+            }
+            $flow['assignedById'] = (string) $actor->employee_id;
+            if (isset($task['socialFlow']['handoffFrom'])) $flow['handoffFrom'] = $task['socialFlow']['handoffFrom'];
+        }
         $patch = [
             'department' => $department, 'assigneeId' => $id, 'assignee' => $name,
             'assignmentMode' => $id === '' ? 'manager' : 'direct',
@@ -1010,7 +1036,8 @@ final class SocialSubtaskFlow
             'returnedForRevision' => false, 'reviewManager' => '', 'socialFlow' => $flow,
             'history' => [...($task['history'] ?? []), ['text' => $history]],
         ];
-        if (in_array($command, ['return_for_info', 'request_info', 'reroute'], true) && $note !== '') {
+        if ((in_array($command, ['return_for_info', 'request_info', 'reroute'], true)
+            || ($command === 'route' && $task['socialFlow']['stage'] === 'requester_review')) && $note !== '') {
             $chat = $task['workChat'] ?? [];
             $last = end($chat);
             if (($last['byId'] ?? '') !== (string) $actor->id || !empty($last['deletedAt'])

@@ -34,7 +34,11 @@ final class DelegatedTaskLog
         $changeDept = $dept !== ($new['department'] ?? '');
         $approval = false;
 
-        if (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
+        $history = $new['history'] ?? [];
+        if ((CommandContext::permits(TaskFollowUp::COMMAND, $id) || CommandContext::permits(SocialSubtaskFlow::COMMAND, $id))
+            && count($history) > count($old['history'] ?? []) && (end($history)['command'] ?? '') === 'handoff') {
+            $action = $changeDept ? 'تحويل المهمة' : 'إعادة توزيع المهمة';
+        } elseif (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
             $action = 'اعتماد المهمة للنشر';
             $approval = true;
         } elseif (CommandContext::permits(SocialSubtaskFlow::COMMAND, $id)) {
@@ -55,15 +59,18 @@ final class DelegatedTaskLog
                 || ($stage === 'production_review' && $next === 'requester_review');
             $worker = $stage === 'approval' ? ($social['keyAccountId'] ?? '') : ($social['producerId'] ?? '');
         } elseif (CommandContext::permits(TaskFollowUp::COMMAND, $id)) {
-            $approval = $was === 'final' && $now === 'delivered';
+            $finished = $was === 'delivered' && $now === 'completed';
+            $approval = $finished || ($was === 'final' && in_array($now, ['delivered','review'], true));
             $action = match (true) {
+                $finished => 'اعتماد المهمة دون نشر',
+                $was === 'delivered' && $now === 'delivered' && $assigned !== $worker => 'إعادة توزيع المهمة',
                 $approval => 'الاعتماد النهائي والتسليم',
                 $was === 'final' && $now === 'changes' => 'إعادة المهمة للتعديل',
                 $now === 'returned' => 'إعادة المهمة للمتابعة',
                 $changeDept && $now === 'routed' => 'تحويل المهمة',
                 default => null,
             };
-            $worker = $follow['workerId'] ?? '';
+            if (!$finished) $worker = $follow['workerId'] ?? '';
         } else {
             $approval = ($state === 'finished' && $prior !== 'finished')
                 || ($prior === 'submitted' && ($new['status'] ?? '') === 'completed' && ($old['status'] ?? '') !== 'completed');

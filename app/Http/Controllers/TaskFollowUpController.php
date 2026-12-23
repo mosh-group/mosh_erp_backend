@@ -3,11 +3,30 @@
 namespace App\Http\Controllers;
 
 use App\Models\Task;
-use App\Support\{CustomerPackages, TaskQueueTransfer, TaskFollowUp};
+use App\Support\{CustomerPackages, TaskHandoff, TaskQueueTransfer, TaskFollowUp};
 use Illuminate\Http\Request;
 
 final class TaskFollowUpController extends Controller
 {
+    public function handoffOptions(Request $request, string $task)
+    {
+        $row = Task::findOrFail($task);
+        return $this->ok(TaskHandoff::options($request->user(), $row->document(), $row->version))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function handoff(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'department' => 'required|string|max:100',
+            'employeeId' => 'nullable|string|max:190',
+            'note' => 'nullable|string|max:2000',
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskHandoff::perform($request->user(), $task, $input));
+    }
+
     public function adminTransfer(Request $request, string $task)
     {
         $input = $request->validate([
@@ -37,13 +56,13 @@ final class TaskFollowUpController extends Controller
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([
-            'command' => 'required|in:return_sender,publish_return,publish,confirm_published,request_info,request_review,request_changes,approve_review,deliver,reroute',
-            'department' => 'required_if:command,reroute|prohibited_unless:command,reroute|string|max:100',
-            'employeeId' => 'prohibited_if:command,publish,confirm_published|exclude_unless:command,publish_return,reroute|string|min:1|max:190',
+            'command' => 'required|in:return_sender,publish_return,publish,confirm_published,request_info,request_review,request_changes,approve_review,deliver,reroute,supplement,manager_finish',
+            'department' => 'required_if:command,reroute,supplement|prohibited_unless:command,reroute,supplement|string|max:100',
+            'employeeId' => 'prohibited_if:command,publish,confirm_published|exclude_unless:command,publish_return,reroute,supplement|string|min:1|max:190',
             'employeeIds' => 'prohibited',
             'spentAmount' => ['required_if:command,publish', 'prohibited_unless:command,publish', 'string', CustomerPackages::AMOUNT_FORMAT],
             'currency' => 'required_if:command,publish|prohibited_unless:command,publish|string|in:'.CustomerPackages::CURRENCIES,
-            'note' => in_array($request->input('command'), ['publish_return', 'request_info'], true)
+            'note' => in_array($request->input('command'), ['publish_return', 'request_info', 'supplement'], true)
                 ? ['required', 'string', 'max:1000', 'regex:/[^\s\p{C}]/u'] : 'nullable|string|max:2000',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',

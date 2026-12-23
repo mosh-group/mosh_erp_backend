@@ -148,6 +148,7 @@ final class KeyAccountTaskFlowTest extends TestCase
         $this->assertSame($owner->employee_id, $designTask->fresh()->employee_id);
         $this->assertSame('التسويق', $designTask->fresh()->department);
         $this->signInAs($owner);
+        $this->command($designTask->fresh(), 'route', 'legacy-after-design', ['destination'=>'photo'])->assertConflict();
         $this->command($designTask->fresh(), 'send', 'key-send-after-design')->assertOk();
         $this->getJson(self::API)->assertOk()->assertJsonPath('data.pendingCount', 1);
     }

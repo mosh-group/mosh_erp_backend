@@ -183,6 +183,10 @@ final class KeyAccountTaskFlow
 
         $state = $task['employeeState'] ?? 'new';
         $assigned = self::assigned($actor, $task) && in_array($state, ['new', 'received', 'working', 'paused'], true);
+        // A returned delivery has one authoritative picker with the execution roster.
+        if (in_array($task['followUp']['stage'] ?? '', ['returned','delivered'], true)) {
+            return $assigned ? ['send'] : [];
+        }
         // Production and publishing of social items go through the social handoff, never the legacy route.
         if (SocialSubtaskFlow::socialRoot($task)) return $assigned ? ['send'] : [];
         $followUp = self::tracked($actor, $task) && ($task['department'] ?? '') === 'المهمات'

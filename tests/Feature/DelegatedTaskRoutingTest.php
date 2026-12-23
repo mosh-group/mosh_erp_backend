@@ -205,6 +205,119 @@ final class DelegatedTaskRoutingTest extends TestCase
         $this->assertSame('received', $row->data['employeeState']);
     }
 
+    private function delivered(string $id, string $owner): Task
+    {
+        return $this->task($id, $owner, ['department'=>self::MARKETING, 'assignmentMode'=>'follow_up',
+            'followUp'=>['stage'=>'delivered','senderId'=>$owner,'senderName'=>$owner,'senderDepartment'=>self::MARKETING,
+                'workerId'=>'worker','workerName'=>'worker','productionDepartment'=>self::DESIGN]]);
+    }
+
+    public function test_handoff_after_regular_manager_assignment_keeps_both_names(): void
+    {
+        $this->task('QUEUE','sender',['department'=>self::MARKETING]);
+        $this->loginAs('sender');
+        $url = '/api/r34/tasks/QUEUE/handoff';
+        $this->postJson($url,['department'=>self::DESIGN,'version'=>1,'requestId'=>(string)Str::uuid()])->assertOk();
+        $this->loginAs('lead');
+        $this->patchJson('/api/tasks/QUEUE', ['_version'=>2,'assigneeId'=>'worker','assignmentMode'=>'manager_assigned'])->assertOk();
+        $this->loginAs('worker');
+        $this->getJson('/api/tasks/QUEUE')->assertOk()->assertJsonPath('data.handoffAvailable',true)
+            ->assertJsonPath('data.followUp.handoffFrom.name','sender')->assertJsonPath('data.followUp.assignedByName','lead');
+        $this->postJson($url,['department'=>self::MARKETING,'employeeId'=>'sender','version'=>3,
+            'requestId'=>(string)Str::uuid()])->assertOk();
+        $this->assertSame('sender',Task::find('QUEUE')->employee_id);
+    }
+
+    public function test_handoff_closes_active_work_session_once(): void
+    {
+        $this->task('RUN','worker');
+        $this->loginAs('worker');
+        $this->patchJson('/api/tasks/RUN', ['_version'=>1,'employeeState'=>'received'])->assertOk();
+        $this->patchJson('/api/tasks/RUN', ['_version'=>2,'employeeState'=>'working'])->assertOk();
+        $this->travel(2)->minutes();
+        $input=['department'=>self::MARKETING,'employeeId'=>'sender','version'=>3,'requestId'=>(string)Str::uuid()];
+        $this->postJson('/api/r34/tasks/RUN/handoff',$input)->assertOk();
+        $this->postJson('/api/r34/tasks/RUN/handoff',$input)->assertOk();
+        $record = Task::find('RUN');
+        $this->assertSame('sender',$record->employee_id);
+        $this->assertSame('new',$record->data['employeeState']);
+        $this->assertCount(1,$record->data['workTiming']['sessions']);
+        $this->assertEmpty($record->data['workTiming']['activeStartedAt']);
+    }
+
+    public function test_flexible_handoff_ordinary(): void
+    {
+        $this->task('MOVE','sender',['department'=>self::MARKETING]);
+        $this->loginAs('sender');
+        $send = fn ($dept,$employee='') => $this->postJson('/api/r34/tasks/MOVE/handoff', [
+            'department'=>$dept,'employeeId'=>$employee,'note'=>'ملاحظة','version'=>Task::find('MOVE')->version,'requestId'=>(string)Str::uuid()]);
+        $this->getJson('/api/r34/tasks/MOVE/handoff-options')->assertOk()->assertJsonPath('data.teams.النشر.approval',true);
+        $send(self::DESIGN,'colleague')->assertUnprocessable();
+        $send(self::DESIGN,'worker')->assertOk();
+        $this->assertSame('worker', Task::find('MOVE')->employee_id);
+        $send(self::DESIGN,'temp')->assertNotFound();
+        $this->loginAs('worker');
+        $this->getJson('/api/tasks/MOVE')->assertOk()->assertJsonPath('data.followUp.handoffFrom.id','sender');
+        $send(self::MARKETING,'sender')->assertOk();
+        $this->loginAs('sender');
+        $send(self::DESIGN)->assertOk();
+        $this->loginAs('lead');
+        $send(self::DESIGN,'temp')->assertOk();
+        $this->loginAs('temp');
+        $send('النشر','publisher')->assertUnprocessable();
+        $send('النشر')->assertOk();
+        $row = Task::find('MOVE');
+        $this->assertSame(self::MARKETING,$row->department);
+        $this->assertSame('submitted',$row->data['employeeState']);
+        $this->assertSame('publish',$row->data['marketingApprovalIntent']);
+        $this->loginAs('head');
+        $this->postJson('/api/r34/tasks/MOVE/approve-publishing',['version'=>$row->version,'requestId'=>(string)Str::uuid()])->assertOk();
+        $this->assertSame('النشر',Task::find('MOVE')->department);
+    }
+
+    public function test_marketing_delivery_decisions_and_delegation_expiry(): void
+    {
+        $this->delivered('DIRECT','head');
+        $this->delivered('STAFF','colleague');
+        foreach (['TEAM','PUBLISH','FINISH','STALE'] as $id) $this->delivered($id,'sender');
+        $send = fn ($id) => $this->postJson('/api/r34/tasks/'.$id.'/approve-publishing',
+            ['version'=>1,'requestId'=>(string)Str::uuid()]);
+        $move = fn ($id,$employee) => $this->postJson('/api/r34/tasks/'.$id.'/follow-up', [
+            'version'=>1,'command'=>'reroute','department'=>self::MARKETING,
+            'employeeId'=>$employee,'requestId'=>(string)Str::uuid()]);
+        $finish = fn ($id) => $this->postJson('/api/r34/tasks/'.$id.'/follow-up',
+            ['version'=>1,'command'=>'manager_finish','requestId'=>(string)Str::uuid()]);
+        $this->loginAs('head');
+        $send('DIRECT')->assertOk();
+        $this->assertSame('head', Task::findOrFail('DIRECT')->data['followUp']['senderId']);
+        $this->loginAs('colleague');
+        $move('STAFF','sender')->assertUnprocessable();
+        $finish('STAFF')->assertForbidden();
+        $send('STAFF')->assertForbidden();
+        $this->start(self::MARKETING);
+        $this->loginAs('sender');
+        $options=$this->getJson('/api/tasks/TEAM')->assertOk()->json('data');
+        $this->assertContains('manager_publish',$options['followUpActions']);
+        $this->assertContains('colleague',array_column($options['followUpEmployees'],'id'));
+        $this->assertNotContains('النشر',$options['followUpDestinations']);
+        $move('TEAM','worker')->assertUnprocessable();
+        $move('TEAM','colleague')->assertOk();
+        $this->assertSame('colleague', Task::findOrFail('TEAM')->employee_id);
+        $this->assertSame('colleague', Task::findOrFail('TEAM')->data['followUp']['senderId']);
+        $send('PUBLISH')->assertOk();
+        $this->assertSame('النشر', Task::findOrFail('PUBLISH')->department);
+        $finish('FINISH')->assertOk();
+        $this->assertSame('pending', Task::findOrFail('FINISH')->data['pricingStatus']);
+        $this->loginAs('head');
+        $this->getJson('/api/work-delegations?department='.urlencode(self::MARKETING))->assertOk()
+            ->assertJsonCount(3,'data.history.0.actions');
+        $this->travel(121)->minutes();
+        $this->loginAs('sender');
+        $finish('STALE')->assertForbidden();
+        $send('STALE')->assertForbidden();
+        $move('STALE','colleague')->assertUnprocessable();
+    }
+
     public function test_marketing_delegate_approves_own_submission_without_hr_or_financial_permissions(): void
     {
         $this->task('POST', 'sender', ['department'=>self::MARKETING,'employeeState'=>'submitted',

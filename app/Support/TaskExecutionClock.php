@@ -351,7 +351,7 @@ final class TaskExecutionClock
         if (\App\Services\R34\CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, (string) $after['id'])) {
             $snapshot = self::completedSnapshot($before);
         } elseif (($before['followUp']['stage'] ?? '') === 'final'
-            && ($after['followUp']['stage'] ?? '') === 'delivered'
+            && in_array($after['followUp']['stage'] ?? '', ['delivered', 'review'], true)
             && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
             // Only final delivery approves the worker's latest submission.
             // The task stays open for the sender and no review session is created.
