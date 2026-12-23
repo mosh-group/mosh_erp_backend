@@ -24,7 +24,7 @@ final class WorkdayHistory
     {
         if (!in_array($resource, ['tasks', 'work-presence'], true)) return;
         $fields = $resource === 'tasks'
-            ? ['employeeState', 'status', 'assigneeId', 'workTiming'] : ['mode', 'noWork'];
+            ? ['employeeState', 'status', 'assigneeId', 'workTiming'] : ['mode', 'noWork', 'directWork'];
         $starts = $resource === 'tasks' && !empty($new['socialFlow']['productionTimers'])
             ? array_diff_key(TaskExecutionClock::activeShares($new), TaskExecutionClock::activeShares($old ?? [])) : [];
         $changed = !$old || !$new || $starts;

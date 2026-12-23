@@ -99,19 +99,31 @@ final class R24AdminController extends Controller
         }
         $presences=WorkPresence::all()->mapWithKeys(fn($r)=>[(string)($r->data['employeeId']??$r->employee_id??'')=>
             array_merge($r->data??[],['_rowUpdatedMs'=>$r->updated_at?->getTimestampMs()??0])])->all();
-        $employees=[];$count=['working'=>0,'break'=>0,'no_work'=>0,'untracked'=>0,'off'=>0,'unknown'=>0];
+        $employees=[];$count=['working'=>0,'direct'=>0,'break'=>0,'no_work'=>0,'untracked'=>0,'off'=>0,'unknown'=>0];
         $todayStart=now()->timezone(config('app.timezone','Asia/Damascus'))->startOfDay()->getTimestampMs();
         foreach($people as $p){$d=$p->document();$eid=(string)$p->id;
             if(($d['active']??true)===false || ($d['employmentStatus']??'active')!=='active')continue;
             $presence=$presences[$eid]??[];$mode=(string)($presence['mode']??'off');
-            $status= $mode==='break'?'break':($mode==='active'?(!empty($presence['noWork'])?'no_work':(isset($running[$eid])?'working':'untracked')):'off');
+            $status = match (true) {
+                $mode === 'break' => 'break',
+                $mode !== 'active' => 'off',
+                !empty($presence['directWork']) => 'direct',
+                !empty($presence['noWork']) => 'no_work',
+                isset($running[$eid]) => 'working',
+                default => 'untracked',
+            };
             // WorkPresence is not a fingerprint clock. A persisted active state
             // from yesterday must never be advertised as live attendance today.
             $lastUpdate=TaskExecutionClock::epoch($presence['updatedAt']??null)??(int)($presence['_rowUpdatedMs']??0);
             if($mode!=='off' && ($lastUpdate===0 || $lastUpdate<$todayStart))$status='unknown';
             $task=$status==='working'?($running[$eid]??null):null;
-            $changedAt=TaskExecutionClock::epoch($task['startedAt']??$presence['noWorkAt']??$presence['breakAt']??$presence['updatedAt']??null)
-                ??(int)($presence['_rowUpdatedMs']??0);
+            $changedAt = TaskExecutionClock::epoch(match ($status) {
+                'working' => $task['startedAt'] ?? null,
+                'direct' => $presence['directWorkAt'] ?? null,
+                'no_work' => $presence['noWorkAt'] ?? null,
+                'break' => $presence['breakAt'] ?? null,
+                default => $presence['updatedAt'] ?? null,
+            }) ?? $lastUpdate;
             $employees[]=['id'=>$eid,'name'=>(string)($d['name']??''),'department'=>(string)($d['department']??''),
                 'jobTitle'=>(string)($d['jobTitle']??''),'status'=>$status,'taskId'=>(string)($task['id']??''),
                 'taskTitle'=>(string)($task['title']??''),'sinceAt'=>$changedAt,'mode'=>$mode,

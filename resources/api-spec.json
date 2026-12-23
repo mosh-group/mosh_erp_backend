@@ -925,6 +925,9 @@
         "pausedTaskId",
         "noWork",
         "noWorkAt",
+        "directWork",
+        "directWorkAt",
+        "directWorkDetails",
         "updatedAt",
         "employeeId"
       ],
@@ -936,7 +939,7 @@
         "noWork": false,
         "id": "id:EMP-1"
       },
-      "behavior": "Own record only for writes. Server sets employee/actor/time; the existing action submits task pause/resume and presence changes together; server recomputes task elapsed time. Manager/admin reads are scoped.",
+      "behavior": "Own record only for writes. Server sets employee/actor/time. Starting directWork requires department opt-in, an open workday and no running tasks. Disabling new starts preserves work in progress. End directWork with directWorkDetails containing description (1000 chars), assignedBy (160) and billable (required boolean opinion). Closing details are recorded in the audit history, not in live presence. Manager/admin reads are scoped.",
       "source": "09,15,35,36",
       "mode": "map",
       "delete": false

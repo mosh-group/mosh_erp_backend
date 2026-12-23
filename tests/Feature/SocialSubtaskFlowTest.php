@@ -81,7 +81,7 @@ final class SocialSubtaskFlowTest extends TestCase
 
     private function signIn(string $name): void
     {
-        $this->actingAs(User::findOrFail('U-'.$name))->withSession(['auth_version' => 1, 'last_activity' => time()]);
+        $this->actingAs(User::findOrFail('U-'.$name))->withSession(['auth_version' => 1, 'last_activity' => now()->getTimestamp()]);
     }
 
     private function createTask(array $override = []): TestResponse
@@ -815,6 +815,7 @@ final class SocialSubtaskFlowTest extends TestCase
     private function assignTeamForTiming(): void
     {
         $this->travelTo(now()->setTime(10, 0));
+        $this->signIn('MARKETING');
         $this->account('SECOND', 'التصميم');
         $this->createTask()->assertCreated();
         $this->signIn('KEY');
@@ -832,6 +833,24 @@ final class SocialSubtaskFlowTest extends TestCase
         [$start, $end] = WorkdayReport::bounds($report['date'], $report['timeZone']);
         return array_map(fn ($entry) => [$entry['taskId'],
             min($end, $entry['endAt']) - max($start, $entry['startAt']), $entry['open']], $report['activities']);
+    }
+
+    public function test_direct_work_and_production_share_are_mutually_exclusive_per_employee(): void
+    {
+        Setting::create(['id'=>'_direct_work_settings','version'=>1,'value'=>['enabled'=>['التصميم'=>true]]]);
+        $this->assignTeamForTiming();
+        $this->signIn('SECOND');
+        $this->postJson('/api/work-presence', ['id'=>'id:E-SECOND','mode'=>'active'])->assertCreated();
+        $this->patchJson('/api/work-presence/id:E-SECOND', ['_version'=>1,'directWork'=>true])->assertOk();
+        $this->command('start_share')->assertUnprocessable();
+        $this->signIn('DESIGNER');
+        $this->command('start_share')->assertOk();
+        $this->postJson('/api/work-presence', ['id'=>'id:E-DESIGNER','mode'=>'active'])->assertCreated();
+        $this->patchJson('/api/work-presence/id:E-DESIGNER', ['_version'=>1,'directWork'=>true])->assertUnprocessable();
+        $this->signIn('SECOND');
+        $this->patchJson('/api/work-presence/id:E-SECOND', ['_version'=>2,'directWork'=>false,
+            'directWorkDetails'=>['description'=>'File review','assignedBy'=>'Lead','billable'=>false]])->assertOk();
+        $this->command('start_share')->assertOk();
     }
 
     public function test_team_share_clocks_are_independent_across_delivery_pause_and_revisions(): void

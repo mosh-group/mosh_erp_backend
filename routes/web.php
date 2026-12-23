@@ -8,6 +8,8 @@ use App\Http\Controllers\CompanyFollowupController;
 use App\Http\Controllers\CustomerPackageController;
 use App\Http\Controllers\HandbookController;
 use App\Http\Controllers\PersonalReminderController;
+use App\Http\Controllers\DirectWorkReviewController;
+use App\Http\Controllers\DirectWorkChargeController;
 Route::prefix('api')->group(function () {
     Route::get('auth/status',[AuthController::class,'status']);
     Route::post('auth/setup',[AuthController::class,'setup'])->middleware('throttle:5,1');
@@ -83,6 +85,13 @@ Route::prefix('api')->group(function () {
         Route::get('work-delegations', [\App\Http\Controllers\WorkDelegationController::class, 'index']);
         Route::post('work-delegations', [\App\Http\Controllers\WorkDelegationController::class, 'change']);
         Route::get('work-delegations/task-actions', [\App\Http\Controllers\WorkDelegationController::class, 'taskActions']);
+        Route::get('direct-work-settings', [\App\Http\Controllers\DirectWorkSettingsController::class, 'index']);
+        Route::post('direct-work-settings', [\App\Http\Controllers\DirectWorkSettingsController::class, 'change']);
+        Route::prefix('direct-work-reviews')->controller(DirectWorkReviewController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::get('customers', 'customers')->middleware('throttle:60,1,direct-work-clients');
+            Route::post('resolve', 'resolve');
+        });
         Route::put('hr/department-managers', [\App\Http\Controllers\DepartmentManagerController::class, 'update']);
         Route::put('hr/department-managers/backup', [\App\Http\Controllers\DepartmentManagerController::class, 'updateBackup']);
         Route::get('hr/account-status/{employeeId}', [\App\Http\Controllers\HrAccountStatusController::class, 'show'])->where('employeeId', '.+');
@@ -90,6 +99,11 @@ Route::prefix('api')->group(function () {
         Route::get('bootstrap',BootstrapController::class);
         Route::get('personal-reminders', [PersonalReminderController::class, 'show']);
         Route::post('personal-reminders', [PersonalReminderController::class, 'update']);
+        Route::prefix('direct-work-charges')->controller(DirectWorkChargeController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::post('price', 'price');
+            Route::post('receive', 'receive');
+        });
         Route::get('handbook', [HandbookController::class, 'show']);
         Route::put('handbook', [HandbookController::class, 'update'])->middleware('throttle:30,1,handbook');
         Route::get('customer-packages', [CustomerPackageController::class, 'index']);

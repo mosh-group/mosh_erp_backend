@@ -137,11 +137,17 @@ final class WorkdayReport
             if ((string)($before['employeeId'] ?? '') !== (string)$employee['id']) continue;
             $kind = self::kind($before); $next = self::kind($after);
             if ($kind === null) continue;
-            $field = $kind === 'break' ? 'breakAt' : 'noWorkAt';
+            $field = self::startField($kind);
             if ($kind === $next && ($before[$field] ?? null) === ($after[$field] ?? null)) continue;
-            $add(['id' => 'presence:'.($event['id'] ?? '').':closed', 'kind' => $kind,
+            $closed = ['id' => 'presence:'.($event['id'] ?? '').':closed', 'kind' => $kind,
                 'startAt' => $before[$field] ?? null,
-                'endAt' => TaskExecutionClock::epoch($after['updatedAt'] ?? null) ?? ($event['at'] ?? null)]);
+                'endAt' => TaskExecutionClock::epoch($after['updatedAt'] ?? null) ?? ($event['at'] ?? null)];
+            if ($kind === 'direct') {
+                $closed['id'] = self::directId($before);
+                $closed += array_intersect_key($after['directWorkDetails'] ?? [],
+                    array_flip(['description','assignedBy','billable']));
+            }
+            $add($closed);
         }
         $currentCount = 0;
         foreach ($presence as $p) {
@@ -149,8 +155,8 @@ final class WorkdayReport
             $kind = self::kind($p);
             if (!$kind) continue;
             $currentCount++;
-            $add(['id' => 'presence:'.($p['id'] ?? '').':open', 'kind' => $kind,
-                'startAt' => $p[$kind === 'break' ? 'breakAt' : 'noWorkAt'] ?? null,
+            $add(['id' => $kind === 'direct' ? self::directId($p) : 'presence:'.($p['id'] ?? '').':open', 'kind' => $kind,
+                'startAt' => $p[self::startField($kind)] ?? null,
                 'endAt' => $asOf, 'open' => true]);
         }
         if ($currentCount > 1) $issues[] = 'يوجد أكثر من سجل حالة نشطة لهذا الموظف؛ يلزم مراجعته.';
@@ -204,7 +210,23 @@ final class WorkdayReport
     private static function kind(array $p): ?string
     {
         if (($p['mode'] ?? '') === 'break') return 'break';
-        return ($p['mode'] ?? '') === 'active' && !empty($p['noWork']) ? 'no_work' : null;
+        if (($p['mode'] ?? '') !== 'active') return null;
+        if (!empty($p['directWork'])) return 'direct';
+        return !empty($p['noWork']) ? 'no_work' : null;
+    }
+
+    private static function startField(string $kind): string
+    {
+        return match ($kind) {
+            'break' => 'breakAt',
+            'direct' => 'directWorkAt',
+            'no_work' => 'noWorkAt',
+        };
+    }
+
+    private static function directId(array $presence): string
+    {
+        return 'direct:'.($presence['id'] ?? '').':'.($presence['directWorkAt'] ?? '');
     }
 
     private static function owns(array $session, array $employee): bool

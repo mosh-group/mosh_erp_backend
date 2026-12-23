@@ -11,7 +11,8 @@ class ReportController extends Controller
         $r->validate(['date'=>'nullable|date_format:Y-m-d|before_or_equal:today']);
         $date=$r->input('date') ?: now()->toDateString();
         $w=\App\Support\WorkdayReport::forUser($r->user(),$date);
-        return $this->ok(['workday'=>$w,'timeZone'=>config('app.timezone'),'serverNow'=>now()->getTimestampMs()]);
+        return $this->ok(['workday'=>$w,'timeZone'=>config('app.timezone'),'serverNow'=>now()->getTimestampMs()])
+            ->header('Cache-Control', 'private, no-store');
     }
 
     private function filtered(Request $r,array $rows,bool $dates=true): array {

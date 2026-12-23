@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 
-use App\Support\{R19Notifications, WorkDelegations};
+use App\Support\{DirectWork, DirectWorkBilling, R19Notifications, WorkDelegations};
 use Illuminate\Http\Request;
 
 final class R19NotificationController extends Controller
@@ -9,7 +9,9 @@ final class R19NotificationController extends Controller
     public function index(Request $request)
     {
         return \App\Models\Setting::readOnlySnapshot(fn () => $this->ok(R19Notifications::inbox($request->user())
-            + ['workDelegationStamp'=>WorkDelegations::stamp($request->user())]))
+            + ['workDelegationStamp'=>WorkDelegations::stamp($request->user()),
+                'directWorkEnabled'=>DirectWork::enabled($request->user()),
+                'directWorkReviewCount'=>DirectWorkBilling::count($request->user())]))
             ->header('Cache-Control', 'private, no-store');
     }
 

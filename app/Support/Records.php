@@ -14,6 +14,7 @@ class Records
     public static function scalarFields(string $resource): array {
         $structured=['dueRule','cancellation','taskServices','r34Approval','archiveHistory','leaveUsedBeforeSystemByYear','lines','optional','quoteBuilder','followupNotes','chatter','secondaryContacts','marketingProfile','members','history','workTiming','workChat','attachments','sharedDistribution','sharedMembers','sharedDepartments','documents','statusHistory','resignationHistory','leaveRecords','attendanceRecords','delayRecords','disciplinaryRecords','rewardRecords','evaluationRecords','payrollRecords','assets','issuedAssets','auditTrail','performanceWeights','hrNoticeArchive','offboarding','data','route','levels','payload','recipientIds','recipientSnapshots','readBy','readAtBy','clauses','signatures','commonClauses','typeClauses','customClauses','dutyClauses','conditionClauses','activities','statuses','operation18','finance21','calculation','payroll23','columns','blocks','candidates'];
         if ($resource === 'tasks') array_push($structured, 'socialKeyAccountIds', 'socialFlow');
+        if ($resource === 'work-presence') $structured[] = 'directWorkDetails';
         if (in_array($resource,['journal-entries','payroll-hours'],true)) $structured[]='source';
         $spec=self::spec($resource);
         foreach ($spec['example']??[] as $key=>$value) if (is_array($value)) $structured[]=$key;
@@ -120,6 +121,13 @@ class Records
         self::identity($resource,$new,$old);
         RecordAccess::write($actor,$resource,$action==='create'?'create':'edit',$old,$new);
         BusinessRules::validate($actor,$resource,$old,$new);
+        // The note belongs to one closing event only. Avoid copying it into
+        // the live presence row, later transitions or bootstrap responses.
+        $auditOnly = [];
+        if ($resource === 'work-presence' && isset($new['directWorkDetails'])) {
+            $auditOnly['directWorkDetails'] = $new['directWorkDetails'];
+            unset($new['directWorkDetails']);
+        }
         if ($resource === 'tasks') TaskExecutionRoster::observe($actor, $old, $new);
         if ($resource === 'tasks' && $proposal !== null) TaskPricing::propose($actor, $new, $proposal);
         $now=now()->toIso8601String();
@@ -168,7 +176,11 @@ class Records
         if ($resource==='employees' && config('zkteco.enabled')) app(\App\Services\ZKTeco\ZktecoService::class)->syncPrimaryMapping($row,$old);
         self::links($actor,$resource,(string)$id,$new,$old);
         $after = $row->document();
-        Audit::record($actor,$spec['module'],$resource,(string)$id,$action,$old,$after,$tx);
+        Audit::record($actor,$spec['module'],$resource,(string)$id,$action,$old,$after + $auditOnly,$tx);
+        if ($auditOnly['directWorkDetails']['billable'] ?? false) {
+            // End the clock and submit one review in the same transaction.
+            DirectWorkBilling::submit($actor, $old, $after, $auditOnly['directWorkDetails'], $tx);
+        }
         WorkdayHistory::observe($resource, $old, $after);
         if ($resource === 'tasks') R19Notifications::observeTaskChange($actor, $old, $after);
         return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>$after];
