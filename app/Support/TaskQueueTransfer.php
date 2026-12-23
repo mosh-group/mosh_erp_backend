@@ -84,6 +84,8 @@ final class TaskQueueTransfer
     public static function observeApprovalIntent(User $actor, ?array $before, array &$task): void
     {
         $intent = $task['marketingApprovalIntent'] ?? null;
+        if ($intent === 'publish' && CommandContext::permits(TaskFollowUp::COMMAND, (string) $task['id'])
+            && self::submittedForApproval($task)) return;
         $prior = $before['marketingApprovalIntent'] ?? null;
         $sameWorker = ($before['assigneeId'] ?? '') === ($task['assigneeId'] ?? '')
             && ($before['department'] ?? '') === ($task['department'] ?? '');

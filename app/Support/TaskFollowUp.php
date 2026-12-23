@@ -186,9 +186,9 @@ final class TaskFollowUp
             // even if a generic form appends history during a later assignment.
             if ($stage === 'routed') $task['followUp']['publishingApproved'] = $old['followUp']['publishingApproved'] = true;
         }
-        $needsApproval = !empty($old['followUp']['publishingRevision'])
-            && !CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id);
-        abort_if($needsApproval && $old['department'] !== $task['department']
+        $unapproved = !CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id);
+        $needsApproval = $unapproved && !empty($old['followUp']['publishingRevision']);
+        abort_if($unapproved && self::eligible($old) && $old['department'] !== $task['department']
             && $task['department'] === SocialSubtaskFlow::PUBLISHING, 409,
             'أرسل التعديل لمدير التسويق لاعتماده قبل النشر.');
         if ($stage === 'routed' && self::requiresReview($old)) {
@@ -228,6 +228,11 @@ final class TaskFollowUp
             $task['followUp']['revisionClosed'] = true;
         }
         if ($source === $destination && $previous === $next) return;
+        if ($source === $destination && $next !== '' && !empty($old['followUp']['handoffFrom'])
+            && ManagerTaskDistribution::canDistribute($actor, $source)) {
+            $old['followUp']['assignedByName'] = $actor->name;
+            $old['followUp']['assignedById'] = (string) $actor->employee_id;
+        }
         $flow = $old['followUp'] ?? [];
         $seen = $flow['previousIds'] ?? [];
         if ($previous !== '') $seen[] = $previous;
@@ -257,15 +262,12 @@ final class TaskFollowUp
 
     public static function destinations(array $task): array
     {
-        $excluded = [$task['department']];
+        $excluded = [$task['department'], SocialSubtaskFlow::PUBLISHING];
         $flow = $task['followUp'] ?? [];
         if (($flow['stage'] ?? '') === 'review' || !empty($flow['pendingReviews'])) {
-            $excluded[] = SocialSubtaskFlow::PUBLISHING;
             $excluded = array_merge($excluded, array_column($flow['pendingReviews'] ?? [], 'productionDepartment'));
             if (($flow['stage'] ?? '') === 'review') $excluded[] = $flow['productionDepartment'] ?? '';
         }
-        if (!empty($flow['publishingRevision']) || !empty($flow['needsExecution'])
-            || in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)) $excluded[] = SocialSubtaskFlow::PUBLISHING;
         return array_values(array_diff(TaskQueueTransfer::destinations(), $excluded));
     }
 
@@ -659,6 +661,7 @@ final class TaskFollowUp
         $flow['at'] = now()->toIso8601String();
         $flow['previousIds'] = array_values(array_unique($seen));
         $flow['repeat'] = $target !== '' && in_array($target, $seen, true);
+        unset($flow['handoffFrom'], $flow['assignedByName'], $flow['assignedById']);
         $patch['followUp'] = $flow;
         $patch['history'] = [...($task['history'] ?? []), [
             'type' => 'task_follow_up', 'command' => $command, 'fromEmployeeId' => (string) $actor->employee_id,

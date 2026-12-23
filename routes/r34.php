@@ -33,6 +33,8 @@ Route::prefix('r34')->group(function(){
     Route::get('key-account/tasks', [KeyAccountTaskController::class, 'index']);
     Route::post('key-account/tasks/{task}', [KeyAccountTaskController::class, 'perform'])->where('task', '.+');
     Route::get('tasks/{task}/publish-return-options', [TaskFollowUpController::class, 'publishReturnOptions'])->where('task', '.+');
+    Route::get('tasks/{task}/handoff-options', [TaskFollowUpController::class, 'handoffOptions'])->where('task', '.+');
+    Route::post('tasks/{task}/handoff', [TaskFollowUpController::class, 'handoff'])->where('task', '.+');
     Route::post('tasks/{task}/follow-up', [TaskFollowUpController::class, 'perform'])->where('task', '.+');
     Route::post('tasks/{task}/admin-transfer', [TaskFollowUpController::class, 'adminTransfer'])->where('task', '.+');
     Route::post('tasks/{task}/approve-publishing', [TaskFollowUpController::class, 'approvePublishing'])->where('task', '.+');

@@ -231,6 +231,9 @@ final class R19Notifications
             }
             if ($stage === 'key_account') return ['إرجاع من النشر: ', 'سبب الإرجاع: '.$flow['handoffNote']];
         }
+        if ($stage === 'production' && !empty($flow['handoffFrom']['name'])) {
+            return ['مهمة جديدة للتنفيذ: ', 'المرسل: '.$flow['handoffFrom']['name'].' — '.$flow['handoffFrom']['department'].'. راجع تفاصيل المهمة وملاحظاتها.'];
+        }
         if ($stage === 'production' && !empty($flow['revisionNote'])) {
             return ['مطلوب تعديل: ', 'راجع ملاحظات التعديل في المهمة ثم أعد العمل للمراجعة.'];
         }

@@ -77,6 +77,48 @@ final class SocialMainFlowTest extends TestCase
         ]);
     }
 
+    public function test_flexible_handoff_sales_approval_from_another_department(): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('distribute',['employeeIds'=>['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $send = fn ($dept,$employee='') => $this->postJson('/api/r34/tasks/'.self::ID.'/handoff', [
+            'department'=>$dept,'employeeId'=>$employee,'version'=>$this->task()->version,'requestId'=>(string)Str::uuid()]);
+        $send('التصميم','E-DESIGNER')->assertOk();
+        $this->loginAs('DESIGNER');
+        $send(self::PUBLISHING,'E-FIRAS')->assertUnprocessable();
+        $send(self::PUBLISHING)->assertOk();
+        $this->assertStage('approval','E-MANAGER');
+        $this->loginAs('MANAGER');
+        $this->command('approve',['employeeId'=>'E-FIRAS'])->assertOk();
+        $this->assertStage('publishing','E-FIRAS',self::PUBLISHING);
+    }
+
+    public function test_flexible_handoff_package_root(): void
+    {
+        $packageId = $this->postJson('/api/customer-packages', [
+            'name'=>'Page','customerId'=>'CLIENT','targets'=>['post'=>1,'reel'=>0,'story'=>0],
+            'budget'=>'50.00','currency'=>'AED','requestId'=>(string)Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId'=>$packageId,'packageItemType'=>'post']);
+        $this->command('distribute',['employeeIds'=>['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $path='/api/r34/tasks/'.self::ID.'/handoff';
+        $this->getJson($path.'-options')->assertOk()->assertJsonCount(2,'data.teams.النشر.employees');
+        $input=['department'=>self::PUBLISHING,'employeeId'=>'E-FIRAS','version'=>$this->task()->version,'requestId'=>(string)Str::uuid()];
+        $this->postJson($path,['version'=>1]+$input)->assertConflict();
+        $this->postJson($path,$input)->assertOk();
+        $this->assertStage('publishing','E-FIRAS',self::PUBLISHING);
+        $this->loginAs('FIRAS');
+        $this->command('publish',['spentAmount'=>'80'])->assertOk();
+        $this->assertStage('published','E-KEY');
+        $this->loginAs('KEY');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.packageBudget.remainingAmount','-30.00');
+        $this->command('complete')->assertOk();
+    }
+
     public function test_predeployment_form_still_delivers_a_social_task_to_marketing_for_distribution(): void
     {
         $this->useFormerDepartment();

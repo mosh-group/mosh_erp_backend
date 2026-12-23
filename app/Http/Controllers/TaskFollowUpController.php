@@ -3,11 +3,30 @@
 namespace App\Http\Controllers;
 
 use App\Models\Task;
-use App\Support\{CustomerPackages, TaskQueueTransfer, TaskFollowUp};
+use App\Support\{CustomerPackages, TaskHandoff, TaskQueueTransfer, TaskFollowUp};
 use Illuminate\Http\Request;
 
 final class TaskFollowUpController extends Controller
 {
+    public function handoffOptions(Request $request, string $task)
+    {
+        $row = Task::findOrFail($task);
+        return $this->ok(TaskHandoff::options($request->user(), $row->document(), $row->version))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function handoff(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'department' => 'required|string|max:100',
+            'employeeId' => 'nullable|string|max:190',
+            'note' => 'nullable|string|max:2000',
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskHandoff::perform($request->user(), $task, $input));
+    }
+
     public function adminTransfer(Request $request, string $task)
     {
         $input = $request->validate([

@@ -34,7 +34,11 @@ final class DelegatedTaskLog
         $changeDept = $dept !== ($new['department'] ?? '');
         $approval = false;
 
-        if (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
+        $history = $new['history'] ?? [];
+        if ((CommandContext::permits(TaskFollowUp::COMMAND, $id) || CommandContext::permits(SocialSubtaskFlow::COMMAND, $id))
+            && count($history) > count($old['history'] ?? []) && (end($history)['command'] ?? '') === 'handoff') {
+            $action = $changeDept ? 'تحويل المهمة' : 'إعادة توزيع المهمة';
+        } elseif (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
             $action = 'اعتماد المهمة للنشر';
             $approval = true;
         } elseif (CommandContext::permits(SocialSubtaskFlow::COMMAND, $id)) {

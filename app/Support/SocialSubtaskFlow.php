@@ -112,13 +112,14 @@ final class SocialSubtaskFlow
         return $task;
     }
 
-    /** Publishing actions require manager approval and the current publishing assignee. */
+    /** The assigned publisher needs approval or a server-verified package handoff. */
     private static function canReportPublication(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
         return ($flow['stage'] ?? '') === 'publishing'
             && ($task['department'] ?? '') === self::PUBLISHING
-            && !empty($flow['approvedBy']) && !empty($flow['approvedAt'])
+            && ((!empty($flow['approvedBy']) && !empty($flow['approvedAt']))
+                || (!empty($flow['packageSentBy']) && CustomerPackages::includesTask($task)))
             && ($flow['publisherId'] ?? '') === (string) $actor->employee_id
             && ($task['assigneeId'] ?? '') === (string) $actor->employee_id
             && PersonalTask::canPublish($actor);
@@ -220,7 +221,7 @@ final class SocialSubtaskFlow
         return !array_filter($former);
     }
 
-    private static function publishers(): array
+    public static function publishers(): array
     {
         $users = User::with(['employee', 'role'])->whereKey(array_keys(config('mosh.personal_publishing_accounts', [])))->get();
         $members = [];
@@ -280,7 +281,7 @@ final class SocialSubtaskFlow
     }
 
     /** Resolve the current HR manager again at each handoff. */
-    private static function productionManagers(?string $target = null, ?string $from = null): array
+    public static function productionManagers(?string $target = null, ?string $from = null): array
     {
         return Setting::readOnlySnapshot(function () use ($target, $from) {
             $departments = self::routingDepartments($from);
@@ -529,7 +530,7 @@ final class SocialSubtaskFlow
     /** Applies only before distribution, including older unassigned production queues. */
     private static function assignmentActions(User $actor, array $task): array
     {
-        if (!self::manager($actor, $task['department'])) return [];
+        if (!self::manager($actor, $task['department']) || !empty($task['socialFlow']['publishingQueue'])) return [];
         $flow = $task['socialFlow'];
         $marketing = $flow['stage'] === 'distribution';
         $actions = [$marketing ? 'distribute' : 'assign'];
@@ -577,7 +578,7 @@ final class SocialSubtaskFlow
             fn ($person) => isset($managers[$person['department']])));
     }
 
-    private static function actions(User $actor, array $task): array
+    public static function actions(User $actor, array $task): array
     {
         abort_unless($actor->active && !$actor->must_change && !empty($task['socialFlow'])
             && RecordAccess::readable($actor, 'tasks', $task, 'details'), 404);
@@ -1013,6 +1014,21 @@ final class SocialSubtaskFlow
             $text = 'سُحب طلب المراجعة السابق و'.$text;
         }
         $history = $text.' — '.($recipients ?? ($name ?: 'مدير القسم')).($note !== '' ? "\n".$note : '');
+        if ($command === 'route' || $command === 'reroute') {
+            $flow['handoffFrom'] = ['id'=>(string) $actor->employee_id,'name'=>$actor->name,'department'=>$task['department']];
+        } elseif (!in_array($command, ['assign','distribute','claim'], true)) {
+            unset($flow['handoffFrom'], $flow['assignedByName'], $flow['assignedById']);
+        }
+        if (in_array($command, ['assign','distribute'], true)) {
+            $flow['assignedByName'] = $actor->name;
+            if ($command === 'assign' && !isset($task['socialFlow']['handoffFrom'])) {
+                $origin = $task['socialFlow']['senderId'] ?? $flow['keyAccountId'] ?? '';
+                if ($origin !== '') $flow['handoffFrom'] = ['id'=>$origin,'name'=>ManagerTaskDistribution::managerName($origin),
+                    'department'=>$task['socialFlow']['senderDepartment'] ?? self::MARKETING];
+            }
+            $flow['assignedById'] = (string) $actor->employee_id;
+            if (isset($task['socialFlow']['handoffFrom'])) $flow['handoffFrom'] = $task['socialFlow']['handoffFrom'];
+        }
         $patch = [
             'department' => $department, 'assigneeId' => $id, 'assignee' => $name,
             'assignmentMode' => $id === '' ? 'manager' : 'direct',
