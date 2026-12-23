@@ -394,7 +394,11 @@ final class TaskFollowUp
                     && !in_array($flow['productionDepartment'], ['المهمات', 'الخدمات الإدارية', SocialSubtaskFlow::PUBLISHING], true)) {
                     $actions[] = 'request_changes';
                 }
-                if (self::destinations($task)) $actions[] = 'reroute';
+                if (TaskQueueTransfer::managerDelivery($actor, $task)) {
+                    $actions[] = 'reroute';
+                    $actions[] = 'manager_publish';
+                    $actions[] = 'manager_finish';
+                } elseif (self::destinations($task)) $actions[] = 'reroute';
                 return $actions;
             }
         }
@@ -412,6 +416,19 @@ final class TaskFollowUp
             return $actions;
         }
         return [];
+    }
+
+    public static function marketingRecipients(User $actor, array $task): array
+    {
+        if (!ManagerTaskDistribution::canDistribute($actor, SocialSubtaskFlow::MARKETING)
+            || !TaskQueueTransfer::managerDelivery($actor, $task)) return [];
+        $people = [];
+        foreach (SocialSubtaskFlow::marketingDirectory($task)['marketingEmployees'] as $person) {
+            if ($person['id'] !== (string) $actor->employee_id) {
+                $people[] = ['id'=>$person['id'], 'name'=>$person['name'], 'department'=>SocialSubtaskFlow::MARKETING];
+            }
+        }
+        return $people;
     }
 
     public static function perform(User $actor, string $id, array $input): array
@@ -499,6 +516,19 @@ final class TaskFollowUp
                 $flow['currency'] = $input['currency'];
                 $text = 'تم النشر بتمويل '.$flow['spentAmount'].' '.$flow['currency'].' وأُعيدت المهمة لتأكيد الإنهاء';
                 break;
+            case 'manager_finish':
+                BusinessRules::requireTaskChildrenFinished($task);
+                $flow['stage'] = 'completed';
+                $flow['completedBy'] = (string) $actor->id;
+                $flow['completedAt'] = now()->toIso8601String();
+                return [
+                    'status'=>'completed', 'employeeState'=>'finished', 'followUp'=>$flow,
+                    'completedAt'=>$flow['completedAt'], 'completedBy'=>$actor->name,
+                    'history'=>[...($task['history'] ?? []), [
+                        'type'=>'task_follow_up', 'command'=>$command, 'fromEmployeeId'=>(string) $actor->employee_id,
+                        'text'=>'اعتمد مدير التسويق المهمة وأنهاها دون نشر.',
+                    ]],
+                ];
             case 'confirm_published':
                 $flow['stage'] = 'completed';
                 $flow['completedBy'] = (string) $actor->id;
@@ -541,6 +571,16 @@ final class TaskFollowUp
             case 'supplement':
             case 'reroute':
                 $department = $input['department'];
+                if ($department === SocialSubtaskFlow::MARKETING && $task['department'] === $department) {
+                    $target = $input['employeeId'] ?? '';
+                    $people = self::marketingRecipients($actor, $task);
+                    abort_unless($command === 'reroute' && in_array($target, array_column($people, 'id'), true),
+                        422, 'اختر موظفاً متاحاً من قسم التسويق.');
+                    $flow['senderId'] = $target;
+                    $flow['senderName'] = array_column($people, 'name', 'id')[$target];
+                    $text = 'أعاد مدير التسويق توزيع المهمة على موظف التسويق';
+                    break;
+                }
                 abort_unless(in_array($department, self::destinations($task), true), 422, 'اختر قسماً متاحاً للتوزيع.');
                 $target = $input['employeeId'] ?? '';
                 $flow = self::forward($actor, $task, $department);

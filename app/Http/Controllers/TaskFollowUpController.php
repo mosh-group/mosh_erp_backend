@@ -37,7 +37,7 @@ final class TaskFollowUpController extends Controller
     public function perform(Request $request, string $task)
     {
         $input = $request->validate([
-            'command' => 'required|in:return_sender,publish_return,publish,confirm_published,request_info,request_review,request_changes,approve_review,deliver,reroute,supplement',
+            'command' => 'required|in:return_sender,publish_return,publish,confirm_published,request_info,request_review,request_changes,approve_review,deliver,reroute,supplement,manager_finish',
             'department' => 'required_if:command,reroute,supplement|prohibited_unless:command,reroute,supplement|string|max:100',
             'employeeId' => 'prohibited_if:command,publish,confirm_published|exclude_unless:command,publish_return,reroute,supplement|string|min:1|max:190',
             'employeeIds' => 'prohibited',

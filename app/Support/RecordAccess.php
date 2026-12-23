@@ -275,6 +275,9 @@ class RecordAccess
         $candidates = TaskExecutionRoster::forTasks($transfers);
         foreach ($transfers as $index => $task) {
             $people = TaskFollowUp::transferEmployees($task, $candidates[$task['id']] ?? []);
+            if (in_array('manager_finish', $task['followUpActions'] ?? [], true)) {
+                $people = [...$people, ...TaskFollowUp::marketingRecipients($u, $task)];
+            }
             if ($people) $documents[$index]['followUpEmployees'] = $people;
         }
         if ($approved && TaskPricing::canBill($u)) {

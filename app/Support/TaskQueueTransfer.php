@@ -57,6 +57,23 @@ final class TaskQueueTransfer
             && !in_array($task['followUp']['stage'] ?? '', ['changes', 'review', 'final'], true);
     }
 
+    /** A delivery to the acting manager can be decided without a second self-submission. */
+    public static function managerDelivery(User $actor, array $task): bool
+    {
+        $flow = $task['followUp'] ?? [];
+        return ($flow['stage'] ?? '') === 'delivered' && empty($flow['revisionClosed'])
+            && empty($flow['pendingReviews']) && empty($flow['needsExecution'])
+            && ($task['department'] ?? '') === SocialSubtaskFlow::MARKETING
+            && ($flow['senderDepartment'] ?? '') === $task['department']
+            && ($flow['senderId'] ?? '') === (string) $actor->employee_id
+            && ($task['assigneeId'] ?? '') === $flow['senderId']
+            && ($task['status'] ?? '') === 'in_progress'
+            && in_array($task['employeeState'] ?? '', ['new','received','paused'], true)
+            && self::ordinary($task) && SocialSubtaskFlow::canCreate($actor)
+            && self::authorized($actor, self::APPROVE_PUBLISHING)
+            && !BusinessRules::legacyAccountingPackage($task);
+    }
+
     public static function canApproveForPublishing(User $actor, array $task): bool
     {
         return self::submittedForApproval($task) && self::authorized($actor, self::APPROVE_PUBLISHING)
@@ -118,9 +135,9 @@ final class TaskQueueTransfer
             'text' => "أُرسلت المهمة من «المهمات» إلى «{$department}» للتوزيع. السبب: {$reason}"];
     }
 
-    private static function approvePublishing(array $task): array
+    private static function approvePublishing(User $actor, array $task): array
     {
-        abort_unless(self::submittedForApproval($task), 409, 'المهمة ليست بانتظار اعتماد التسويق للنشر.');
+        abort_unless(self::submittedForApproval($task) || self::managerDelivery($actor, $task), 409, 'المهمة ليست بانتظار اعتماد التسويق للنشر.');
         abort_if(BusinessRules::legacyAccountingPackage($task), 409, 'الاعتماد للنشر متاح للمهمة العادية فقط.');
         BusinessRules::requireTaskChildrenFinished($task);
         abort_unless(self::destinations(SocialSubtaskFlow::PUBLISHING), 409,
@@ -142,7 +159,7 @@ final class TaskQueueTransfer
                 abort_unless((int) $input['version'] === $row->version, 409, 'تغيّرت المهمة. حدّثها قبل الإرسال.');
                 $event = match ($command) {
                     self::FROM_STORE => self::sendFromStore($task, $input),
-                    self::APPROVE_PUBLISHING => self::approvePublishing($task),
+                    self::APPROVE_PUBLISHING => self::approvePublishing($actor, $task),
                 };
                 $event += ['actorId' => (string) $actor->id, 'fromDepartment' => $task['department']];
                 $patch = ['department' => $event['toDepartment'], 'status' => 'in_progress',
