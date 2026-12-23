@@ -66,6 +66,17 @@ final class TaskFollowUp
         $flow = self::route($actor, $task['department'], $destination,
             viaDistribution: RecordAccess::canExecuteTaskFromDetails($actor, $task));
         if (!empty($old['needsExecution'])) $flow['needsExecution'] = true;
+        // Keep unfinished reviews on the same task across intermediate department hops.
+        $pending = $old['pendingReviews'] ?? [];
+        if (($old['stage'] ?? '') === 'review') {
+            $pending[] = array_intersect_key($old, array_flip(['stage','senderId','senderName','senderDepartment',
+                'productionDepartment','workerId','workerName','submittedAt','viaDistribution','publishingRevision']));
+        }
+        if ($pending) {
+            $flow['pendingReviews'] = $pending;
+            $flow['viaDistribution'] = true;
+            $flow['needsExecution'] = true;
+        }
         $forwardingQueue = ($old['stage'] ?? '') === 'routed' && !empty($old['senderId'])
             && ($old['viaDistribution'] ?? ($task['assignmentMode'] ?? '') === 'manager')
             && (empty($task['assigneeId']) || ManagerTaskDistribution::pending($actor, $task));
@@ -154,6 +165,15 @@ final class TaskFollowUp
             if (isset($legacy[0]['followUp'])) $task['followUp'] = $old['followUp'] = $legacy[0]['followUp'];
         }
         $stage = $old['followUp']['stage'] ?? '';
+        // A queue with no assignee cannot use a generic edit to lose the suspended review.
+        if (!empty($old['followUp']['pendingReviews'])) {
+            abort_unless(self::eligible($task) && !$takeover && $source === $destination
+                && ($old['parentTaskId'] ?? null) === ($task['parentTaskId'] ?? null)
+                && !in_array($task['employeeState'] ?? '', ['submitted','finished'], true)
+                && !in_array($task['assignmentMode'] ?? '', ['shared','shared_team'], true)
+                && ($task['sharedNodeType'] ?? '') !== 'team',
+                409, 'أكمل طلب الاستكمال أولاً لتعود المهمة إلى المراجعة الأصلية.');
+        }
         if ($stage === 'completed' && !empty($old['followUp']['publishedAt'])) {
             // Pricing and invoicing must keep the original publication receipt.
             abort_unless(in_array($task['status'] ?? '', TaskExecutionClock::APPROVED_STATUSES, true)
@@ -239,6 +259,11 @@ final class TaskFollowUp
     {
         $excluded = [$task['department']];
         $flow = $task['followUp'] ?? [];
+        if (($flow['stage'] ?? '') === 'review' || !empty($flow['pendingReviews'])) {
+            $excluded[] = SocialSubtaskFlow::PUBLISHING;
+            $excluded = array_merge($excluded, array_column($flow['pendingReviews'] ?? [], 'productionDepartment'));
+            if (($flow['stage'] ?? '') === 'review') $excluded[] = $flow['productionDepartment'] ?? '';
+        }
         if (!empty($flow['publishingRevision']) || !empty($flow['needsExecution'])
             || in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)) $excluded[] = SocialSubtaskFlow::PUBLISHING;
         return array_values(array_diff(TaskQueueTransfer::destinations(), $excluded));
@@ -248,7 +273,7 @@ final class TaskFollowUp
     public static function transferEmployees(array $task, ?array $candidates = null): array
     {
         $flow = $task['followUp'] ?? [];
-        if (!in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)
+        if (!in_array($flow['stage'] ?? '', ['returned', 'delivered', 'review'], true)
             || empty($flow['senderId']) || ($task['assigneeId'] ?? '') !== $flow['senderId']
             || ($flow['senderDepartment'] ?? '') !== $task['department']
             || !empty($flow['reviewRequester']) || !empty($flow['revisionClosed'])
@@ -355,7 +380,8 @@ final class TaskFollowUp
             return ['publish', 'publish_return'];
         }
         if ($employee === $flow['senderId'] && $task['department'] === $flow['senderDepartment']) {
-            if ($stage === 'review') return ['request_changes', 'approve_review'];
+            if ($stage === 'review') return self::destinations($task)
+                ? ['request_changes', 'supplement', 'approve_review'] : ['request_changes', 'approve_review'];
             if (in_array($stage, ['returned', 'delivered'], true)
                 && in_array($state, ['new', 'received', 'working', 'paused'], true)) {
                 $actions = [];
@@ -512,6 +538,7 @@ final class TaskFollowUp
                 $flow['needsExecution'] = true;
                 $text = 'أعاد المنفّذ المهمة لطالب التنفيذ لاستكمال المعلومات';
                 break;
+            case 'supplement':
             case 'reroute':
                 $department = $input['department'];
                 abort_unless(in_array($department, self::destinations($task), true), 422, 'اختر قسماً متاحاً للتوزيع.');
@@ -555,7 +582,7 @@ final class TaskFollowUp
                 $text = 'اعتمد مدير القسم العمل وسلّمه للمرسل';
                 break;
         }
-        $manager = $command === 'approve_review' || ($command === 'reroute' && $target === '');
+        $manager = $command === 'approve_review' || (in_array($command, ['reroute','supplement'], true) && $target === '');
         $assignment = self::assignment($task, $department, $target, $manager);
         if ($revision && !$assignment) {
             $target = '';
@@ -578,7 +605,15 @@ final class TaskFollowUp
         if ($note === '' && in_array($command, ['return_sender', 'request_changes'], true)) {
             $note = mb_substr($comment, 0, 2000);
         }
-        if ($command === 'deliver') $flow['deliveredChatCount'] = count($patch['workChat'] ?? $chat);
+        if (!empty($flow['pendingReviews']) && in_array($command, ['deliver','return_sender'], true)
+            && $recipient === $flow['pendingReviews'][array_key_last($flow['pendingReviews'])]['senderId']) {
+            $pending = $flow['pendingReviews'];
+            $flow = array_pop($pending);
+            if ($pending) $flow['pendingReviews'] = $pending;
+            $text .= ' واستؤنفت مراجعة عمل قسم '.$flow['productionDepartment'];
+        } elseif ($command === 'deliver') {
+            $flow['deliveredChatCount'] = count($patch['workChat'] ?? $chat);
+        }
         $flow['actorName'] = $actor->name;
         $flow['note'] = $note;
         $flow['at'] = now()->toIso8601String();

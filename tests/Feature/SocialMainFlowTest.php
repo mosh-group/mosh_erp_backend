@@ -220,10 +220,14 @@ final class SocialMainFlowTest extends TestCase
         $this->command('review')->assertForbidden();
         $this->assertLegacyPublishingBlocked();
         $this->command('accept')->assertOk();
-        $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
-        $this->loginAs('DESIGN');
-        $this->command('review')->assertForbidden();
-        $this->command('finalize')->assertOk();
+        if (empty($this->task()->data['customerPackageId'])) {
+            $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
+            $this->loginAs('DESIGN');
+            $this->command('review')->assertForbidden();
+            $this->command('finalize')->assertOk();
+        } else {
+            $this->assertSame('التصميم', $this->task()->data['socialFlow']['deliveredProduction']['productionDepartment']);
+        }
         $this->assertStage('key_account', 'E-'.$requester);
         $this->loginAs($requester);
     }
@@ -1097,7 +1101,7 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('KEY');
         $this->command('accept')->assertNotFound();
         $this->loginAs('OTHER');
-        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['accept', 'revise']);
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['accept', 'revise', 'route']);
         $this->command('review')->assertForbidden();
         $this->command('revise', ['note' => '  '])->assertUnprocessable();
         $this->command('revise', ['note' => 'Use the new logo'])->assertOk();
@@ -1107,9 +1111,9 @@ final class SocialMainFlowTest extends TestCase
         $this->command('send_requester')->assertOk();
         $this->loginAs('OTHER');
         $this->command('accept')->assertOk();
-        $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
-        $this->loginAs('DESIGN');
-        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['finalize', 'revise']);
+        $this->assertStage('key_account', 'E-OTHER');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonFragment(['packageTask' => true]);
+        $this->command('finalize')->assertForbidden();
         $this->command('revise', ['note' => 'Fix the margins'])->assertOk();
         $this->assertStage('production', 'E-DESIGNER', 'التصميم');
         $this->loginAs('DESIGNER');

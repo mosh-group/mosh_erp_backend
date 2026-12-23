@@ -570,7 +570,7 @@ final class SocialSubtaskFlow
     private static function transferEmployees(User $actor, array $task, array $managers): array
     {
         $flow = $task['socialFlow'];
-        if ($flow['stage'] !== 'key_account' || ($flow['keyAccountIds'] ?? []) !== [(string) $actor->employee_id]
+        if (!in_array($flow['stage'], ['key_account', 'requester_review'], true) || ($flow['keyAccountIds'] ?? []) !== [(string) $actor->employee_id]
             || ($task['keyAccountFlow']['status'] ?? '') === 'approved'
             || !self::marketingAssignment($actor, $task)) return [];
         return array_values(array_filter(TaskExecutionRoster::employees($task),
@@ -594,7 +594,8 @@ final class SocialSubtaskFlow
                 ? ['send_requester', !empty($task['socialFlow']['directProduction']) ? 'assign' : 'revise'] : [],
             'requester_review' => $assigned && $task['department'] === self::MARKETING
                 && ($task['socialFlow']['keyAccountId'] ?? '') === (string) $actor->employee_id
-                && self::canReceiveSocialTasks($actor) ? ['accept', 'revise'] : [],
+                && self::canReceiveSocialTasks($actor)
+                ? (CustomerPackages::includesTask($task) ? ['accept', 'revise', 'route'] : ['accept', 'revise']) : [],
             'production_approval' => self::manager($actor, $task['department']) ? ['finalize', 'revise'] : [],
             'approval' => self::manager($actor, self::MARKETING) ? ['return', 'approve']
                 : (self::inQueue($actor, $task) ? ['route'] : []),
@@ -642,6 +643,7 @@ final class SocialSubtaskFlow
         $actions = self::actions($actor, $task);
         $data = ['id' => (string) $task['id'], 'version' => $task['_version'], 'actions' => $actions]
             + $task['socialFlow'];
+        $data['packageTask'] = CustomerPackages::includesTask($task);
         if (array_intersect(['return', 'distribute'], $actions)) $data = array_replace($data, self::marketingDirectory());
         if (in_array('approve', $actions, true)) $data['publishers'] = self::publishers();
         if (in_array('publish_transfer', $actions, true)) {
@@ -881,6 +883,13 @@ final class SocialSubtaskFlow
                 }
                 break;
             case 'accept':
+                if (CustomerPackages::includesTask($task)) {
+                    $id = self::requesterId($flow);
+                    $text = 'اعتمد موظف التسويق عمل قسم '.$flow['productionDepartment'].' ضمن الباقة';
+                    $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id],
+                        'deliveredProduction' => self::delivery($flow)];
+                    break;
+                }
                 $department = $flow['productionDepartment'];
                 $id = self::productionManagerId($department);
                 $flow['stage'] = 'production_approval';
@@ -986,7 +995,8 @@ final class SocialSubtaskFlow
                 ];
         }
         // A queue redirect or another question must not turn unfinished work into a publication approval.
-        if (!empty($task['socialFlow']['needsExecution']) && $command !== 'finalize') $flow['needsExecution'] = true;
+        if (!empty($task['socialFlow']['needsExecution']) && $command !== 'finalize'
+            && !($command === 'accept' && isset($flow['deliveredProduction']))) $flow['needsExecution'] = true;
         $name = '';
         if ($id !== '') {
             $employee = Employee::find($id);
@@ -1010,7 +1020,8 @@ final class SocialSubtaskFlow
             'returnedForRevision' => false, 'reviewManager' => '', 'socialFlow' => $flow,
             'history' => [...($task['history'] ?? []), ['text' => $history]],
         ];
-        if (in_array($command, ['return_for_info', 'request_info', 'reroute'], true) && $note !== '') {
+        if ((in_array($command, ['return_for_info', 'request_info', 'reroute'], true)
+            || ($command === 'route' && $task['socialFlow']['stage'] === 'requester_review')) && $note !== '') {
             $chat = $task['workChat'] ?? [];
             $last = end($chat);
             if (($last['byId'] ?? '') !== (string) $actor->id || !empty($last['deletedAt'])

@@ -652,6 +652,39 @@ final class SocialSubtaskFlowTest extends TestCase
         }
     }
 
+    public function test_package_requester_can_transfer_and_accept_without_production_manager_but_not_publish(): void
+    {
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data' => ['customerPackageId' => (string) Str::ulid(), 'packageItemType' => 'reel'] + $parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->assignWorker('التصميم', 'WALID', 'DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.packageTask', true)
+            ->assertJsonPath('data.actions', ['accept','revise','route']);
+        $this->command('route', ['department' => 'النشر'])->assertUnprocessable();
+        $this->command('route', ['department' => 'التصوير', 'note' => 'صور المنتج'])->assertOk();
+        $this->assignWorker('التصوير', 'PHOTO', 'PHOTOGRAPHER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم', 'employeeId' => 'E-DESIGNER'])->assertOk();
+        $this->signIn('DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->command('accept')->assertOk();
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
+        $this->command('revise', ['note' => 'تعديل اللون'])->assertOk();
+        $this->signIn('DESIGNER');
+        $this->command('send_requester')->assertOk();
+        $this->signIn('KEY');
+        $this->command('accept')->assertOk();
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertForbidden();
+        $this->command('review')->assertOk();
+        $this->assertStage('approval', self::MARKETING, 'E-MARKETING');
+    }
+
     public function test_requester_can_reach_the_first_designer_after_photography_and_editing_on_the_same_task(): void
     {
         $this->createTask(['socialKeyAccountIds' => ['E-KEY', 'E-OTHER']])->assertCreated();

@@ -38,6 +38,11 @@ final class CustomerPackages
         return $task['customerPackageId'] ?? null;
     }
 
+    public static function includesTask(array $task): bool
+    {
+        return !empty(self::packageId($task));
+    }
+
     private static function publishingPackage(array $task): ?array
     {
         $id = self::packageId($task);

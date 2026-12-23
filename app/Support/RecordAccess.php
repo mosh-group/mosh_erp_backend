@@ -250,9 +250,9 @@ class RecordAccess
                 || (empty($document['assigneeId']) && ($document['employeeState'] ?? 'new') === 'new')) {
                 $actions = TaskFollowUp::actions($u, $document);
                 if ($actions || isset($document['followUp'])) $document['followUpActions'] = $actions;
-                if (in_array('reroute', $actions, true)) {
+                if (array_intersect(['reroute', 'supplement'], $actions)) {
                     $document['followUpDestinations'] = TaskFollowUp::destinations($document);
-                    if (in_array($document['followUp']['stage'] ?? '', ['returned','delivered'], true)) {
+                    if (in_array($document['followUp']['stage'] ?? '', ['returned','delivered','review'], true)) {
                         $transfers[$index] = $document;
                         if ($roster !== null) $transfers[$index]['executionRoster'] = $roster;
                     }
