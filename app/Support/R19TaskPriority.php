@@ -9,7 +9,7 @@ final class R19TaskPriority
     public static function canManage(User $actor, array $task): bool
     {
         return $actor->active && ($actor->root() || $actor->administration() ||
-            (!empty($task['department']) && $actor->manages((string)$task['department'])));
+            (!empty($task['department']) && $actor->managesWork((string)$task['department'])));
     }
 
     public static function urgent(array $task): bool

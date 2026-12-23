@@ -16,15 +16,15 @@ final class TaskConversation
             return !in_array($task['status'] ?? '', ['awaiting_invoice', 'no_invoice'], true);
         }
 
-        return $actor->manages($task['department'] ?? '')
-            || $actor->allows(RecordAccess::module('tasks', $task), 'edit');
+        return $actor->managesWork($task['department'] ?? '')
+            || $actor->allowsWork(RecordAccess::module('tasks', $task), 'edit');
     }
 
     public static function canAttach(User $actor, array $task): bool
     {
         return RecordAccess::taskOwn($actor, $task)
             || SocialSubtaskFlow::productionMember($actor, $task)
-            || $actor->allows(RecordAccess::module('tasks', $task), 'attachments');
+            || $actor->allowsWork(RecordAccess::module('tasks', $task), 'attachments');
     }
 
     public static function task(User $actor,string $id,bool $write=true): Task
@@ -43,7 +43,7 @@ final class TaskConversation
         $module=RecordAccess::module('tasks',$task);
         if (data_get($actor->data,'moduleOverrides.'.$module.'.edit')===false) return (string)($message['byId']??'')===(string)$actor->id;
         return (string)($message['byId']??'')===(string)$actor->id || $actor->root() ||
-            ($actor->manages($task['department']??'')&&$actor->allows($module,'edit'));
+            ($actor->managesWork($task['department']??'')&&$actor->allowsWork($module,'edit'));
     }
     public static function send(User $a,string $id,array $in): array
     {

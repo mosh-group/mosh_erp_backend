@@ -18,7 +18,7 @@ final class SocialSubtaskFlow
     {
         // manages() alone includes administrators who do not hold this position.
         return $actor->active && !$actor->must_change && $actor->employee_id
-            && (DepartmentManagers::effective()[$department] ?? '') === (string) $actor->employee_id
+            && (DepartmentManagers::workEffective()[$department] ?? '') === (string) $actor->employee_id
             && $actor->employee && BusinessRules::taskEmployeeEligible($actor->employee, $department);
     }
 
@@ -29,7 +29,7 @@ final class SocialSubtaskFlow
 
     private static function marketingManager(): Employee
     {
-        $id = DepartmentManagers::effective()[self::MARKETING] ?? '';
+        $id = DepartmentManagers::workEffective()[self::MARKETING] ?? '';
         $manager = $id === '' ? null : User::with('employee')->where('employee_id', $id)->get()
             ->first(fn (User $user) => self::manager($user, self::MARKETING)
                 && RecordAccess::taskDepartmentAccess($user, self::MARKETING, 'details') !== 'none');
@@ -156,9 +156,9 @@ final class SocialSubtaskFlow
         if (($employee->data['department'] ?? '') !== self::MARKETING
             || !BusinessRules::taskEmployeeEligible($employee, self::MARKETING)) return false;
 
-        $managers = DepartmentManagers::coverage();
+        $managers = DepartmentManagers::workCoverage();
         return ($managers['primary'][self::MARKETING] ?? null) !== $employee->id
-            && ($managers['effective'][self::MARKETING] ?? null) !== $employee->id
+            && (isset($managers['manual'][self::MARKETING]) || ($managers['effective'][self::MARKETING] ?? null) !== $employee->id)
             && !in_array($employee->id, config('mosh.personal_publishing_accounts', []), true);
     }
 
@@ -175,7 +175,7 @@ final class SocialSubtaskFlow
     {
         return self::manager($user, self::MARKETING)
             && !in_array($user->employee_id, config('mosh.personal_publishing_accounts', []), true)
-            && $user->allows('marketing', 'status')
+            && $user->allowsWork('marketing', 'status')
             && RecordAccess::taskDepartmentAccess($user, self::MARKETING, 'details') !== 'none';
     }
 
@@ -207,7 +207,7 @@ final class SocialSubtaskFlow
     public static function canExecuteMarketingAssignment(User $user): bool
     {
         if (!self::canReceiveSocialTasks($user)) return false;
-        if ($user->allows('marketing', 'status')) return true;
+        if ($user->allowsWork('marketing', 'status')) return true;
         $overrides = $user->data['moduleOverrides'] ?? [];
         $marketing = $overrides['marketing'] ?? [];
         $former = $overrides['social'] ?? [];
@@ -240,7 +240,7 @@ final class SocialSubtaskFlow
             // A transferred employee's indexed department can lag behind their HR document.
             // The model projects only known legacy employees into the current department.
             $query = Employee::whereIn('data->department', [self::MARKETING, ...SocialDepartments::FORMER]);
-            $manager = $publishingReturn !== null ? (DepartmentManagers::effective()[self::MARKETING] ?? '') : '';
+            $manager = $publishingReturn !== null ? (DepartmentManagers::workEffective()[self::MARKETING] ?? '') : '';
             if ($manager !== '') $query->orWhere('id', $manager);
             $staff = $query->with(['account' => fn ($relation) => $relation->chaperone('employee')->with('role')])
                 ->get()->filter(fn (Employee $person) => self::marketingStaff($person)
@@ -268,7 +268,7 @@ final class SocialSubtaskFlow
     /** Limit eligibility checks to the employee's own and managed departments. */
     public static function productionDepartments(User $account): array
     {
-        $managed = array_keys(DepartmentManagers::effective(), (string) $account->employee_id, true);
+        $managed = array_keys(DepartmentManagers::workEffective(), (string) $account->employee_id, true);
         return array_intersect(BusinessRules::departments(), [$account->employee->data['department'] ?? '', ...$managed]);
     }
 
@@ -285,7 +285,7 @@ final class SocialSubtaskFlow
         return Setting::readOnlySnapshot(function () use ($target, $from) {
             $departments = self::routingDepartments($from);
             if ($target !== null) $departments = array_intersect($departments, [$target]);
-            $ids = array_intersect_key(DepartmentManagers::effective(), array_flip($departments));
+            $ids = array_intersect_key(DepartmentManagers::workEffective(), array_flip($departments));
             $accounts = User::with(['employee', 'role'])->whereIn('employee_id', array_values($ids))
                 ->where('active', true)->where('must_change', false)->get()->groupBy('employee_id');
             $available = [];
@@ -315,7 +315,9 @@ final class SocialSubtaskFlow
     private static function productionEmployees(string $department, ?string $only = null): array
     {
         return Setting::readOnlySnapshot(function () use ($department, $only) {
-            $manager = DepartmentManagers::effective()[$department] ?? null;
+            $coverage = DepartmentManagers::workCoverage();
+            // The acting employee may keep working on this assignment and approve it.
+            $manager = $coverage['manual'][$department]['managerId'] ?? $coverage['effective'][$department] ?? null;
             $accounts = User::with(['employee', 'role'])->where('active', true)->where('must_change', false)
                 ->when($only !== null, fn ($query) => $query->where('employee_id', $only))
                 ->whereHas('employee', fn ($query) => SocialDepartments::staffIn($query, $department))->get();

@@ -91,7 +91,7 @@ final class TaskFollowUp
             }
             if (isset($task['followUp']) || empty($task['id']) || !self::eligible($task)) continue;
             if ($forWrite || RecordAccess::taskOwn($viewer, $task)
-                || ($managed[$task['department']] ??= $viewer->manages($task['department']))) {
+                || ($managed[$task['department']] ??= $viewer->managesWork($task['department']))) {
                 $ids[$task['id']] = $index;
             }
         }
@@ -418,7 +418,7 @@ final class TaskFollowUp
      * has no assigned employee, but still needs an available manager. */
     private static function assignment(array $task, string $department, string $target, bool $manager): ?array
     {
-        $recipient = $target ?: (DepartmentManagers::effective()[$department] ?? '');
+        $recipient = $target ?: (DepartmentManagers::workEffective()[$department] ?? '');
         $person = $recipient ? Employee::find($recipient) : null;
         if (!$person || !BusinessRules::taskEmployeeEligible($person, $department)) return null;
         $patch = [
@@ -546,7 +546,7 @@ final class TaskFollowUp
                 break;
             case 'approve_review':
                 $department = $flow['productionDepartment'];
-                $target = DepartmentManagers::effective()[$department] ?? '';
+                $target = DepartmentManagers::workEffective()[$department] ?? '';
                 $flow['stage'] = 'final';
                 $text = 'تمت الموافقة وأُرسل العمل لمدير القسم للاعتماد النهائي والتسليم';
                 break;

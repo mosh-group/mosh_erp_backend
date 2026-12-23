@@ -80,8 +80,8 @@ final class PersonalTask
     private static function canReview(User $actor, array $task): bool
     {
         $department = (string) ($task['department'] ?? '');
-        $manager = (string) (DepartmentManagers::effective()[$department] ?? '');
+        $manager = (string) (DepartmentManagers::workEffective()[$department] ?? '');
         return $manager !== '' && $manager === (string) $actor->employee_id
-            && $actor->allows(User::departmentApp($department), 'approve') && ($task['employeeState'] ?? '') === 'submitted';
+            && $actor->allowsWork(User::departmentApp($department), 'approve') && ($task['employeeState'] ?? '') === 'submitted';
     }
 }

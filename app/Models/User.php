@@ -1,7 +1,7 @@
 <?php
 namespace App\Models;
 
-use App\Support\{AccountAccess, SocialDepartments, SocialSubtaskFlow};
+use App\Support\{AccountAccess, DepartmentManagers, SocialDepartments, SocialSubtaskFlow};
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Foundation\Auth\User as LaravelUser;
@@ -166,7 +166,7 @@ class User extends LaravelUser implements Authenticatable
     public function marketingTasksOnly(): bool
     {
         return !$this->root() && SocialSubtaskFlow::canReceiveSocialTasks($this)
-            && !$this->manages(SocialSubtaskFlow::MARKETING)
+            && !$this->managesWork(SocialSubtaskFlow::MARKETING)
             && ($this->taskScope() === 'mine' || !$this->allows('marketing', 'view'));
     }
     /** Delegated billing and service access for existing tasks only. */
@@ -195,6 +195,38 @@ class User extends LaravelUser implements Authenticatable
         if (!$employee || !\App\Support\R19HrAccess::activeEmployee($employee)) return false;
         return (string)(\App\Support\DepartmentManagers::effective()[$department] ?? '') === (string)$this->employee_id;
     }
+    /** Manual delegation affects task operations only. Never feed these grants into
+     * allows(), customer, billing, hiring, leave, payroll or general creation policies. */
+    public function managesWork(string $department): bool
+    {
+        if (!$this->active || $this->must_change) return false;
+        if ($this->root()) return true;
+        return $this->employee_id && $this->employee && \App\Support\R19HrAccess::activeEmployee($this->employee)
+            && (DepartmentManagers::workEffective()[$department] ?? '') === (string) $this->employee_id;
+    }
+
+    private function workPermissions(): array
+    {
+        if (!$this->active || $this->must_change || !$this->employee_id || $this->root()) return [];
+        $result = [];
+        foreach (DepartmentManagers::workCoverage()['manual'] as $department => $term) {
+            $module = self::departmentApp($department);
+            if ($term['delegateUserId'] === (string) $this->id) {
+                // "create" here only permits linked work, never a new standalone task.
+                $result[$module] = array_fill_keys(['view','list','details','running','approvals',
+                    'assign','edit','status','approve','attachments','create'], true);
+            } elseif ($term['managerUserId'] === (string) $this->id) {
+                $result[$module] = array_fill_keys(['assign','edit','approve','approvals','create'], false);
+            }
+        }
+        return $result;
+    }
+
+    public function allowsWork(string $module, string $action = 'view'): bool
+    {
+        return $this->workPermissions()[$module][$action] ?? $this->allows($module, $action);
+    }
+
     private function managesModule(string $module): bool
     {
         if (!$this->employee_id) return false;
@@ -214,7 +246,7 @@ class User extends LaravelUser implements Authenticatable
         $globals=['communicationOversight','connectFacebook','publishFacebookDirect','scheduleFacebookDirect','approveFacebookPosts','viewFacebookInsights','viewITSecrets','manageITAccounts','connectInstagram','scheduleInstagramDirect','publishInstagramDirect','approveInstagramPosts','viewInstagramInsights','systemCustomization','appearanceSettings','manageUsers','managePermissions','viewPasswords','auditLog','publishAdministrativeCirculars','createTasks','createCustomers','editCustomers','notifications','viewAllTasks','editCoreTaskData','deleteTasks','viewArchive','zktecoStatus','zktecoSyncActivity','zktecoUnmapped','zktecoRetry','zktecoReconciliation','zktecoErrors','zktecoDeviceDetails','zktecoRawAudit','zktecoMappings','zktecoMappingActions','manageOfficialStationery','approveOfficialSeal'];
         $globals = array_merge($globals, self::PERSONAL_TASK_PERMISSIONS);
         $permissions=[];foreach ($modules as $module) foreach ($actions as $action) $permissions[$module][$action]=$this->allows($module,$action);
-        return ['role'=>$this->role?->document(),'effectivePermissions'=>['modules'=>$permissions,'globals'=>array_combine($globals,array_map(fn($key)=>$key==='createCustomers'?$this->customerPermission('create'):($key==='editCustomers'?$this->customerPermission('edit'):$this->globalPermission($key)),$globals))],'effectiveTaskScope'=>$this->taskScope()]
+        return ['role'=>$this->role?->document(),'workPermissions'=>$this->workPermissions(),'effectivePermissions'=>['modules'=>$permissions,'globals'=>array_combine($globals,array_map(fn($key)=>$key==='createCustomers'?$this->customerPermission('create'):($key==='editCustomers'?$this->customerPermission('edit'):$this->globalPermission($key)),$globals))],'effectiveTaskScope'=>$this->taskScope()]
             + \App\Support\PurchaseExecutiveReview::permissions($this);
     }
     public function document(): array
@@ -224,6 +256,7 @@ class User extends LaravelUser implements Authenticatable
         return array_merge($data, ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
+            'workPermissions'=>$this->workPermissions(),
             'canOpenTasksSection'=>$this->canOpenTasksSection(),
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'canCreateGeneralTask'=>$this->canCreateGeneralTask(),

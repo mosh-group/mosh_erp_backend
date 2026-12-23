@@ -21,8 +21,8 @@ final class TaskQueueTransfer
         return match ($command) {
             self::FROM_STORE => $actor->root() && $actor->username === 'mosh_admin',
             self::APPROVE_PUBLISHING => ($actor->root() || SocialSubtaskFlow::canCreate($actor))
-                && $actor->allows('marketing', 'view') && $actor->allows('marketing', 'details')
-                && $actor->allows('marketing', 'approve'),
+                && $actor->allowsWork('marketing', 'view') && $actor->allowsWork('marketing', 'details')
+                && $actor->allowsWork('marketing', 'approve'),
             default => false,
         };
     }
@@ -96,7 +96,7 @@ final class TaskQueueTransfer
         $queues = Setting::readOnlySnapshot(fn () => Setting::memoizedRead('@task-receiving-queues', function () {
             // Administration needs a named recipient, and administrative services is a logistics alias.
             $departments = array_diff(BusinessRules::departments(), ['المهمات', 'الإدارة', 'الخدمات الإدارية']);
-            $managers = array_filter(array_intersect_key(DepartmentManagers::effective(), array_flip($departments)));
+            $managers = array_filter(array_intersect_key(DepartmentManagers::workEffective(), array_flip($departments)));
             if (!$managers) return [];
             $departments = array_intersect($departments, array_keys($managers));
             $users = User::with(['employee', 'role'])->where('active', true)

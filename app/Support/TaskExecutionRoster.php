@@ -29,7 +29,7 @@ final class TaskExecutionRoster
                 || ($flow['stage'] ?? '') !== 'production'
                 || !in_array($old['socialFlow']['stage'] ?? '', ['production_assignment', 'production_review', 'production'], true)
                 || (($old['socialFlow']['stage'] ?? '') === 'production' && !empty($old['assigneeId']))
-                || (DepartmentManagers::effective()[$department] ?? null) !== (string) $actor->employee_id) return;
+                || (DepartmentManagers::workEffective()[$department] ?? null) !== (string) $actor->employee_id) return;
             $ids = $flow['productionIds'] ?? [$target];
         } else {
             $selfAssignment = ($task['assignmentMode'] ?? '') === 'manager_self'
@@ -64,6 +64,8 @@ final class TaskExecutionRoster
                 'before_data->socialFlow->stage as prior_stage', 'after_data->socialFlow->stage as stage',
                 'after_data->socialFlow->assignedBy as assigned_by', 'after_data->socialFlow->productionIds as members']);
         if ($events->isEmpty()) return [];
+        // Historical assignments predate manual work delegation. Today's
+        // temporary manager never replaces the assigning manager in that audit.
         $managers = DepartmentManagers::effective();
         $actors = User::whereKey($events->pluck('actor_id')->all())->pluck('employee_id', 'id');
         $rosters = [];

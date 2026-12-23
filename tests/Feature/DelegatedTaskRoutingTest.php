@@ -1,0 +1,233 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\{Employee, Setting, Task, User};
+use App\Support\{Audit, CustomerPackages, DelegatedTaskLog, ManagerTaskDistribution, RecordAccess, TaskExecutionRoster};
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+final class DelegatedTaskRoutingTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const DESIGN = 'التصميم';
+    private const MARKETING = 'التسويق';
+
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->assertSame('sqlite', config('database.default'));
+        $this->assertSame(':memory:', config('database.connections.sqlite.database'));
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->seed();
+        foreach (['lead'=>self::DESIGN, 'temp'=>self::DESIGN, 'worker'=>self::DESIGN,
+            'head'=>self::MARKETING, 'sender'=>self::MARKETING, 'colleague'=>self::MARKETING, 'publisher'=>'النشر'] as $name=>$dept) {
+            $manager = in_array($name, ['lead','head','publisher'], true);
+            Employee::create(['id'=>$name, 'department'=>$dept, 'status'=>'active',
+                'data'=>['name'=>$name, 'department'=>$dept, 'active'=>true, 'employmentStatus'=>'active']]);
+            User::create(['id'=>'u-'.$name, 'username'=>'u-'.$name, 'name'=>$name, 'employee_id'=>$name,
+                'role_id'=>$manager ? 'role_manager' : 'role_employee', 'department'=>$dept, 'auth_version'=>1,
+                'active'=>true, 'is_root'=>false, 'must_change'=>false, 'password'=>'Task-example-only-2026!',
+                'data'=>$manager ? [] : ['taskScope'=>'mine', 'moduleOverrides'=>[User::departmentApp($dept)=>[
+                    'view'=>true, 'status'=>true, 'details'=>true, 'list'=>false, 'assign'=>false, 'approve'=>false, 'edit'=>false,
+                ]]]]);
+        }
+        Setting::findOrFail('department-managers')->update(['value'=>[
+            self::DESIGN=>'lead', 'التصوير'=>'lead', self::MARKETING=>'head', 'النشر'=>'publisher',
+        ]]);
+        Setting::create(['id'=>'_work_delegations', 'version'=>1,
+            'value'=>['enabled'=>[self::DESIGN=>true, self::MARKETING=>true]]]);
+    }
+
+    private function loginAs(string $name): User
+    {
+        $actor = User::findOrFail('u-'.$name);
+        $this->actingAs($actor)->withSession(['auth_version'=>1,'last_activity'=>now()->getTimestamp()]);
+        return $actor;
+    }
+
+    private function start(string $department = self::DESIGN): string
+    {
+        $this->loginAs($department === self::DESIGN ? 'lead' : 'head');
+        return $this->postJson('/api/work-delegations', [
+            'department'=>$department, 'action'=>'start', 'reason'=>'meeting', 'hours'=>2,
+            'delegateId'=>$department === self::DESIGN ? 'temp' : 'sender', 'requestId'=>(string)Str::uuid(),
+        ])->assertOk()->json('data.history.0.id');
+    }
+
+    private function task(string $id, string $assignee = '', array $more = []): Task
+    {
+        $data = $more + compact('id', 'assignee') + ['title'=>$id,'department'=>self::DESIGN,
+            'assigneeId'=>$assignee, 'status'=>'in_progress','employeeState'=>'new',
+            'assignmentMode'=>$assignee ? 'direct' : 'manager'];
+        return Task::create(['id'=>$id, 'department'=>$data['department'], 'status'=>'in_progress',
+            'employee_id'=>$assignee ?: null, 'data'=>$data, 'version'=>1]);
+    }
+
+    public function test_old_assignments_remain_available_for_follow_up_during_delegation(): void
+    {
+        $before = ['department'=>self::DESIGN, 'assigneeId'=>'', 'assignmentMode'=>'manager'];
+        $after = ['department'=>self::DESIGN, 'assigneeId'=>'worker', 'assignmentMode'=>'manager_assigned', 'employeeState'=>'new'];
+        Audit::record($this->loginAs('lead'), 'tasks', 'tasks', 'LEGACY', 'update', $before, $after);
+        $task = $this->task('LEGACY', 'sender', ['department'=>self::MARKETING])->document();
+        $previous = TaskExecutionRoster::employees($task);
+        $this->assertSame(['worker'], array_column($previous, 'id'));
+        $this->start();
+        $this->assertSame($previous, TaskExecutionRoster::employees($task));
+    }
+
+    public function test_legacy_task_review_records_the_delegate_and_manager(): void
+    {
+        $this->task('HISTORIC', 'worker', ['origin'=>'personal-task', 'personalTaskKind'=>'general',
+            'creatorId'=>'u-worker', 'employeeState'=>'submitted']);
+        $this->start();
+        $this->loginAs('temp');
+        $this->patchJson('/api/tasks/HISTORIC', ['_version'=>1, 'status'=>'completed', 'employeeState'=>'finished'])->assertOk();
+        $actions = DelegatedTaskLog::forTask('HISTORIC');
+        $this->assertCount(1, $actions);
+        $this->assertSame('temp', $actions[0]['actorName']);
+        $this->assertSame('lead', $actions[0]['managerName']);
+    }
+
+    public function test_task_only_distribution_and_immediate_revocation_without_moving_personal_work(): void
+    {
+        $this->task('QUEUE');
+        $this->task('WORKING', 'temp', ['assignmentMode'=>'manager_assigned']);
+        $this->task('OLD', 'lead');
+        $term = $this->start();
+        $lead = $this->loginAs('lead');
+        $this->assertTrue($lead->manages(self::DESIGN));
+        $this->assertFalse($lead->managesWork(self::DESIGN));
+        $this->assertTrue($lead->managesWork('التصوير'));
+        $this->assertTrue(ManagerTaskDistribution::canDistribute($lead, 'التصوير'));
+        $assignment = ['_version'=>1, 'assigneeId'=>'worker', 'assignmentMode'=>'manager_assigned'];
+        $this->patchJson('/api/tasks/QUEUE', $assignment)->assertForbidden();
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+
+        $temp = $this->loginAs('temp');
+        $this->assertFalse($temp->manages(self::DESIGN));
+        $this->assertFalse($temp->allows('design', 'approve'));
+        $this->assertTrue($temp->allowsWork('design', 'approve'));
+        $this->assertTrue(ManagerTaskDistribution::canDistribute($temp, self::DESIGN));
+        $this->assertFalse(ManagerTaskDistribution::canDistribute($temp, 'التصوير'));
+        $this->assertFalse($temp->canCreateGeneralTask());
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id','WORKING');
+        $this->getJson('/api/tasks/OLD')->assertOk()->assertJsonPath('data.pendingManagerDistribution', true);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId'=>'QUEUE'])->assertJsonFragment(['taskId'=>'OLD']);
+        $this->patchJson('/api/tasks/QUEUE', $assignment)->assertOk()->assertJsonPath('data.assigneeId', 'worker');
+
+        $this->loginAs('lead');
+        $this->postJson('/api/work-delegations', ['department'=>self::DESIGN,'action'=>'revoke',
+            'id'=>$term,'requestId'=>(string)Str::uuid()])->assertOk();
+        $this->assertTrue(ManagerTaskDistribution::canDistribute($lead, self::DESIGN));
+        $this->assertFalse(ManagerTaskDistribution::canDistribute($temp, self::DESIGN));
+        $this->assertFalse(RecordAccess::readable($temp, 'tasks', Task::findOrFail('QUEUE')->document(), 'details'));
+        $this->assertSame('worker', Task::findOrFail('QUEUE')->employee_id);
+    }
+
+    public function test_pending_approvals_switch_immediately_and_expire_even_without_task_writes(): void
+    {
+        $social = $this->task('SOCIAL', 'lead', ['socialFlow'=>[
+            'stage'=>'production_assignment','productionDepartment'=>self::DESIGN,
+            'keyAccountId'=>'sender','keyAccountIds'=>['sender'],
+        ]]);
+        $this->start();
+        $this->loginAs('temp');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.assigneeId','temp');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId'=>'SOCIAL']);
+        $this->getJson('/api/r34/social-subtasks/SOCIAL')->assertOk()->assertJsonFragment(['assign']);
+        $final = $this->task('FINAL', 'temp', ['assignmentMode'=>'follow_up', 'followUp'=>[
+            'stage'=>'final', 'productionDepartment'=>self::DESIGN, 'workerId'=>'worker',
+            'senderDepartment'=>self::MARKETING, 'senderId'=>'sender',
+        ]]);
+        $this->travel(2)->hours();
+        $this->loginAs('temp');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonMissing(['taskId'=>'SOCIAL']);
+        $this->loginAs('lead');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId'=>'FINAL']);
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/tasks/FINAL')->assertOk()->assertJsonPath('data.assigneeId','lead')
+            ->assertJsonFragment(['followUpActions'=>['deliver','request_changes']]);
+        $this->assertSame('lead', $social->fresh()->employee_id);
+        $this->assertSame('temp', $final->fresh()->employee_id);
+        $this->assertSame(1, $final->fresh()->version);
+    }
+
+    public function test_social_assignment_to_acting_designer_in_person_and_as_part_of_a_team(): void
+    {
+        $this->start();
+        $this->loginAs('temp');
+        $flow = ['stage'=>'production_assignment','productionDepartment'=>self::DESIGN,
+            'keyAccountId'=>'sender','keyAccountIds'=>['sender']];
+        $this->task('SELF', 'lead', ['socialFlow'=>$flow]);
+        $this->task('TEAM', 'temp', ['socialFlow'=>$flow]);
+        $command = function (string $id, string $command, array $params = []) {
+            return $this->postJson('/api/r34/social-subtasks/'.$id, $params + [
+                'command'=>$command, 'version'=>Task::findOrFail($id)->version, 'requestId'=>(string)Str::uuid(),
+            ])->assertOk();
+        };
+        $roster = $this->getJson('/api/r34/social-subtasks/SELF')->assertOk()->json('data.employees');
+        $this->assertEqualsCanonicalizing(['worker','temp'], array_column($roster, 'id'));
+        $command('SELF', 'assign', ['employeeIds'=>['temp']]);
+        $command('SELF', 'send_requester');
+        $this->loginAs('sender');
+        $command('SELF', 'accept');
+        $this->loginAs('temp');
+        $command('SELF', 'finalize');
+        $this->assertSame('sender', Task::findOrFail('SELF')->employee_id);
+        $this->loginAs('lead');
+        $this->getJson('/api/work-delegations?department='.urlencode(self::DESIGN))->assertOk()
+            ->assertJsonFragment(['selfApproval'=>true]);
+        $this->loginAs('temp');
+        $command('TEAM', 'assign', ['employeeIds'=>['worker','temp']]);
+        $this->getJson('/api/r34/social-subtasks/TEAM')->assertOk()->assertJsonPath('data.actions', ['deliver','start_share']);
+        $command('TEAM', 'start_share');
+    }
+
+    public function test_marketing_delegate_can_claim_existing_shared_work(): void
+    {
+        $this->task('SHARED', 'colleague', ['department'=>self::MARKETING, 'socialFlow'=>[
+            'stage'=>'key_account','keyAccountId'=>'colleague','keyAccountIds'=>['colleague','sender'],
+        ]]);
+        $this->start(self::MARKETING);
+        $this->loginAs('sender');
+        $this->postJson('/api/r34/social-subtasks/SHARED', [
+            'command'=>'claim','version'=>1,'requestId'=>(string)Str::uuid(),
+        ])->assertOk();
+        $row = Task::findOrFail('SHARED');
+        $this->assertSame('sender', $row->employee_id);
+        $this->assertSame('received', $row->data['employeeState']);
+    }
+
+    public function test_marketing_delegate_approves_own_submission_without_hr_or_financial_permissions(): void
+    {
+        $this->task('POST', 'sender', ['department'=>self::MARKETING,'employeeState'=>'submitted',
+            'marketingApprovalIntent'=>'publish']);
+        $this->start(self::MARKETING);
+        $this->loginAs('head');
+        $this->getJson('/api/marketing/task-tracking?followUp=1')->assertForbidden();
+        $approve = ['version'=>1, 'requestId'=>(string)Str::uuid()];
+        $this->postJson('/api/r34/tasks/POST/approve-publishing', $approve)->assertForbidden();
+        $sender = $this->loginAs('sender');
+        $this->assertFalse($sender->canCreateGeneralTask());
+        $this->assertFalse($sender->manages(self::MARKETING));
+        $this->assertTrue(CustomerPackages::permissions($sender)['link']);
+        $this->assertFalse(CustomerPackages::permissions($sender)['price']);
+        $this->assertFalse(CustomerPackages::permissions($sender)['bill']);
+        $this->getJson('/api/marketing/task-tracking?followUp=1')->assertOk();
+        $this->getJson('/api/tasks/POST')->assertOk()->assertJsonPath('data.canApproveForPublishing', true);
+        $this->postJson('/api/r34/tasks/POST/approve-publishing', $approve)->assertOk();
+        $this->assertSame('النشر', Task::findOrFail('POST')->department);
+        $this->loginAs('head');
+        $this->getJson('/api/work-delegations?department='.urlencode(self::MARKETING))->assertOk()
+            ->assertJsonPath('data.history.0.actions.0.selfApproval', true)
+            ->assertJsonPath('data.history.0.actions.0.actorName', 'sender')
+            ->assertJsonPath('data.history.0.actions.0.managerName', 'head');
+    }
+}

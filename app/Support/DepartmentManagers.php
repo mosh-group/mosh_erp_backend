@@ -58,12 +58,12 @@ final class DepartmentManagers
         });
     }
 
-    private static function eligibleEmployee(?Employee $employee): bool
+    public static function eligibleEmployee(?Employee $employee): bool
     {
         return $employee && empty($employee->data['archivedAt']) && R19HrAccess::activeEmployee($employee);
     }
 
-    private static function onApprovedLeave(Employee $employee, \DateTimeInterface $now): bool
+    public static function onApprovedLeave(Employee $employee, \DateTimeInterface $now): bool
     {
         $day = $now->format('Y-m-d');
         $time = $now->format('H:i');
@@ -80,6 +80,25 @@ final class DepartmentManagers
     public static function effective(): array
     {
         return self::coverage()['effective'];
+    }
+
+    // Work alone can be delegated manually. HR, finance and reporting lines
+    // continue to use coverage() and the original approved-leave rules.
+    public static function workCoverage(): array
+    {
+        return Setting::memoizedRead('@department-work-coverage', fn () =>
+            WorkDelegations::apply(self::coverage()));
+    }
+
+    public static function workEffective(): array
+    {
+        return self::workCoverage()['effective'];
+    }
+
+    public static function workActingDepartments(User $user): array
+    {
+        if (!$user->active || $user->must_change || !$user->employee_id) return [];
+        return array_keys(self::workCoverage()['acting'], (string)$user->employee_id, true);
     }
 
     public static function actingDepartments(User $user): array
@@ -110,8 +129,11 @@ final class DepartmentManagers
                 }
             }
         }
+        $work = self::workCoverage();
         return [
             'managerDisplayNames'=>(object)$names,
+            'workEffective'=>(object)$work['effective'], 'workActing'=>(object)$work['acting'],
+            'workDelegation'=>$viewer ? WorkDelegations::summary($viewer, $work) : null,
             'backups'=>(object)$coverage['backups'], 'effective'=>(object)$coverage['effective'],
             'acting'=>(object)$coverage['acting'], 'actions'=>(object)($coverage['acting'] ? self::actions() : []),
         ];
@@ -169,6 +191,7 @@ final class DepartmentManagers
             if ($map !== $before) {
                 $setting->update(['value' => $map, 'version' => $setting->version + 1]);
                 foreach ($updatedDepartments as $department) {
+                    WorkDelegations::managerChanged($actor, $department, $tx);
                     Audit::record($actor, 'hr', 'settings/department-managers', $department, 'assign', $before, $map, $tx);
                 }
                 foreach (Employee::all() as $employee) {
