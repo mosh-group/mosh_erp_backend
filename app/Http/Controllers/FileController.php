@@ -197,6 +197,18 @@ class FileController extends Controller
     }
     public function content(Request $r,string $key) {
         $f=$this->find($r,$key);abort_unless(Storage::disk('local')->exists($f->path),404);
+        // Native media players request partial content for seeking. Keep the same
+        // access check on every request and never change the original download.
+        if ($r->boolean('preview') && !$r->boolean('download')
+            && preg_match('~^(?:video|audio)/[a-z0-9.+-]+$~iD', $f->mime)) {
+            return response()->file(Storage::disk('local')->path($f->path), [
+                'Content-Type' => $f->mime,
+                'X-Content-Type-Options' => 'nosniff',
+                'Content-Disposition' => 'inline',
+                'Cache-Control' => 'private, no-store',
+                'Content-Security-Policy' => "default-src 'none'; media-src 'self'; sandbox",
+            ])->setPrivate()->setMaxAge(0);
+        }
         return Storage::disk('local')->response($f->path,$f->name,['Content-Type'=>$f->mime,'X-Content-Type-Options'=>'nosniff','Cache-Control'=>'private, no-store'],!$r->boolean('download')&&in_array($f->mime,['image/png','image/jpeg','image/webp','image/gif','application/pdf'],true)?'inline':'attachment');
     }
     public function destroy(Request $r,string $key) {

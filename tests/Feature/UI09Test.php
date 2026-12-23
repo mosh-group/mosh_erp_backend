@@ -13,7 +13,7 @@ class UI09Test extends TestCase
   $this->postJson('/api/auth/setup',['name'=>'Synthetic Admin','username'=>'admin','password'=>'Synthetic-password123','password_confirmation'=>'Synthetic-password123'])->assertCreated();
   $this->people['root']=User::first();
   foreach(['one','two','three'] as $name){
-   $this->postJson('/api/employees',['id'=>'E-'.$name,'name'=>'Synthetic '.$name,'department'=>'التسويق','jobTitle'=>'Testing','hireDate'=>'2026-01-01','attendanceMode'=>'daily'])->assertCreated();
+   $this->postJson('/api/employees',['id'=>'E-'.$name,'name'=>'Synthetic '.$name,'department'=>'التسويق','jobTitle'=>'Testing','hireDate'=>'2026-01-01','attendanceMode'=>'fingerprint','workdayHours'=>8])->assertCreated();
    $id=$this->postJson('/api/users',['name'=>'Synthetic '.$name,'username'=>'user_'.$name,'password'=>'Synthetic-password123','roleId'=>'role_employee','employeeId'=>'E-'.$name,'active'=>true,'mustChange'=>false])->assertCreated()->json('data.id');
    $this->people[$name]=User::findOrFail($id);
   }
@@ -123,10 +123,12 @@ class UI09Test extends TestCase
   $key=$this->post('/api/files',['file'=>\Illuminate\Http\UploadedFile::fake()->createWithContent('qa.txt','Synthetic attachment only')],['Accept'=>'application/json'])->assertCreated()->json('data.key');
   $mail=$this->mail();$mail['attachmentKeys']=[$key];$this->postJson('/api/communication/messages',$mail)->assertCreated();
   $this->asUser('three');$this->getJson('/api/files/'.$key)->assertNotFound();
+  $this->getJson('/api/files/'.$key.'/content?preview=1')->assertNotFound();
   $mail=$this->mail('one');$mail['attachmentKeys']=[$key];$this->postJson('/api/communication/messages',$mail)->assertForbidden();
   $this->asUser('root');$this->getJson('/api/files/'.$key)->assertOk();$this->assertTrue(DB::table('audit_events')->where('action','oversight-attachment')->exists());
   $mail['requestId']='root-forward-forbidden';$this->postJson('/api/communication/messages',$mail)->assertForbidden();
   $this->asUser('two');$this->get('/api/files/'.$key.'/content')->assertOk();
+  $this->getJson('/api/files/'.$key.'/content?preview=1')->assertOk();
   $mail=$this->mail('three');$mail['attachmentKeys']=[$key];$this->postJson('/api/communication/messages',$mail)->assertCreated();
   $this->asUser('three');$this->getJson('/api/files/'.$key)->assertOk();
  }
