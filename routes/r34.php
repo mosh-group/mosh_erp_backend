@@ -35,6 +35,8 @@ Route::prefix('r34')->group(function(){
     Route::get('tasks/{task}/publish-return-options', [TaskFollowUpController::class, 'publishReturnOptions'])->where('task', '.+');
     Route::get('tasks/{task}/handoff-options', [TaskFollowUpController::class, 'handoffOptions'])->where('task', '.+');
     Route::post('tasks/{task}/handoff', [TaskFollowUpController::class, 'handoff'])->where('task', '.+');
+    Route::get('tasks/{task}/manager-routing-options', [TaskFollowUpController::class, 'managerRoutingOptions'])->where('task', '.+');
+    Route::post('tasks/{task}/manager-routing', [TaskFollowUpController::class, 'managerRouting'])->where('task', '.+');
     Route::post('tasks/{task}/follow-up', [TaskFollowUpController::class, 'perform'])->where('task', '.+');
     Route::post('tasks/{task}/admin-transfer', [TaskFollowUpController::class, 'adminTransfer'])->where('task', '.+');
     Route::get('tasks/{task}/package-reopen-options', [TaskFollowUpController::class, 'packageReopenOptions'])->where('task', '.+');
