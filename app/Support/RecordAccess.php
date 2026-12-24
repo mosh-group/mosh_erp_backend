@@ -234,7 +234,8 @@ class RecordAccess
             unset($document['executionRoster'], $document['followUpEmployees'], $document['transferEmployees']);
             unset($document['approvedInvoiceId']);
             if (($document['pricingStatus'] ?? '') === 'approved') $approved[] = $document['id'];
-            unset($document['handoffAvailable']);
+            unset($document['handoffAvailable'], $document['managerRoutingAvailable']);
+            if (ManagerTaskRouting::available($u, $document)) $document['managerRoutingAvailable'] = true;
             if (TaskHandoff::available($u, $document)) $document['handoffAvailable'] = true;
             unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations'],
                 $document['adminTransferDestinations'], $document['canApproveForPublishing']);

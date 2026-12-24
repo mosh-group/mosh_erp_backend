@@ -17,6 +17,7 @@ final class SocialSubtaskFlowTest extends TestCase
 
     private const API = '/api/r34/social-subtasks';
     private const ID = 'TASK/REEL';
+    private const MANAGER_ROUTING = '/api/r34/tasks/TASK%2FREEL/manager-routing';
     private const MARKETING = 'التسويق';
     private const PUBLISHING = 'النشر';
     private const MANAGER_ACTIONS = ['assign', 'return_for_info', 'reroute'];
@@ -215,6 +216,164 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
         $this->signIn('MARKETING');
         $this->getJson('/api/communication/counts')->assertOk()->assertJsonCount(0, 'data.assignedTasks');
+    }
+
+    private function distributeDesignPackage(): void
+    {
+        $this->account('SECOND', 'التصميم');
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data' => ['customerPackageId' => (string) Str::ulid(), 'packageItemType' => 'reel'] + $parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->command('route', ['department' => 'التصميم'])->assertOk();
+        $this->signIn('WALID');
+        $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-DESIGNER');
+        $this->signIn('DESIGNER');
+    }
+
+    public function test_manager_routing_reassigns_work_in_progress_once_and_preserves_the_package_requester(): void
+    {
+        $this->distributeDesignPackage();
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $this->updateTask(['employeeState' => 'working'])->assertOk();
+        $this->travel(2)->minutes();
+        $before = $this->task();
+
+        $this->signIn('WALID');
+        $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()->assertJsonPath('data.managerRoutingAvailable', true);
+        $options = $this->getJson(self::MANAGER_ROUTING.'-options')->assertOk()
+            ->assertJsonPath('data.id', self::ID)->assertJsonPath('data.version', $before->version)
+            ->assertJsonStructure(['data' => ['employees' => [['id', 'name', 'activeCount']]]]);
+        $this->assertContains('E-SECOND', $options->json('data.employees.*.id'));
+        $this->assertNotContains('E-DESIGNER', $options->json('data.employees.*.id'));
+        $this->assertNotContains('E-PHOTOGRAPHER', $options->json('data.employees.*.id'));
+
+        $request = ['employeeId' => 'E-SECOND', 'version' => $before->version, 'requestId' => (string) Str::uuid()];
+        $this->postJson(self::MANAGER_ROUTING, $request)->assertOk()->assertJsonPath('data.task.assigneeId', 'E-SECOND');
+        $this->postJson(self::MANAGER_ROUTING, $request)->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-SECOND');
+        $after = $this->task();
+        $this->assertSame($before->version + 1, $after->version);
+        $this->assertSame('E-KEY', $after->data['socialFlow']['keyAccountId']);
+        $this->assertSame('E-SECOND', $after->data['socialFlow']['producerId']);
+        $this->assertSame(['E-SECOND'], $after->data['socialFlow']['productionIds']);
+        $this->assertSame(['E-DESIGNER', 'E-SECOND'], $after->data['executionRoster']['التصميم']);
+        $this->assertSame($before->data['workChat'], $after->data['workChat']);
+        $this->assertSame($before->data['history'], array_slice($after->data['history'], 0, count($before->data['history'])));
+        $this->assertGreaterThan(count($before->data['history']), count($after->data['history']));
+        $clock = $after->data['workTiming'];
+        $this->assertSame(0, $clock['activeStartedAt']);
+        $this->assertCount(1, $clock['sessions']);
+        $this->assertSame('E-DESIGNER', $clock['sessions'][0]['workerId']);
+        $this->assertGreaterThanOrEqual(120000, $clock['totalMs']);
+
+        $this->signIn('DESIGNER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->signIn('SECOND');
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('requester_review', self::MARKETING, 'E-KEY');
+    }
+
+    public function test_manager_routing_moves_a_received_package_to_the_other_manager_for_distribution(): void
+    {
+        $this->distributeDesignPackage();
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $this->signIn('WALID');
+        $options = $this->getJson(self::MANAGER_ROUTING.'-options')->assertOk()
+            ->assertJsonStructure(['data' => ['departments' => [['name', 'manager', 'approval']]]]);
+        $this->assertContains('التصوير', $options->json('data.departments.*.name'));
+        $this->assertNotContains('التصميم', $options->json('data.departments.*.name'));
+        $request = ['department' => 'التصوير', 'version' => $options->json('data.version'), 'requestId' => (string) Str::uuid()];
+        $this->postJson(self::MANAGER_ROUTING, $request)->assertOk()->assertJsonPath('data.id', self::ID)
+            ->assertJsonPath('data.task', null);
+        $this->postJson(self::MANAGER_ROUTING, $request)->assertOk()->assertJsonPath('data.task', null);
+        $this->assertStage('production_assignment', 'التصوير', 'E-PHOTO');
+        $this->assertSame($request['version'] + 1, $this->task()->version);
+        $this->assertSame('E-KEY', $this->task()->data['socialFlow']['keyAccountId']);
+        $this->assertEmpty($this->task()->data['socialFlow']['productionIds'] ?? []);
+        $this->signIn('PHOTOGRAPHER');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $this->signIn('PHOTO');
+        $this->command('assign', ['employeeIds' => ['E-PHOTOGRAPHER']])->assertOk();
+        $this->assertStage('production', 'التصوير', 'E-PHOTOGRAPHER');
+        $this->signIn('PHOTOGRAPHER');
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('requester_review', self::MARKETING, 'E-KEY');
+    }
+
+    public function test_manager_routing_sends_a_new_package_to_publishing_for_distribution_without_approval(): void
+    {
+        $this->distributeDesignPackage();
+        $this->signIn('WALID');
+        $options = $this->getJson(self::MANAGER_ROUTING.'-options')->assertOk()->json('data');
+        $publishing = collect($options['departments'])->firstWhere('name', self::PUBLISHING);
+        $this->assertNotNull($publishing);
+        $this->assertFalse($publishing['approval']);
+        $this->postJson(self::MANAGER_ROUTING, [
+            'department' => self::PUBLISHING, 'version' => $options['version'], 'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->assertStage('production_assignment', self::PUBLISHING, 'E-MARKETING');
+        $this->assertTrue($this->task()->data['socialFlow']['publishingQueue']);
+        $this->assertArrayNotHasKey('publisherId', $this->task()->data['socialFlow']);
+
+        $this->signIn('MARKETING');
+        $queue = $this->getJson(self::MANAGER_ROUTING.'-options')->assertOk();
+        $this->assertContains('E-SHARIF', $queue->json('data.employees.*.id'));
+        $this->postJson(self::MANAGER_ROUTING, [
+            'employeeId' => 'E-SHARIF', 'version' => $queue->json('data.version'), 'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->assertStage('publishing', self::PUBLISHING, 'E-SHARIF');
+        $flow = $this->task()->data['socialFlow'];
+        $this->assertSame('E-SHARIF', $flow['publisherId']);
+        $this->assertSame('E-KEY', $flow['keyAccountId']);
+        $this->assertArrayNotHasKey('approvedBy', $flow);
+    }
+
+    public function test_manager_routing_denies_workers_and_rejects_stale_or_invalid_destinations_without_changes(): void
+    {
+        $this->distributeDesignPackage();
+        $before = $this->task();
+        $send = fn (array $target) => $this->postJson(self::MANAGER_ROUTING,
+            $target + ['version' => $before->version, 'requestId' => (string) Str::uuid()]);
+        $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()->assertJsonMissingPath('data.managerRoutingAvailable');
+        $this->getJson(self::MANAGER_ROUTING.'-options')->assertForbidden();
+        $send(['employeeId' => 'E-SECOND'])->assertForbidden();
+
+        $this->signIn('WALID');
+        $send(['employeeId' => 'E-SECOND', 'version' => $before->version - 1])->assertConflict();
+        foreach ([
+            ['employeeId' => 'E-DESIGNER'], ['employeeId' => 'E-PHOTOGRAPHER'], ['department' => 'التصميم'],
+            ['department' => 'التصوير', 'employeeId' => 'E-PHOTOGRAPHER'],
+        ] as $target) $send($target)->assertUnprocessable();
+        User::whereKey('U-SECOND')->update(['active' => false]);
+        $send(['employeeId' => 'E-SECOND'])->assertUnprocessable();
+        $this->assertSame($before->getRawOriginal(), $this->task()->getRawOriginal());
+    }
+
+    public function test_manager_routing_uses_the_effective_delegate_for_paused_package_work(): void
+    {
+        $this->account('DELEGATE', 'التصميم');
+        Setting::create(['id' => '_work_delegations', 'version' => 1, 'value' => ['enabled' => ['التصميم' => true]]]);
+        $this->distributeDesignPackage();
+        $this->updateTask(['employeeState' => 'working'])->assertOk();
+        $this->travel(1)->minutes();
+        $this->updateTask(['employeeState' => 'paused'])->assertOk();
+        $paused = $this->task()->data['workTiming'];
+        $this->signIn('WALID');
+        $this->postJson('/api/work-delegations', [
+            'department' => 'التصميم', 'action' => 'start', 'reason' => 'meeting', 'hours' => 2,
+            'delegateId' => 'E-DELEGATE', 'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->getJson(self::MANAGER_ROUTING.'-options')->assertForbidden();
+        $this->signIn('DELEGATE');
+        $options = $this->getJson(self::MANAGER_ROUTING.'-options')->assertOk();
+        $this->postJson(self::MANAGER_ROUTING, [
+            'employeeId' => 'E-SECOND', 'version' => $options->json('data.version'), 'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-SECOND');
+        $this->assertSame($paused['sessions'], $this->task()->data['workTiming']['sessions']);
+        $this->assertSame($paused['totalMs'], $this->task()->data['workTiming']['totalMs']);
     }
 
     public function test_package_publishing_queue_assigns_without_approval(): void

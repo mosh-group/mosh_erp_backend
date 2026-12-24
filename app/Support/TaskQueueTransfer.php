@@ -14,6 +14,7 @@ final class TaskQueueTransfer
     public const EVENTS = [
         'admin_task_transfer' => self::FROM_STORE,
         'package_task_reopened' => self::REOPEN_PACKAGE,
+        'manager_task_routed' => ManagerTaskRouting::COMMAND,
         'marketing_publishing_approval' => self::APPROVE_PUBLISHING,
     ];
 

@@ -195,6 +195,57 @@ final class TaskHandoff
         return self::assignmentResult($actor, $result);
     }
 
+    public static function routeAsManager(User $actor, string $id, array $input): array
+    {
+        $command = ManagerTaskRouting::COMMAND;
+        $result = R19Store::commit($actor, $command.':'.$id, $input, function (string $tx) use ($actor,$id,$input,$command) {
+            $row = Task::whereKey($id)->lockForUpdate()->firstOrFail();
+            $task = ManagerTaskRouting::source($actor, $row);
+            abort_unless((int) $input['version'] === $row->version, 409, 'تغيّرت المهمة. افتحها من جديد.');
+            $employee = $input['employeeId'] ?? '';
+            $department = $input['department'] ?? $task['department'];
+            if ($employee !== '') {
+                $person = ManagerTaskRouting::employees($actor, $task, $employee)[$employee] ?? null;
+                abort_unless($person, 422, 'اختر موظفاً آخر متاحاً في قسم المهمة.');
+                $patch = ManagerTaskRouting::assign($actor, $task, $person);
+                $text = 'أسند المهمة إلى '.$person['name'].' — '.$department;
+            } else {
+                $target = ManagerTaskRouting::departments($task, $department)[$department] ?? null;
+                abort_unless($target, 422, 'اختر قسماً آخر له مدير متاح للتوزيع.');
+                if ($department === self::PUBLISHING && !$target['approval']) BusinessRules::requireTaskChildrenFinished($task);
+                // Preserve the actual marketing contact when a manager acts on their behalf.
+                $owner = $task['socialFlow']['keyAccountId'] ?? null;
+                if ($owner === null && $task['department'] === self::MARKETING
+                    && !empty($task['assigneeId']) && !ManagerTaskDistribution::pending($actor, $task)) {
+                    $owner = (string) $task['assigneeId'];
+                }
+                $patch = self::patch($actor, $task, $department, '', '', '', $target['approval'], owner: $owner);
+                $text = $target['approval'] ? 'أرسل المهمة لاعتماد النشر لدى مدير التسويق'
+                    : 'حوّل المهمة إلى مدير قسم '.$department.' للتوزيع';
+                // A manager moving work is not the employee who requested it.
+                if (!empty($task['socialFlow'])) {
+                    $patch['socialFlow'] += array_intersect_key($task['socialFlow'], ['revisionNote'=>true]);
+                } elseif (!$target['approval']) {
+                    $flow = $task['followUp'] ?? [];
+                    if ($reviewer = ManagerTaskRouting::reviewer($task)) {
+                        $patch['followUp']['reviewRequester'] = $reviewer;
+                        $patch['followUp']['viaDistribution'] = true;
+                    }
+                    $patch['followUp'] += array_intersect_key($flow, ['needsExecution'=>true, 'publishingRevision'=>true]);
+                }
+            }
+            $patch['status'] = 'in_progress';
+            $patch['history'] = [...($task['history'] ?? []), [
+                'type'=>'manager_task_routed', 'actorId'=>(string) $actor->id,
+                'fromDepartment'=>$task['department'], 'toDepartment'=>$patch['department'] ?? $department,
+                'fromEmployeeId'=>$task['assigneeId'] ?? '', 'toEmployeeId'=>$patch['assigneeId'],
+                'text'=>$text,
+            ]];
+            return CommandContext::run($command, $id, fn () => self::saveAssignment($actor, $row, $patch, $tx));
+        });
+        return self::assignmentResult($actor, $result);
+    }
+
     public static function perform(User $actor, string $id, array $input): array
     {
         $result = R19Store::commit($actor, 'handoff:'.$id, $input, function (string $tx) use ($actor,$id,$input) {
@@ -231,10 +282,11 @@ final class TaskHandoff
         return $result + ['task'=>RecordAccess::readable($actor,'tasks',$task,'details') ? RecordAccess::document($actor,'tasks',$task) : null];
     }
 
-    private static function patch(User $actor,array $task,string $dept,string $target,string $name,string $note,bool $approval,?array $event = null): array
+    private static function patch(User $actor,array $task,string $dept,string $target,string $name,string $note,bool $approval,
+        ?array $event = null, ?string $owner = null): array
     {
         $from = ['id'=>(string) $actor->employee_id,'name'=>$actor->name,'department'=>$task['department']];
-        $owner = self::owner($actor,$task);
+        $owner ??= self::owner($actor,$task);
         $social = !empty($task['socialFlow']);
         $queue = $target === '' && !$approval;
         $managers = DepartmentManagers::workEffective();
@@ -292,6 +344,10 @@ final class TaskHandoff
                 'previousIds'=>array_values($seen),'repeat'=>in_array($recipient,$seen,true)];
         }
         if ($distributing) {
+            if (!$social && ($reviewer = ManagerTaskRouting::reviewer($task))) {
+                $patch['followUp'] = $reviewer + $patch['followUp'];
+                $patch['followUp']['viaDistribution'] = true;
+            }
             $patch[$social ? 'socialFlow' : 'followUp'] += ['assignedById'=>$from['id'],'assignedByName'=>$from['name']];
         }
         $patch += ['department'=>$dept,'assigneeId'=>$target,'assignee'=>$name,

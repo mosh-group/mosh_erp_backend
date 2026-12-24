@@ -3,11 +3,28 @@
 namespace App\Http\Controllers;
 
 use App\Models\Task;
-use App\Support\{CustomerPackages, TaskHandoff, TaskQueueTransfer, TaskFollowUp};
+use App\Support\{CustomerPackages, ManagerTaskRouting, TaskHandoff, TaskQueueTransfer, TaskFollowUp};
 use Illuminate\Http\Request;
 
 final class TaskFollowUpController extends Controller
 {
+    public function managerRoutingOptions(Request $request, string $task)
+    {
+        return $this->ok(ManagerTaskRouting::options($request->user(), Task::findOrFail($task)))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function managerRouting(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'department' => 'required_without:employeeId|prohibits:employeeId|string|max:100',
+            'employeeId' => 'required_without:department|string|max:190',
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskHandoff::routeAsManager($request->user(), $task, $input));
+    }
+
     public function handoffOptions(Request $request, string $task)
     {
         $row = Task::findOrFail($task);
