@@ -35,8 +35,8 @@ final class TaskReadQuery
             ->where(fn ($slot) => $slot
                 ->where(fn ($social) => $social->whereNotNull('data->socialFlow->stage')
                     ->whereIn('data->socialFlow->stage', ManagerTaskDistribution::REVIEW_STAGES))
-                ->orWhere(fn ($final) => $final->whereNotNull('data->followUp->stage')
-                    ->where('data->followUp->stage', 'final')));
+                ->orWhere(fn ($follow) => $follow->whereNotNull('data->followUp->stage')
+                    ->whereIn('data->followUp->stage', ManagerTaskDistribution::FOLLOW_UP_MANAGER_STAGES)));
         if ($others) $owners->whereNot(fn ($other) => $queue($other, $others));
         if ($managed) $owners->orWhere(fn ($mine) => $queue($mine, $managed));
     }

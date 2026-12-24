@@ -48,7 +48,7 @@ final class TaskFollowUp
             || $department !== ($flow['productionDepartment'] ?? '') || $source === $department
             || !in_array($source, BusinessRules::departments(), true)
             || in_array($source, ['المهمات', 'الخدمات الإدارية'], true)
-            || !empty($flow['publishingApproved']) || self::publishingHandoff($task)
+            || self::publishingRoute($flow) || self::publishingHandoff($task)
             || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
             || ($task['sharedNodeType'] ?? '') === 'team') return false;
 
@@ -96,7 +96,7 @@ final class TaskFollowUp
         if (!$forWrite && !$viewer->employee_id) return;
         $ids = $managed = [];
         foreach ($documents as $index => $task) {
-            if (($task['followUp']['stage'] ?? '') === 'routed' && !isset($task['followUp']['publishingApproved'])
+            if (($task['followUp']['stage'] ?? '') === 'routed' && !self::publishingRoute($task['followUp'])
                 && self::publishingHandoff($task)) {
                 $documents[$index]['followUp']['publishingApproved'] = true;
             }
@@ -189,13 +189,16 @@ final class TaskFollowUp
             self::guardPublication($old, $task, $takeover);
             // Older approvals predate the flag. Keep the decision from the stored record
             // even if a generic form appends history during a later assignment.
-            if ($stage === 'routed') $task['followUp']['publishingApproved'] = $old['followUp']['publishingApproved'] = true;
+            if ($stage === 'routed' && !self::publishingRoute($old['followUp'])) {
+                $task['followUp']['publishingApproved'] = $old['followUp']['publishingApproved'] = true;
+            }
         }
-        $unapproved = !CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id);
-        $needsApproval = $unapproved && !empty($old['followUp']['publishingRevision']);
-        abort_if($unapproved && self::eligible($old) && $old['department'] !== $task['department']
+        $approvalCommand = CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id);
+        // Direct publishing already passed through the authenticated handoff
+        // command above. Editing the department alone cannot report a publication.
+        abort_if(!$approvalCommand && self::eligible($old) && $old['department'] !== $task['department']
             && $task['department'] === SocialSubtaskFlow::PUBLISHING, 409,
-            'أرسل التعديل لمدير التسويق لاعتماده قبل النشر.');
+            'استخدم «تحويل المهمة» لإرسالها إلى قسم النشر.');
         if ($stage === 'routed' && self::requiresReview($old)) {
             $state = $task['employeeState'] ?? 'new';
             abort_unless(self::eligible($task) && !$takeover && $source === $destination
@@ -241,7 +244,7 @@ final class TaskFollowUp
         $flow = $old['followUp'] ?? [];
         $seen = $flow['previousIds'] ?? [];
         if ($previous !== '') $seen[] = $previous;
-        if (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
+        if ($approvalCommand) {
             $flow = self::route($actor, $source, $destination, $old);
         } elseif ($source !== $destination) {
             // The logged-in employee who actually sent it can differ from its creator.
@@ -255,7 +258,7 @@ final class TaskFollowUp
         }
         // A new ordinary assignment invalidates old return-specific UI and actions.
         if (in_array($flow['stage'] ?? '', ['returned', 'delivered'], true)) $flow = [];
-        if ($needsApproval) $flow['publishingRevision'] = true;
+        if (!$approvalCommand && !empty($old['followUp']['publishingRevision'])) $flow['publishingRevision'] = true;
         $seen = array_values(array_unique([...$seen, ...($flow['previousIds'] ?? [])]));
         if (!$seen && !$flow) return;
         $flow['stage'] ??= 'routed';
@@ -284,7 +287,7 @@ final class TaskFollowUp
             || empty($flow['senderId']) || ($task['assigneeId'] ?? '') !== $flow['senderId']
             || ($flow['senderDepartment'] ?? '') !== $task['department']
             || !empty($flow['reviewRequester']) || !empty($flow['revisionClosed'])
-            || !empty($task['returnedForRevision']) || !empty($flow['publishingApproved'])
+            || !empty($task['returnedForRevision']) || self::publishingRoute($flow)
             || in_array($task['pricingStatus'] ?? '', ['pending', 'approved', 'free'], true)
             || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
             || ($task['sharedNodeType'] ?? '') === 'team') return [];
@@ -293,7 +296,13 @@ final class TaskFollowUp
             $employee['id'] !== $flow['senderId'] && in_array($employee['department'], $destinations, true)));
     }
 
-    /** Only a manager-approved handoff carries a trusted Marketing submitter. */
+    /** Both flags are written by server commands. A direct transfer is not a manager approval. */
+    public static function publishingRoute(array $flow): bool
+    {
+        return ($flow['publishingDirect'] ?? false) === true || ($flow['publishingApproved'] ?? false) === true;
+    }
+
+    /** Only a trusted publication route carries a Marketing submitter for completion. */
     private static function publishingHandoff(array $task): bool
     {
         $flow = $task['followUp'] ?? [];
@@ -303,7 +312,7 @@ final class TaskFollowUp
             || empty($flow['senderId']) || !empty($task['parentTaskId'])
             || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
             || ($task['sharedNodeType'] ?? '') === 'team') return false;
-        if (isset($flow['publishingApproved'])) return $flow['publishingApproved'] === true;
+        if (isset($flow['publishingDirect']) || isset($flow['publishingApproved'])) return self::publishingRoute($flow);
         // Older handoffs predate the flag. Records protects approval events from client writes.
         foreach (array_reverse($task['history'] ?? []) as $event) {
             if (($event['type'] ?? '') === 'admin_task_transfer'
@@ -335,7 +344,7 @@ final class TaskFollowUp
         if ($published) $locked = [...$locked, 'assigneeId', 'assignee', 'assignmentMode'];
         if (!CommandContext::permits('chat', (string) $before['id'])) $locked[] = 'attachments';
         foreach ($locked as $field) {
-            abort_if(($before[$field] ?? null) !== ($after[$field] ?? null), 409, 'لا يمكن تغيير بيانات المهمة بعد اعتماد النشر.');
+            abort_if(($before[$field] ?? null) !== ($after[$field] ?? null), 409, 'لا يمكن تغيير بيانات المهمة بعد إرسالها للنشر.');
         }
     }
 
@@ -394,7 +403,7 @@ final class TaskFollowUp
                 $actions = [];
                 if ($stage === 'delivered' && !$production && !empty($flow['workerId'])
                     && $flow['workerId'] !== $employee && empty($flow['revisionClosed'])
-                    && empty($flow['publishingApproved']) && empty($task['returnedForRevision'])
+                    && !self::publishingRoute($flow) && empty($task['returnedForRevision'])
                     && !in_array($task['pricingStatus'] ?? '', ['pending', 'approved', 'free'], true)
                     && !in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
                     && in_array($flow['productionDepartment'] ?? '', BusinessRules::departments(), true)
@@ -556,15 +565,16 @@ final class TaskFollowUp
                 abort_unless(isset($names[$target]), 422, 'اختر موظفاً متاحاً من قسم التسويق.');
                 $flow['stage'] = 'returned';
                 $flow['publishingRevision'] = true;
-                unset($flow['publishingApproved']);
+                unset($flow['publishingApproved'], $flow['publishingDirect']);
                 $flow['senderId'] = $target;
                 $flow['senderName'] = $names[$target];
+                $flow['marketingOwner'] = $target;
                 $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';
                 break;
             case 'return_sender':
                 if (self::publishingHandoff($task)) {
                     $flow['publishingRevision'] = true;
-                    unset($flow['publishingApproved']);
+                    unset($flow['publishingApproved'], $flow['publishingDirect']);
                 }
                 $flow['stage'] = 'returned';
                 $text = 'أُعيدت المهمة للمرسل للمتابعة';

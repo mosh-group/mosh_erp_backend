@@ -4,7 +4,9 @@ namespace Tests\Feature;
 use Tests\TestCase;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
-use App\Models\{Task,Employee,WorkPresence};
+use App\Models\{Task,Employee,User,WorkPresence};
+use App\Services\R34\Hierarchy;
+use App\Support\R19Store;
 
 /** Run against an EMPTY TEST database, never the production database. */
 class TaskTimerR7Test extends TestCase
@@ -304,11 +306,33 @@ class TaskTimerR7Test extends TestCase
     }
     public function test_cancel_closes_running_timer_and_retry_does_not_add_time(): void
     {
-        $this->taskPatch(['employeeState'=>'received']);$this->taskPatch(['employeeState'=>'working']);$this->step(60);
-        $this->login('qa_admin');$a=$this->taskPatch(['status'=>'cancelled']);
-        $this->assertSame(60000,$a['workTiming']['totalMs']);$this->assertSame(0,$a['workTiming']['activeStartedAt']);
-        $this->step(120);$a=$this->taskPatch(['status'=>'cancelled']);$this->assertSame(60000,$a['workTiming']['totalMs']);
-        $this->assertCount(1,$a['workTiming']['sessions']);$this->assertArrayNotHasKey('historyIncomplete',$a['workTiming']);
+        $this->taskPatch(['employeeState' => 'received']);
+        $this->taskPatch(['employeeState' => 'working']);
+        $this->step(60);
+        $manager = User::where('username', 'qa_admin')->firstOrFail();
+        R19Store::put(Hierarchy::KEY, ['generalManagerId' => $manager->employee_id], 0);
+        $this->login('qa_admin');
+        $task = Task::findOrFail('T-QA-E1');
+        $this->patchJson('/api/tasks/'.$task->id, [
+            '_version' => $task->version, 'status' => 'cancelled',
+        ])->assertForbidden();
+
+        $url = '/api/r34/cancelled-tasks/cancel';
+        $command = ['taskId' => $task->id, '_version' => $task->version,
+            'reason' => 'Work no longer needed', 'requestId' => 'r7-cancel-running'];
+        $this->postJson($url, $command)->assertOk();
+        $archived = $task->fresh()->document();
+        $this->assertSame('cancelled', $archived['status']);
+        $timing = $archived['workTiming'];
+        $this->assertSame(60000, $timing['totalMs']);
+        $this->assertSame(0, $timing['activeStartedAt']);
+        $this->assertCount(1, $timing['sessions']);
+        $this->assertSame('QA-E1', $timing['sessions'][0]['workerId']);
+        $this->assertArrayNotHasKey('historyIncomplete', $timing);
+
+        $this->step(120);
+        $this->postJson($url, $command)->assertOk();
+        $this->assertSame($archived, $task->fresh()->document());
     }
     public function test_stale_start_on_paused_task_is_not_counted_as_execution(): void
     {

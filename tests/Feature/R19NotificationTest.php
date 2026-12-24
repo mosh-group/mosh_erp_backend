@@ -42,6 +42,79 @@ final class R19NotificationTest extends TestCase
         return $task;
     }
 
+    private function sharedAnnouncement(string $id): void
+    {
+        Announcement::create(['id' => $id, 'data' => ['id' => $id, 'title' => 'تعميم '.$id, 'message' => 'نص',
+            'type' => 'announcement', 'targetType' => 'all', 'recipientIds' => ['NE1', 'NE2'],
+            'active' => true, 'readBy' => [], 'readAtBy' => []]]);
+    }
+
+    public function test_read_all_persists_personal_receipts_and_leaves_the_task_and_other_account_untouched(): void
+    {
+        $task = $this->taskRow()->fresh();
+        $before = $task->getAttributes();
+        $this->sharedAnnouncement('NA1');
+        $publisher = User::findOrFail('NU2');
+        $publisher->update(['data' => ['globalOverrides' => ['publishAdministrativeCirculars' => true]]]);
+        R19Notifications::publishCircular($publisher, ['requestId' => 'batch-circular-1',
+            'title' => 'تعميم إداري', 'message' => 'لجميع الموظفين', 'days' => 1]);
+        $this->login();
+        $items = $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.unread', 3)->json('data.items');
+        $this->assertEqualsCanonicalizing(['task', 'announcement', 'administrative-circular'], array_column($items, 'type'));
+        $payload = ['requestId' => 'batch-ack-0001', 'ids' => array_column($items, 'id')];
+        $endpoint = '/api/r19/notifications/acknowledge-all';
+        $inbox = $this->postJson($endpoint, $payload)->assertOk()->assertJsonPath('data.inbox.unread', 0)
+            ->assertJsonCount(3, 'data.inbox.items')->json('data.inbox');
+        foreach ($inbox['items'] as $item) $this->assertNotEmpty($item['readAt']);
+        $source = Announcement::findOrFail('NA1');
+        $this->assertSame(['NE1'], $source->data['readBy']);
+        $this->assertNotEmpty($source->data['readAtBy']['NE1']);
+
+        $this->postJson($endpoint, $payload)->assertOk()->assertJsonPath('data.inbox._version', $inbox['_version']);
+        $this->assertSame(1, DB::table('transactions')->where('actor_id', 'NU1')->where('idempotency_key', 'r19:batch-ack-0001')->count());
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.unread', 0);
+        $this->assertSame($source->version, $source->fresh()->version);
+        $this->assertSame($before, $task->fresh()->getAttributes());
+        $this->postJson('/api/auth/logout')->assertOk();
+        $this->login('2');
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.unread', 2)->assertJsonCount(2, 'data.items');
+    }
+
+    public function test_read_all_skips_revoked_unknown_and_already_read_items_and_does_not_consume_later_arrivals(): void
+    {
+        $task = $this->taskRow();
+        $this->sharedAnnouncement('NA1');
+        $this->sharedAnnouncement('NA2');
+        $this->login();
+        $items = $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.unread', 3)->json('data.items');
+        $seen = collect($items)->firstWhere('sourceId', 'NA1')['id'];
+        $this->postJson('/api/r19/notifications/'.$seen.'/acknowledge', ['requestId' => 'parallel-read-0001'])->assertOk();
+        $source = Announcement::findOrFail('NA1');
+        $original = $task->data;
+        $task->update(['data' => array_replace($original, ['assigneeId' => 'NE2', 'assignee' => 'موظف 2']), 'employee_id' => 'NE2']);
+        $this->sharedAnnouncement('NA3');
+        $payload = ['requestId' => 'batch-ack-0002', 'ids' => [...array_column($items, 'id'), 'N19-'.str_repeat('0', 64)]];
+        $this->postJson('/api/r19/notifications/acknowledge-all', $payload)->assertOk()
+            ->assertJsonPath('data.inbox.unread', 1)->assertJsonCount(3, 'data.inbox.items')->assertJsonMissing(['taskId' => 'NT1']);
+        $this->assertSame($source->version, $source->fresh()->version);
+        $this->assertSame(['NE1'], Announcement::findOrFail('NA2')->data['readBy']);
+        $this->assertSame([], Announcement::findOrFail('NA3')->data['readBy']);
+        $task->update(['data' => $original, 'employee_id' => 'NE1']);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.unread', 2);
+    }
+
+    public function test_read_all_rejects_missing_empty_or_malformed_selections_without_partial_receipts(): void
+    {
+        $this->taskRow();
+        $this->login();
+        $id = $this->getJson('/api/r19/notifications')->assertOk()->json('data.items.0.id');
+        foreach ([[], ['ids' => []], ['ids' => [$id, 'not-a-notice']]] as $selection) {
+            $this->postJson('/api/r19/notifications/acknowledge-all', $selection + ['requestId' => 'invalid-batch-0001'])
+                ->assertUnprocessable();
+        }
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonPath('data.unread', 1);
+    }
+
     public function test_pending_approval_notifies_only_department_manager_once_per_submission(): void
     {
         $manager = User::findOrFail('NU2');

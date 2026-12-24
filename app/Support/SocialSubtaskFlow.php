@@ -112,14 +112,15 @@ final class SocialSubtaskFlow
         return $task;
     }
 
-    /** The assigned publisher needs approval or a server-verified package handoff. */
+    /** Only a trusted handoff, including older approvals, authorizes the assigned publisher. */
     private static function canReportPublication(User $actor, array $task): bool
     {
         $flow = $task['socialFlow'] ?? [];
         return ($flow['stage'] ?? '') === 'publishing'
             && ($task['department'] ?? '') === self::PUBLISHING
             && ((!empty($flow['approvedBy']) && !empty($flow['approvedAt']))
-                || (!empty($flow['packageSentBy']) && CustomerPackages::includesTask($task)))
+                || (!empty($flow['packageSentBy']) && CustomerPackages::includesTask($task))
+                || (!empty($flow['directSentBy']) && !empty($flow['keyAccountId']) && !CustomerPackages::includesTask($task)))
             && ($flow['publisherId'] ?? '') === (string) $actor->employee_id
             && ($task['assigneeId'] ?? '') === (string) $actor->employee_id
             && PersonalTask::canPublish($actor);
@@ -407,7 +408,8 @@ final class SocialSubtaskFlow
         $id = (string) $task['id'];
         if (CommandContext::permits(self::COMMAND, $id)
             || (CommandContext::permits(KeyAccountTaskFlow::COMMAND, $id)
-                && ($task['socialFlow']['stage'] ?? '') === 'approval'
+                && ($task['socialFlow']['stage'] ?? '') === 'key_account'
+                && ($task['keyAccountFlow']['status'] ?? '') === 'approved'
                 && ($old['keyAccountFlow']['status'] ?? '') === 'pending')) {
             unset($task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
             return;
@@ -420,10 +422,10 @@ final class SocialSubtaskFlow
             abort_if(in_array($department, SocialDepartments::FORMER, true),
                 422, 'انتقل فريق السوشال ميديا إلى التسويق. حدّث الصفحة ثم اختر القسم.');
             abort_if($department === self::PUBLISHING && (!empty($task['customerPackageId']) || ($old && self::socialRoot($old))),
-                403, 'يتطلب إرسال مهام السوشال والباقات للنشر اعتماد مدير التسويق أولاً.');
+                403, 'استخدم «تحويل المهمة» لإرسالها لقسم النشر أو لموظف النشر.');
             // A generic transfer would drop the requester on older tasks with no socialFlow.
             abort_if($old && self::socialRoot($old) && in_array($old['status'] ?? '', ['new', 'in_progress'], true),
-                403, 'حوّل المهمة عبر مسار التسويق ليتم توزيعها واعتمادها من مدير القسم.');
+                403, 'استخدم «تحويل المهمة» لاختيار القسم والمستلم.');
         }
         if ($old) {
             abort_if(($task['socialMediaTask'] ?? false) !== ($old['socialMediaTask'] ?? false),
@@ -466,7 +468,7 @@ final class SocialSubtaskFlow
             $approved = ['title', 'description', 'notes', 'assignmentMode', 'taskNo', 'number', 'completedBy', 'completedAt'];
             if (!CommandContext::permits('chat', $id)) $approved[] = 'attachments';
             foreach ($approved as $field) {
-                abort_if(($old[$field] ?? null) !== ($task[$field] ?? null), 403, 'لا يمكن تغيير المحتوى بعد اعتماد النشر.');
+                abort_if(($old[$field] ?? null) !== ($task[$field] ?? null), 403, 'لا يمكن تغيير المحتوى بعد إرساله للنشر.');
             }
             abort_unless(($task['status'] ?? '') === ($old['status'] ?? '')
                 && ($stage === 'published' ? $state === 'new' : in_array($state, ['new','received','working','paused'], true)),
@@ -475,7 +477,7 @@ final class SocialSubtaskFlow
         }
         abort_unless(($task['status'] ?? '') === 'in_progress'
             && in_array($state, ['new', 'received', 'working', 'paused'], true), 409,
-            'أكمل مراحل المراجعة والتسليم قبل طلب اعتماد النشر من مدير التسويق.');
+            'استخدم الإجراء المتاح في المهمة للتحويل أو التسليم.');
         if ($stage === 'distribution') {
             abort_unless($state === 'new', 409, 'وزّع المهمة على موظفي التسويق أولاً.');
         } elseif (in_array($stage, ['production_assignment', 'production_review', 'requester_review', 'production_approval', 'approval'], true)) {
@@ -730,7 +732,7 @@ final class SocialSubtaskFlow
             ? RecordAccess::document($actor, 'tasks', $task) : null];
     }
 
-    /** Client confirmation is not permission to publish. Reuse the manager review step. */
+    /** The client response and the owner's choice of publisher are separate actions. */
     public static function clientApproved(User $actor, array $task): array
     {
         abort_unless(self::canReceiveSocialTasks($actor) && empty($task['parentTaskId'])
@@ -738,8 +740,15 @@ final class SocialSubtaskFlow
             && ($task['keyAccountFlow']['ownerEmployeeId'] ?? '') === (string) $actor->employee_id
             && ($task['keyAccountFlow']['status'] ?? '') === 'pending'
             && ($task['socialFlow']['stage'] ?? 'key_account') === 'key_account', 409);
-        $task['socialFlow'] = ['stage' => 'key_account'];
-        return self::handoff($actor, $task, ['command' => 'review']);
+        $owner = (string) $actor->employee_id;
+        $state = $task['employeeState'] ?? 'new';
+        return [
+            'department' => self::MARKETING, 'status' => 'in_progress', 'assignmentMode' => 'direct',
+            'assigneeId' => $owner, 'assignee' => $actor->employee->data['name'],
+            'employeeState' => in_array($state, ['received', 'paused'], true) ? $state : 'new',
+            'socialFlow' => ['stage' => 'key_account', 'keyAccountId' => $owner, 'keyAccountIds' => [$owner]]
+                + ($task['socialFlow'] ?? []),
+        ];
     }
 
     private static function handoff(User $actor, array $task, array $input): array
@@ -971,7 +980,7 @@ final class SocialSubtaskFlow
                 // Old clients and the default choice both return to the actual submitter.
                 if ($id === '') $id = self::requesterId($flow);
                 else self::selectedNames([$id], $task);
-                // A revised asset must pass Marketing approval again.
+                // Clear prior publisher credentials. The revised asset needs its own handoff.
                 $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
                 $text = 'أعاد قسم النشر المهمة لموظف التسويق للتعديل';
                 break;

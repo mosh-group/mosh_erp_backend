@@ -22,13 +22,15 @@ final class TaskExecutionRoster
             || ($old && ($old['department'] ?? '') !== $department)
             || ($task['employeeState'] ?? 'new') !== 'new') return;
 
-        $managerRouting = CommandContext::permits(ManagerTaskRouting::COMMAND, (string) $task['id']);
+        $opinionAssignment = TaskHandoff::isOpinion($old ?? []) && !TaskHandoff::isOpinion($task)
+            && empty($task['returnedForRevision']) && ManagerTaskDistribution::canDistribute($actor, $department);
+        $managerRouting = $opinionAssignment || CommandContext::permits(ManagerTaskRouting::COMMAND, (string) $task['id']);
         if (!empty($task['socialFlow'])) {
             $flow = $task['socialFlow'];
             // Only a manager's assign action may grow the team, never a revision or a direct return.
             if (!CommandContext::permits(SocialSubtaskFlow::COMMAND, $task['id'])
                 || ($flow['stage'] ?? '') !== 'production'
-                || !in_array($old['socialFlow']['stage'] ?? '', ['production_assignment', 'production_review', 'production'], true)
+                || (!$opinionAssignment && !in_array($old['socialFlow']['stage'] ?? '', ['production_assignment', 'production_review', 'production'], true))
                 || (!$managerRouting && ($old['socialFlow']['stage'] ?? '') === 'production' && !empty($old['assigneeId']))
                 || (DepartmentManagers::workEffective()[$department] ?? null) !== (string) $actor->employee_id) return;
             $ids = $flow['productionIds'] ?? [$target];

@@ -8,7 +8,8 @@ use App\Services\R34\CommandContext;
 /** A named department manager receives ordinary work for distribution, not execution. */
 final class ManagerTaskDistribution
 {
-    public const REVIEW_STAGES = ['distribution', 'production_assignment', 'production_review', 'production_approval', 'approval'];
+    public const REVIEW_STAGES = ['distribution', 'production_assignment', 'production_review', 'production_approval', 'approval', 'opinion'];
+    public const FOLLOW_UP_MANAGER_STAGES = ['final', 'opinion'];
 
     /** An open manager queue is addressed to the office, not the named employee
      * at the time of handoff. Never move a personal assignment or rewrite history. */
@@ -17,7 +18,7 @@ final class ManagerTaskDistribution
         if (($task['status'] ?? '') !== 'in_progress' || empty($task['assigneeId'])
             || !empty($task['deletedAt']) || !empty($task['archivedAt'])
             || (!in_array($task['socialFlow']['stage'] ?? '', self::REVIEW_STAGES, true)
-                && ($task['followUp']['stage'] ?? '') !== 'final')) return $task;
+                && !in_array($task['followUp']['stage'] ?? '', self::FOLLOW_UP_MANAGER_STAGES, true))) return $task;
 
         $department = $task['department'] ?? '';
         $manager = DepartmentManagers::workEffective()[$department] ?? '';

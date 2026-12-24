@@ -101,10 +101,10 @@ final class KeyAccountTaskFlow
                 $history = 'سُجّل إرسال المهمة إلى العميل بانتظار الموافقة.';
             } elseif ($command === 'approve') {
                 $patch = SocialSubtaskFlow::clientApproved($actor, $task);
-                $flow['destination'] = 'social_manager';
+                unset($flow['destination']);
                 $flow['status'] = 'approved';
                 $flow['approvedAt'] = $now;
-                $history = 'سُجّلت موافقة العميل وأُرسلت المهمة لمدير التسويق لاعتماد النشر.';
+                $history = 'سُجّلت موافقة العميل. المهمة لدى موظف التسويق لاختيار وجهة التحويل.';
             } else {
                 $destination = $input['destination'];
                 abort_unless(in_array($destination, ['design', 'photo'], true), 403);

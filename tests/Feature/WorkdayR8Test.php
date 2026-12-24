@@ -4,8 +4,9 @@ namespace Tests\Feature;
 use Tests\TestCase;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
-use App\Models\{Task,Employee,WorkPresence,Setting,AuditEvent};
-use App\Support\{WorkdayReport,WorkdayHistory};
+use App\Models\{Task,Employee,WorkPresence,Setting,AuditEvent,User};
+use App\Services\R34\Hierarchy;
+use App\Support\{Audit,R19Store,WorkdayReport,WorkdayHistory};
 
 /** Run only on an isolated EMPTY test database. Never on restored/user data. */
 class WorkdayR8Test extends TestCase
@@ -14,7 +15,12 @@ class WorkdayR8Test extends TestCase
     private int $clock;
     protected function setUp(): void
     {
-        parent::setUp(); config(['app.timezone'=>'Asia/Damascus']);
+        parent::setUp();
+        // Match Laravel's boot behavior so "today" and the report use the same day.
+        $originalZone = date_default_timezone_get();
+        $this->beforeApplicationDestroyed(static fn () => date_default_timezone_set($originalZone));
+        config(['app.timezone'=>'Asia/Damascus']);
+        date_default_timezone_set(config('app.timezone'));
         $this->travelTo(Carbon::parse('2026-09-29T09:00:00+03:00'));
         $this->clock=now()->getTimestampMs(); $this->seed();
         $this->postJson('/api/auth/setup',['name'=>'QA Admin','username'=>'qa_admin','password'=>'Test-only-Secret123!','password_confirmation'=>'Test-only-Secret123!'])->assertCreated();
@@ -83,10 +89,44 @@ class WorkdayR8Test extends TestCase
         $r->update(['data'=>$d,'employee_id'=>'QA-E2']);$this->step(300);$w=$this->report();
         $this->assertSame(10,$this->minutes($w,'task'));$this->assertCount(1,$w['activities']);
     }
-    public function test_deleted_task_time_is_read_from_audit_without_recreating_task(): void {
+    public function test_archiving_and_restoring_a_paused_task_keeps_its_workday_minutes(): void {
         $this->task(['employeeState'=>'received']);$this->task(['employeeState'=>'working']);$this->step(180);$this->task(['employeeState'=>'paused']);
-        $this->login('qa_admin');$r=Task::find('T-QA-E1');$this->deleteJson('/api/tasks/T-QA-E1',['_version'=>$r->version])->assertOk();
-        $this->login('qa-e1');$this->assertSame(3,$this->minutes($this->report(),'task'));$this->assertNull(Task::find('T-QA-E1'));
+        $task = Task::findOrFail('T-QA-E1');
+        $manager = User::where('username', 'qa_admin')->firstOrFail();
+        R19Store::put(Hierarchy::KEY, ['generalManagerId'=>$manager->employee_id], 0);
+        $this->login('qa_admin');
+        $this->deleteJson('/api/tasks/'.$task->id, ['_version'=>$task->version])->assertForbidden();
+
+        foreach (['cancel'=>'cancelled', 'restore'=>'in_progress'] as $action=>$status) {
+            $this->step(120);
+            $this->postJson('/api/r34/cancelled-tasks/'.$action, [
+                'taskId'=>$task->id, '_version'=>$task->version,
+                'reason'=>'Workday history check', 'requestId'=>'r8-paused-'.$action,
+            ])->assertOk();
+            $this->assertSame($status, $task->refresh()->status);
+            $this->login('qa-e1');
+            $this->step(60);
+            $report = $this->report();
+            $this->assertSame(3, $this->minutes($report, 'task'));
+            $this->assertSame([$task->id], array_column($report['activities'], 'taskId'));
+            if ($action === 'cancel') $this->login('qa_admin');
+        }
+    }
+    public function test_deleted_task_time_is_read_from_audit_without_recreating_task(): void {
+        // Only legacy records can have a delete event without a surviving task.
+        $id = 'T-LEGACY-DELETED';
+        Audit::record(null, 'design', 'tasks', $id, 'delete', [
+            'id'=>$id, 'title'=>'Legacy task', 'department'=>'التصميم', 'assigneeId'=>'QA-E1',
+            'status'=>'in_progress', 'employeeState'=>'paused',
+            'workTiming'=>['sessions'=>[[
+                'workerId'=>'QA-E1', 'startAt'=>$this->clock-180000, 'endAt'=>$this->clock,
+            ]]],
+        ]);
+        $this->assertNull(Task::find($id));
+        $report = $this->report();
+        $this->assertSame(3, $this->minutes($report,'task'));
+        $this->assertSame([$id], array_column($report['activities'], 'taskId'));
+        $this->assertNull(Task::find($id));
     }
     public function test_duplicate_transaction_does_not_repeat_break_or_marker(): void {
         $this->presence('break');$marker=WorkdayHistory::since('QA-E1');$this->step(600);
@@ -108,13 +148,19 @@ class WorkdayR8Test extends TestCase
     }
     public function test_midnight_is_split_in_company_timezone(): void {
         $this->travelTo(Carbon::parse('2026-09-28T23:50:00+03:00'));$this->clock=now()->getTimestampMs();
-        $this->presence('break');$this->step(1800);$this->presence('off');
+        $this->presence('break');$this->step(1800);
+        $this->assertSame('2026-09-29', $this->report()['date']);
+        $this->assertSame(20, $this->minutes($this->report(), 'break'));
+        $this->presence('off');
         $this->assertSame(10,$this->minutes($this->report('2026-09-28'),'break'));
         $this->assertSame(20,$this->minutes($this->report('2026-09-29'),'break'));
     }
     public function test_task_crossing_midnight_is_split_and_not_its_lifetime_total(): void {
         $this->travelTo(Carbon::parse('2026-09-28T23:50:00+03:00'));$this->clock=now()->getTimestampMs();
-        $this->task(['employeeState'=>'received']);$this->task(['employeeState'=>'working']);$this->step(1800);$this->task(['employeeState'=>'paused']);
+        $this->task(['employeeState'=>'received']);$this->task(['employeeState'=>'working']);$this->step(1800);
+        $this->assertSame('2026-09-29', $this->report()['date']);
+        $this->assertSame(20, $this->minutes($this->report(), 'task'));
+        $this->task(['employeeState'=>'paused']);
         $this->assertSame(10,$this->minutes($this->report('2026-09-28'),'task'));$this->assertSame(20,$this->minutes($this->report('2026-09-29'),'task'));
     }
     public function test_legacy_missing_and_overlong_times_are_not_fabricated(): void {

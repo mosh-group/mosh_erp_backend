@@ -175,7 +175,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn($requester);
     }
 
-    private function finishPublication(string $publisher, bool $pause): void
+    private function finishPublication(string $publisher, bool $pause, bool $approved = true): void
     {
         $requester = substr($this->task()->data['socialFlow']['keyAccountId'], 2);
         $this->updateTask(['employeeState' => 'received'])->assertOk();
@@ -205,7 +205,8 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertSame('finished', $completed->data['employeeState']);
         $this->assertSame($requester, $completed->data['completedBy']);
         $this->assertSame('U-'.$publisher, $completed->data['socialFlow']['publishedBy']);
-        $this->assertSame('U-MARKETING', $completed->data['socialFlow']['approvedBy']);
+        if ($approved) $this->assertSame('U-MARKETING', $completed->data['socialFlow']['approvedBy']);
+        else $this->assertArrayNotHasKey('approvedBy', $completed->data['socialFlow']);
         $this->assertSame('E-'.$publisher, $completed->data['workTiming']['approvedExecutions'][0]['employeeId']);
         $this->assertContains('أكّد موظف التسويق النشر وأنهى المهمة.', array_column($completed->data['history'], 'text'));
         $this->assertSame('E-'.$requester, $completed->data['workTiming']['confirmedExecution']['employeeId']);
@@ -230,6 +231,118 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('assign', ['employeeIds' => ['E-DESIGNER']])->assertOk();
         $this->assertStage('production', 'التصميم', 'E-DESIGNER');
         $this->signIn('DESIGNER');
+    }
+
+    private function taskHandoff(string $department, string $employeeId = ''): TestResponse
+    {
+        return $this->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/handoff', [
+            'department' => $department, 'employeeId' => $employeeId,
+            'version' => $this->task()->version, 'requestId' => (string) Str::uuid(),
+        ]);
+    }
+
+    private function requestDesignOpinion(): void
+    {
+        $this->distributeDesignPackage();
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $options = $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/handoff-options')->assertOk()
+            ->assertJsonPath('data.teams.التصميم.opinion', true)
+            ->assertJsonPath('data.teams.التصميم.managerId', 'E-WALID')
+            ->assertJsonPath('data.teams.التصوير.managerId', 'E-PHOTO');
+        $this->assertFalse((bool) $options->json('data.teams.التصوير.opinion'));
+        $this->assertContains('E-SECOND', $options->json('data.teams.التصميم.employees.*.id'));
+        $this->taskHandoff('التصميم', 'E-WALID')->assertUnprocessable();
+        $this->taskHandoff('التصميم')->assertOk();
+        $this->assertStage('opinion', 'التصميم', 'E-WALID');
+        $this->signIn('WALID');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.socialFlow.opinionFrom.id', 'E-DESIGNER')
+            ->assertJsonPath('data.0.handoffAvailable', true)->assertJsonMissingPath('data.0.pendingManagerDistribution');
+    }
+
+    public function test_opinion_package_reply_is_a_revision_for_its_sender_and_keeps_direct_publication(): void
+    {
+        $this->requestDesignOpinion();
+        $this->assertContains($this->updateTask(['employeeState' => 'received'])->status(), [403, 409, 422]);
+        $this->taskHandoff('التصميم', 'E-DESIGNER')->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-DESIGNER');
+        $row = $this->task();
+        $this->assertTrue($row->data['returnedForRevision']);
+        $this->assertSame('E-KEY', $row->data['socialFlow']['keyAccountId']);
+        $this->assertSame('Use the approved script', $row->data['workChat'][0]['text']);
+        $this->signIn('DESIGNER');
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $this->taskHandoff(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
+        $this->assertSame('E-KEY', $this->task()->data['socialFlow']['keyAccountId']);
+        $this->assertArrayNotHasKey('approvedBy', $this->task()->data['socialFlow']);
+    }
+
+    public function test_opinion_publisher_can_consult_the_manager_and_publish_for_the_original_owner(): void
+    {
+        $this->distributeDesignPackage();
+        $id = Task::findOrFail('PARENT')->data['customerPackageId'];
+        $package = Setting::create(['id'=>'_mosh_private_customer_package_'.$id, 'version'=>1, 'value'=>[
+            'id'=>$id, 'customerId'=>'CLIENT', 'name'=>'Campaign', 'number'=>'PKG-01',
+            'budget'=>'200.00', 'currency'=>'EUR', 'targets'=>['post'=>0, 'reel'=>1, 'story'=>0],
+            'createdAt'=>now()->toIso8601String(),
+        ]]);
+        $this->updateTask(['employeeState'=>'received'])->assertOk();
+        $this->taskHandoff(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->signIn('FIRAS');
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff-options';
+        $this->getJson($url)->assertOk()->assertJsonPath('data.teams.النشر.opinion', true);
+        $this->taskHandoff(self::PUBLISHING)->assertOk();
+        $this->assertStage('opinion', self::PUBLISHING, 'E-MARKETING');
+        $this->signIn('MARKETING');
+        $options = $this->getJson($url)->assertOk();
+        $this->assertEqualsCanonicalizing(['E-FIRAS','E-SHARIF'], $options->json('data.teams.النشر.employees.*.id'));
+        $this->taskHandoff('التصوير')->assertUnprocessable();
+        $this->taskHandoff(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
+        $this->signIn('FIRAS');
+        $this->command('publish', ['spentAmount'=>'10.00'])->assertOk();
+        $this->assertSame('10.00', $package->fresh()->value['spentAmount']);
+        $this->assertSame('E-KEY', $this->task()->employee_id);
+    }
+
+    public function test_opinion_package_manager_can_take_personal_execution_instead_of_distribution(): void
+    {
+        $this->requestDesignOpinion();
+        $options = $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/handoff-options')->assertOk()
+            ->assertJsonPath('data.sender.id', 'E-DESIGNER');
+        $this->assertContains('E-WALID', $options->json('data.teams.التصميم.employees.*.id'));
+        $this->taskHandoff('التصميم', 'E-WALID')->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-WALID');
+        $this->assertSame('E-WALID', $this->task()->data['socialFlow']['producerId']);
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $this->updateTask(['employeeState' => 'working'])->assertOk();
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('requester_review', self::MARKETING, 'E-KEY');
+    }
+
+    public function test_opinion_package_manager_can_reassign_or_forward_to_a_different_manager_or_employee(): void
+    {
+        $this->requestDesignOpinion();
+        $this->taskHandoff('التصميم', 'E-SECOND')->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-SECOND');
+        $this->assertEmpty($this->task()->data['returnedForRevision']);
+        $this->signIn('SECOND');
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $this->taskHandoff('التصميم')->assertOk();
+        $this->signIn('WALID');
+        $this->taskHandoff('التصوير')->assertOk();
+        $this->assertStage('production_assignment', 'التصوير', 'E-PHOTO');
+        $this->signIn('PHOTO');
+        $this->command('assign', ['employeeId'=>'E-PHOTOGRAPHER'])->assertOk();
+        $this->signIn('PHOTOGRAPHER');
+        $this->updateTask(['employeeState'=>'received'])->assertOk();
+        $this->taskHandoff('التصوير')->assertOk();
+        $this->assertStage('opinion', 'التصوير', 'E-PHOTO');
+        $this->signIn('PHOTO');
+        $this->taskHandoff('المونتاج', 'E-EDITOR')->assertOk();
+        $this->assertStage('production', 'المونتاج', 'E-EDITOR');
+        $this->assertSame('E-KEY', $this->task()->data['socialFlow']['keyAccountId']);
+        $this->assertArrayNotHasKey('opinionFrom', $this->task()->data['socialFlow']);
     }
 
     public function test_manager_routing_reassigns_work_in_progress_once_and_preserves_the_package_requester(): void
@@ -374,6 +487,46 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertStage('production', 'التصميم', 'E-SECOND');
         $this->assertSame($paused['sessions'], $this->task()->data['workTiming']['sessions']);
         $this->assertSame($paused['totalMs'], $this->task()->data['workTiming']['totalMs']);
+    }
+
+    public function test_non_package_publishing_supports_direct_return_resend_and_completion(): void
+    {
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $options = $this->getJson('/api/r34/tasks/'.rawurlencode(self::ID).'/handoff-options')->assertOk();
+        $this->assertFalse((bool) $options->json('data.teams.النشر.approval'));
+        $this->taskHandoff(self::PUBLISHING, 'E-UNLISTED')->assertUnprocessable();
+        $this->taskHandoff(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
+        $this->assertSame('U-KEY', $this->task()->data['socialFlow']['directSentBy']);
+        $this->assertArrayNotHasKey('approvedBy', $this->task()->data['socialFlow']);
+        $this->signIn('FIRAS');
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['publish', 'publish_transfer', 'publish_return']);
+        $this->command('publish_return', ['note' => 'تعديل القياس'])->assertOk();
+        $this->assertStage('key_account', self::MARKETING, 'E-KEY');
+        $this->assertArrayNotHasKey('directSentBy', $this->task()->data['socialFlow']);
+        $this->signIn('KEY');
+        $this->taskHandoff(self::PUBLISHING, 'E-SHARIF')->assertOk();
+        $this->signIn('SHARIF');
+        $this->finishPublication('SHARIF', true, false);
+    }
+
+    public function test_non_package_publishing_queue_assigns_without_approval(): void
+    {
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->taskHandoff(self::PUBLISHING)->assertOk();
+        $this->assertStage('production_assignment', self::PUBLISHING, 'E-MARKETING');
+        $this->assertTrue($this->task()->data['socialFlow']['publishingQueue']);
+        $this->signIn('MARKETING');
+        $this->postJson(self::MANAGER_ROUTING, [
+            'employeeId' => 'E-FIRAS', 'version' => $this->task()->version, 'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->assertStage('publishing', self::PUBLISHING, 'E-FIRAS');
+        $this->assertArrayNotHasKey('approvedBy', $this->task()->data['socialFlow']);
+        $this->signIn('FIRAS');
+        $this->command('publish', ['spentAmount' => '0', 'currency' => 'USD'])->assertOk();
+        $this->assertStage('published', self::MARKETING, 'E-KEY');
     }
 
     public function test_package_publishing_queue_assigns_without_approval(): void
@@ -2384,7 +2537,7 @@ final class SocialSubtaskFlowTest extends TestCase
         }
     }
 
-    public function test_permissions_and_generic_edits_cannot_skip_approval_or_change_the_publisher(): void
+    public function test_permissions_and_generic_edits_cannot_forge_a_handoff_or_change_the_publisher(): void
     {
         $this->createTask(['socialFlow' => ['stage' => 'publishing']])->assertForbidden();
         $this->createTask(['socialKeyAccountIds' => ['E-KEY', 'E-KEY']])->assertUnprocessable();
@@ -2404,6 +2557,8 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn('MARKETING');
         foreach ([
             ['department' => self::MARKETING, 'assigneeId' => 'E-FIRAS', 'assignmentMode' => 'direct'],
+            ['socialFlow' => ['stage' => 'publishing', 'directSentBy' => 'U-KEY',
+                'keyAccountId' => 'E-KEY', 'publisherId' => 'E-FIRAS']],
             ['socialFlow' => null], ['parentTaskId' => null], ['status' => 'completed'],
         ] as $patch) $this->assertContains($this->updateTask($patch)->status(), [403, 409]);
         $this->command('approve', ['employeeId' => 'E-UNLISTED'])->assertUnprocessable();

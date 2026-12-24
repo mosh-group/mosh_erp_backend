@@ -274,8 +274,15 @@ final class TaskExecutionClock
         if ($state === 'finished' && ($old['followUp']['stage'] ?? '') === 'published'
             && ($d['followUp']['stage'] ?? '') === 'completed'
             && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $d['id'])) {
-            // Marketing was credited at approval. Confirmation credits the publisher at publication time.
+            // Older submissions credited Marketing at approval. A direct handoff
+            // earns that credit only when the Marketing recipient confirms publication.
             $flow = $old['followUp'];
+            if (($flow['publishingDirect'] ?? false) === true) {
+                $w['approvedExecutions'] = array_values(array_filter($w['approvedExecutions'] ?? [],
+                    fn ($entry) => ($entry['employeeId'] ?? '') !== $flow['senderId']
+                        || ($entry['department'] ?? '') !== SocialSubtaskFlow::MARKETING));
+                $w['approvedExecutions'][] = self::executionSnapshot($old, $ms);
+            }
             $w['finishedAt'] = $ms;
             $w['confirmedExecution'] = array_replace(self::executionSnapshot($old, self::epoch($flow['publishedAt'])), [
                 'department' => SocialSubtaskFlow::PUBLISHING,

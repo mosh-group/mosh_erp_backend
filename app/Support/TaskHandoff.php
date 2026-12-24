@@ -21,6 +21,11 @@ final class TaskHandoff
         return $task;
     }
 
+    public static function isOpinion(array $task): bool
+    {
+        return ($task['socialFlow']['stage'] ?? $task['followUp']['stage'] ?? '') === 'opinion';
+    }
+
     public static function available(User $actor, array $task): bool
     {
         if (!$actor->active || $actor->must_change || !$actor->employee_id || !$actor->employee
@@ -31,8 +36,15 @@ final class TaskHandoff
             || ($task['sharedNodeType'] ?? '') === 'team'
             || !RecordAccess::readable($actor, 'tasks', $task, 'details')) return false;
 
+        if (self::isOpinion($task)) {
+            return ManagerTaskDistribution::canDistribute($actor, $task['department'])
+                && ($task['assigneeId'] ?? '') === (string) $actor->employee_id;
+        }
         $task = self::normalize($actor,$task);
         if ($flow = $task['socialFlow'] ?? []) {
+            if (($flow['stage'] ?? '') === 'publishing') {
+                return in_array('publish', SocialSubtaskFlow::actions($actor, $task), true);
+            }
             if (!empty($flow['publishingQueue'])) {
                 return $task['department'] === self::PUBLISHING && $flow['stage'] === 'production_assignment'
                     && ManagerTaskDistribution::canDistribute($actor, self::PUBLISHING);
@@ -44,8 +56,10 @@ final class TaskHandoff
         }
         if (!BusinessRules::taskEmployeeEligible($actor->employee, $task['department'] ?? '')
             || !ManagerTaskDistribution::ordinary($task) || !empty($task['followUp']['pendingReviews'])
-            || !empty($task['followUp']['publishingApproved'])
             || in_array($task['followUp']['stage'] ?? '', ['published','completed'], true)) return false;
+        if (TaskFollowUp::publishingRoute($task['followUp'] ?? [])) {
+            return in_array('publish', TaskFollowUp::actions($actor, $task), true);
+        }
         return RecordAccess::canExecuteTaskFromDetails($actor, $task)
             || ((empty($task['assigneeId']) || ManagerTaskDistribution::pending($actor, $task))
                 && ManagerTaskDistribution::canDistribute($actor, $task['department']));
@@ -61,15 +75,16 @@ final class TaskHandoff
         return $flow['marketingOwner'] ?? (($flow['senderDepartment'] ?? '') === self::MARKETING ? $flow['senderId'] ?? '' : '');
     }
 
-    private static function teams(User $actor, array $task, bool $social, bool $reopening = false): array
+    private static function teams(User $actor, array $task, bool $social, bool $reopening = false, bool $opinion = false): array
     {
-        $package = $social && CustomerPackages::includesTask($task);
+        $publishable = $social || (empty($task['parentTaskId']) && !BusinessRules::legacyAccountingPackage($task));
         $self = (string) $actor->employee_id;
         $managers = $social ? SocialSubtaskFlow::productionManagers(null, '') :
             array_intersect_key(DepartmentManagers::workEffective(), array_flip(TaskQueueTransfer::destinations()));
         $teams = [];
         foreach ($managers as $dept => $manager) {
-            if ($dept !== self::PUBLISHING && $manager !== $self) {
+            // One manager can also receive work for a different department they manage.
+            if ($dept !== self::PUBLISHING && ($manager !== $self || ($opinion && $dept !== $task['department']))) {
                 $teams[$dept]['managerId'] = $manager;
                 $teams[$dept]['manager'] = ManagerTaskDistribution::managerName($manager);
             }
@@ -83,7 +98,8 @@ final class TaskHandoff
             $id = (string) $user->employee_id;
             if (!$person || ($managers[$dept] ?? '') === $id
                 || !in_array($dept, BusinessRules::departments(), true)
-                || in_array($dept, ['المهمات','الخدمات الإدارية',self::PUBLISHING], true)
+                || in_array($dept, ['المهمات','الخدمات الإدارية'], true)
+                || ($dept === self::PUBLISHING && ($social || !$publishable))
                 || !BusinessRules::taskEmployeeEligible($person, $dept)) continue;
             $candidate = array_replace($task, ['department'=>$dept,'assigneeId'=>$id,'assignee'=>$person->data['name'],
                 'employeeState'=>'new','assignmentMode'=>'follow_up']);
@@ -95,18 +111,17 @@ final class TaskHandoff
             } elseif (PurchaseExecutiveReview::isRouted($candidate) || !RecordAccess::canExecuteTaskFromDetails($user, $candidate)) continue;
             $teams[$dept]['employees'][$id] = ['id'=>$id,'name'=>$person->data['name']];
         }
-        if ($package) {
+        if ($social) {
+            // Social tasks still use the designated publishing accounts, with or without a package.
             foreach (SocialSubtaskFlow::publishers() as $p) {
                 if ($p['id'] !== $self) $teams[self::PUBLISHING]['employees'][] = ['id'=>$p['id'],'name'=>$p['name']];
             }
-            $publisherManager = DepartmentManagers::workEffective()[self::PUBLISHING] ?? '';
-            if ($publisherManager && $publisherManager !== $self && isset($teams[self::PUBLISHING])
-                && TaskQueueTransfer::destinations(self::PUBLISHING)) {
-                $teams[self::PUBLISHING]['managerId'] = $publisherManager;
-                $teams[self::PUBLISHING]['manager'] = ManagerTaskDistribution::managerName($publisherManager);
-            }
-        } elseif (isset($managers[self::MARKETING]) && ($social || (empty($task['parentTaskId']) && !BusinessRules::legacyAccountingPackage($task)))) {
-            $teams[self::PUBLISHING] = ['approval'=>true];
+        }
+        if ($publishable && (!$social || isset($teams[self::PUBLISHING]))
+            && $task['department'] !== self::PUBLISHING && TaskQueueTransfer::destinations(self::PUBLISHING)) {
+            $manager = DepartmentManagers::workEffective()[self::PUBLISHING];
+            $teams[self::PUBLISHING]['managerId'] = $manager;
+            $teams[self::PUBLISHING]['manager'] = ManagerTaskDistribution::managerName($manager);
         }
         foreach ($teams as &$team) $team['employees'] = array_values($team['employees'] ?? []);
         unset($team);
@@ -118,9 +133,11 @@ final class TaskHandoff
         $task = self::normalize($actor,$task);
         abort_unless(self::available($actor, $task), 403);
         $social = !empty($task['socialFlow']);
-        $teams = self::teams($actor, $task, $social);
         $flow = $task['socialFlow'] ?? $task['followUp'] ?? [];
-        $from = $flow['handoffFrom'] ?? null;
+        $source = TaskOpinion::source($task);
+        $teams = TaskOpinion::publishing($source) ? [] : self::teams($actor, $source, $social, opinion: self::isOpinion($task));
+        TaskOpinion::recipients($actor, $task, $source, $teams);
+        $from = $flow['opinionFrom'] ?? $flow['handoffFrom'] ?? null;
         if (!$from && !empty($flow['senderId']) && !empty($flow['senderDepartment'])) {
             $from = ['id'=>$flow['senderId'],'department'=>$flow['senderDepartment'],
                 'name'=>$flow['senderName'] ?? ManagerTaskDistribution::managerName($flow['senderId'])];
@@ -188,7 +205,7 @@ final class TaskHandoff
                     array_flip(['publishedBy','publisherId','publisherName','publishedAt','spentAmount','currency'])),
                 'text'=>'أعاد فتح المهمة للتعديل وأسندها إلى '.$recipient['name'].' — '.$department."\n".$reason,
             ];
-            $patch = self::patch($actor, $source, $department, $employee, $recipient['name'], $reason, false, $event);
+            $patch = self::patch($actor, $source, $department, $employee, $recipient['name'], $reason, $event);
             $patch['status'] = 'in_progress';
             return CommandContext::run($command, $id, fn () => self::saveAssignment($actor, $row, $patch, $tx));
         });
@@ -212,20 +229,18 @@ final class TaskHandoff
             } else {
                 $target = ManagerTaskRouting::departments($task, $department)[$department] ?? null;
                 abort_unless($target, 422, 'اختر قسماً آخر له مدير متاح للتوزيع.');
-                if ($department === self::PUBLISHING && !$target['approval']) BusinessRules::requireTaskChildrenFinished($task);
                 // Preserve the actual marketing contact when a manager acts on their behalf.
                 $owner = $task['socialFlow']['keyAccountId'] ?? null;
                 if ($owner === null && $task['department'] === self::MARKETING
                     && !empty($task['assigneeId']) && !ManagerTaskDistribution::pending($actor, $task)) {
                     $owner = (string) $task['assigneeId'];
                 }
-                $patch = self::patch($actor, $task, $department, '', '', '', $target['approval'], owner: $owner);
-                $text = $target['approval'] ? 'أرسل المهمة لاعتماد النشر لدى مدير التسويق'
-                    : 'حوّل المهمة إلى مدير قسم '.$department.' للتوزيع';
+                $patch = self::patch($actor, $task, $department, '', '', '', owner: $owner);
+                $text = 'حوّل المهمة إلى مدير قسم '.$department.' للتوزيع';
                 // A manager moving work is not the employee who requested it.
                 if (!empty($task['socialFlow'])) {
                     $patch['socialFlow'] += array_intersect_key($task['socialFlow'], ['revisionNote'=>true]);
-                } elseif (!$target['approval']) {
+                } elseif ($department !== self::PUBLISHING) {
                     $flow = $task['followUp'] ?? [];
                     if ($reviewer = ManagerTaskRouting::reviewer($task)) {
                         $patch['followUp']['reviewRequester'] = $reviewer;
@@ -253,13 +268,28 @@ final class TaskHandoff
             $task = self::normalize($actor,$row->document());
             abort_unless(RecordAccess::readable($actor,'tasks',$task,'details'),404);
             abort_unless((int) $input['version'] === $row->version,409,'تغيّرت المهمة. حدّث القائمة.');
+            if (empty($task['socialFlow'])) {
+                $documents = [$task];
+                TaskFollowUp::hydrateLegacy($actor, $documents, true);
+                $task = $documents[0];
+            }
             $dept = $input['department'];
             $team = self::options($actor,$task,$row->version)['teams'][$dept] ?? null;
             $target = $input['employeeId'] ?? '';
             $person = collect($team['employees'] ?? [])->first(fn ($p) => $p['id'] === $target);
-            abort_unless($team && ($target === '' ? isset($team['manager']) || !empty($team['approval']) : $person),
+            abort_unless($team && ($target === '' ? isset($team['manager']) : $person),
                 422,'اختر موظفاً متاحاً من القسم المحدد أو مدير القسم.');
-            $patch = self::patch($actor,$task,$dept,$target,$person['name'] ?? '',trim($input['note'] ?? ''),!empty($team['approval']));
+            $note = trim($input['note'] ?? '');
+            if ($target === '' && !empty($team['opinion'])) {
+                $patch = TaskOpinion::request($actor, $task, $team, $note);
+            } elseif (self::isOpinion($task) && $dept === $task['department'] && $person) {
+                $patch = TaskOpinion::assign($actor, $task, $person, $note);
+            } else {
+                $source = TaskOpinion::source($task);
+                $owner = self::isOpinion($task) && $source['department'] === self::MARKETING
+                    ? $source['assigneeId'] : null;
+                $patch = self::patch($actor, $source, $dept, $target, $person['name'] ?? '', $note, owner: $owner);
+            }
             return self::saveAssignment($actor, $row, $patch, $tx);
         });
         return self::assignmentResult($actor, $result);
@@ -282,16 +312,16 @@ final class TaskHandoff
         return $result + ['task'=>RecordAccess::readable($actor,'tasks',$task,'details') ? RecordAccess::document($actor,'tasks',$task) : null];
     }
 
-    private static function patch(User $actor,array $task,string $dept,string $target,string $name,string $note,bool $approval,
+    private static function patch(User $actor,array $task,string $dept,string $target,string $name,string $note,
         ?array $event = null, ?string $owner = null): array
     {
         $from = ['id'=>(string) $actor->employee_id,'name'=>$actor->name,'department'=>$task['department']];
         $owner ??= self::owner($actor,$task);
         $social = !empty($task['socialFlow']);
-        $queue = $target === '' && !$approval;
+        $queue = $target === '';
         $managers = DepartmentManagers::workEffective();
         $source = $task['socialFlow'] ?? $task['followUp'] ?? [];
-        $distributing = $dept === $task['department'] && !$approval && !$queue
+        $distributing = $dept === $task['department'] && !$queue
             && (empty($task['assigneeId']) || ManagerTaskDistribution::pending($actor,$task)
                 || in_array($source['stage'] ?? '', ['distribution','production_assignment'],true));
         $contact = $distributing ? ($source['handoffFrom'] ?? $from) : $from;
@@ -301,33 +331,30 @@ final class TaskHandoff
                 'department'=>$source['senderDepartment'] ?? self::MARKETING];
         }
         $patch = ['employeeState'=>'new','reviewManager'=>'','returnedForRevision'=>false];
-        if ($approval) {
+        if ($dept === self::PUBLISHING && $task['department'] !== self::PUBLISHING) {
             BusinessRules::requireTaskChildrenFinished($task);
-            $dept = self::MARKETING;
-            $target = $managers[$dept];
-            if (!$social) {
-                $available = array_column(SocialSubtaskFlow::marketingDirectory($task)['marketingEmployees'],'id');
-                if (in_array($owner,$available,true)) $target = $owner;
-                $patch['employeeState'] = 'submitted';
-                $patch['marketingApprovalIntent'] = 'publish';
-                $patch['reviewManager'] = ManagerTaskDistribution::managerName($managers[$dept]);
-            }
-            $name = ManagerTaskDistribution::managerName($target);
         }
         $recipient = $queue ? $managers[$dept] : $target;
-        $text = $approval ? 'أرسل المهمة لاعتماد النشر لدى مدير التسويق' :
-            'حوّل المهمة إلى '.($queue ? 'مدير قسم '.$dept.' للتوزيع' : $name.' — '.$dept);
-        if ($social) {
+        $text = 'حوّل المهمة إلى '.($queue ? 'مدير قسم '.$dept.' للتوزيع' : $name.' — '.$dept);
+        if (!$event && !$queue && $dept === self::PUBLISHING
+            && $dept === $task['department'] && TaskOpinion::publishing($task)) {
+            // A change of publisher must keep the original approval and the Marketing recipient.
+            if ($social) {
+                $patch['socialFlow'] = ['publisherId'=>$target, 'handoffFrom'=>$from, 'handoffNote'=>$note] + $source;
+            } else {
+                $patch['followUp'] = ['handoffFrom'=>$from, 'note'=>$note, 'actorName'=>$from['name']] + $source;
+            }
+        } elseif ($social) {
             if ($queue) {
                 $target = $recipient;
                 $name = ManagerTaskDistribution::managerName($target);
             }
-            if ($dept === self::MARKETING && !$approval && !$queue) $owner = $target;
+            if ($dept === self::MARKETING && !$queue) $owner = $target;
             $flow = ['keyAccountId'=>$owner,'keyAccountIds'=>[$owner],'handoffFrom'=>$contact,'handoffNote'=>$note];
-            if ($approval) $flow['stage'] = 'approval';
-            elseif ($dept === self::PUBLISHING) {
+            if ($dept === self::PUBLISHING) {
                 $flow += $queue ? ['stage'=>'production_assignment','productionDepartment'=>$dept,'publishingQueue'=>true]
-                    : ['stage'=>'publishing','publisherId'=>$target,'packageSentBy'=>(string) $actor->id];
+                    : ['stage'=>'publishing','publisherId'=>$target];
+                if (!$queue) $flow[CustomerPackages::includesTask($task) ? 'packageSentBy' : 'directSentBy'] = (string) $actor->id;
             } elseif ($dept === self::MARKETING) {
                 $flow['stage'] = $queue ? 'distribution' : 'key_account';
             } else {
@@ -338,8 +365,18 @@ final class TaskHandoff
             $patch['socialFlow'] = $flow;
         } else {
             $seen = array_unique([...($task['followUp']['previousIds'] ?? []), $from['id']]);
-            $patch['followUp'] = ['stage'=>'routed','senderId'=>$contact['id'],'senderName'=>$contact['name'],
-                'senderDepartment'=>$contact['department'],'productionDepartment'=>$dept,'viaDistribution'=>false,
+            $sender = $contact;
+            if ($dept === self::PUBLISHING) {
+                // Keep the actual sender in handoffFrom. The marketing contact alone confirms publication.
+                $owner = $owner ?: ($managers[self::MARKETING] ?? '');
+                $contacts = array_column(SocialSubtaskFlow::marketingDirectory($task)['marketingEmployees'], 'name', 'id');
+                abort_unless(isset($contacts[$owner]), 422,
+                    'لا يوجد مسؤول تسويق متاح لتأكيد النشر. حوّل المهمة أولاً إلى موظف التسويق المسؤول.');
+                $sender = ['id'=>$owner, 'name'=>$contacts[$owner], 'department'=>self::MARKETING];
+            }
+            $patch['followUp'] = ['stage'=>'routed','senderId'=>$sender['id'],'senderName'=>$sender['name'],
+                ...($dept === self::PUBLISHING ? ['publishingDirect'=>true] : []),
+                'senderDepartment'=>$sender['department'],'productionDepartment'=>$dept,'viaDistribution'=>false,
                 'handoffFrom'=>$contact,'marketingOwner'=>$owner,'note'=>$note,'actorName'=>$from['name'],
                 'previousIds'=>array_values($seen),'repeat'=>in_array($recipient,$seen,true)];
         }
