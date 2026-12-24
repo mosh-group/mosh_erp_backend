@@ -4,7 +4,7 @@ namespace App\Support;
 
 use App\Models\{Customer, Invoice, Setting, Task, User};
 use App\Services\R29\CustomerWork;
-use App\Services\R34\Cancellation;
+use App\Services\R34\{Cancellation, CommandContext};
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\{DB, Validator};
 use Illuminate\Support\Str;
@@ -297,6 +297,36 @@ final class CustomerPackages
             ->where('value->customerId', $customerId)->exists(), 409, 'العميل مرتبط بباقة ولا يمكن حذفه.');
     }
 
+    /** Recheck the agreement and its live invoices under the business lock before reassignment. */
+    public static function requireReopenable(array $task): void
+    {
+        $id = $task['customerPackageId'] ?? '';
+        abort_unless(is_string($id) && Str::isUlid($id) && in_array($task['packageItemType'] ?? '', self::TYPES, true)
+            && ($task['department'] ?? '') === 'المهمات' && ($task['employeeState'] ?? '') === 'finished'
+            && in_array($task['status'] ?? '', ['completed', 'in_progress'], true)
+            && empty($task['assigneeId']) && empty($task['assignee']) && empty($task['parentTaskId'])
+            && empty($task['archivedAt']) && empty($task['deletedAt']) && !PersonalTask::matches($task)
+            && empty($task['workTiming']['activeStartedAt']) && empty($task['workTiming']['activeSession'])
+            && empty($task['workTiming']['active_started_at']) && empty($task['workTiming']['active_session'])
+            && empty($task['sharedDistributionRoot']) && empty($task['sharedDistributionChild'])
+            && empty($task['sharedTeamContainer']) && empty($task['sharedRootTaskId'])
+            && ($task['sharedNodeType'] ?? '') !== 'team'
+            && !in_array($task['assignmentMode'] ?? '', ['shared','shared_team'], true)
+            && (empty($task['socialFlow']) || ($task['socialFlow']['stage'] ?? '') === 'completed')
+            && (empty($task['followUp']) || ($task['followUp']['stage'] ?? '') === 'completed')
+            && empty($task['followUp']['pendingReviews']) && ($task['keyAccountFlow']['status'] ?? '') !== 'pending',
+            409, 'إعادة الفتح متاحة لمهمة باقة رئيسية منتهية في قسم المهمات فقط.');
+        $package = R19Store::get(self::PREFIX.$id);
+        abort_unless($package && ($package['id'] ?? '') === $id && !isset($package['archive'])
+            && ($package['customerId'] ?? null) === ($task['customerId'] ?? ''),
+            409, 'تحقّق من ارتباط المهمة بباقة نشطة للعميل نفسه.');
+        abort_if(!empty($task['finance21InvoiceId']) || !empty($task['finance21ExternalInvoice']) || self::invoices([$id]),
+            409, 'ترتبط الباقة بفاتورة أو مسودة. راجع المحاسبة قبل إعادة فتح المهمة.');
+        // Legacy drafts can reference only a task or one of its children, without a package ID.
+        self::guardInvoices(array_keys(self::taskTree($id)), true);
+        abort_if(self::incompleteRoots([(string) $task['id'] => false]), 409, 'أكمل المهام الفرعية أولاً.');
+    }
+
     /** Called under the same business lock as task creation, batches and cancellation restores. */
     public static function guardTask(User $actor, ?array $old, array &$task): void
     {
@@ -322,6 +352,16 @@ final class CustomerPackages
                 422, 'اعتمد المهمة قبل الفوترة.');
             abort_if(($task['customerId'] ?? null) !== $old['customerId'] || ($task['customer'] ?? null) !== $old['customer'],
                 403, 'لا يمكن تغيير عميل مهمة مرتبطة بباقة.');
+            if (($old['department'] ?? '') === 'المهمات' && ($old['employeeState'] ?? '') === 'finished'
+                && in_array($old['status'] ?? '', ['completed','in_progress'], true)
+                && in_array($task['status'], ['new','in_progress'], true)
+                && (($old['status'] ?? '') !== $task['status'] || ($task['employeeState'] ?? '') !== 'finished'
+                    || ($task['department'] ?? '') !== $old['department'] || !empty($task['assigneeId']) || !empty($task['assignee']))) {
+                abort_unless(CommandContext::permits(TaskQueueTransfer::REOPEN_PACKAGE, (string) $task['id']),
+                    403, 'استخدم إعادة فتح للتعديل من إجراءات مهمة الباقة.');
+                unset($task['completedAt'], $task['completedBy'], $task['closedFromDepartment'], $task['closedAt'],
+                    $task['closedBy'], $task['followUpFromDepartment']);
+            }
             self::guardBilledWork($old, $task);
             if (!Cancellation::cancelled($old) || Cancellation::cancelled($task)) return;
         } else {

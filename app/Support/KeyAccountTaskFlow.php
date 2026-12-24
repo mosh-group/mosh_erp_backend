@@ -19,6 +19,10 @@ final class KeyAccountTaskFlow
     public static function guard(?array $old, array &$new): void
     {
         $id = (string) $new['id'];
+        if (CommandContext::permits(TaskQueueTransfer::REOPEN_PACKAGE, $id)) {
+            unset($new['keyAccountFlow']);
+            return;
+        }
         if (CommandContext::permits(self::COMMAND, $id)) {
             if (($new['department'] ?? '') !== ($old['department'] ?? '')
                 || ($new['assigneeId'] ?? '') !== ($old['assigneeId'] ?? '')) {

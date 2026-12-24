@@ -27,6 +27,25 @@ final class TaskFollowUpController extends Controller
         return $this->ok(TaskHandoff::perform($request->user(), $task, $input));
     }
 
+    public function packageReopenOptions(Request $request, string $task)
+    {
+        return $this->ok(TaskHandoff::packageReopenOptions($request->user(), $task))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function packageReopen(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'department' => 'required|string|max:100',
+            'employeeId' => 'required|string|max:190',
+            'marketingEmployeeId' => 'nullable|string|max:190',
+            'reason' => ['required','string','max:1000','regex:/[^\s\p{C}]/u'],
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskHandoff::reopenPackage($request->user(), $task, $input));
+    }
+
     public function adminTransfer(Request $request, string $task)
     {
         $input = $request->validate([

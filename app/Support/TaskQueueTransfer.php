@@ -9,9 +9,11 @@ use App\Services\R34\CommandContext;
 final class TaskQueueTransfer
 {
     public const FROM_STORE = 'admin-task-transfer';
+    public const REOPEN_PACKAGE = 'reopen-package-task';
     public const APPROVE_PUBLISHING = 'approve-publishing';
     public const EVENTS = [
         'admin_task_transfer' => self::FROM_STORE,
+        'package_task_reopened' => self::REOPEN_PACKAGE,
         'marketing_publishing_approval' => self::APPROVE_PUBLISHING,
     ];
 
@@ -47,6 +49,11 @@ final class TaskQueueTransfer
     public static function canSendFromStore(User $actor, array $task): bool
     {
         return self::authorized($actor, self::FROM_STORE) && self::inStore($task);
+    }
+
+    public static function canManageStore(User $actor): bool
+    {
+        return self::authorized($actor, self::FROM_STORE);
     }
 
     private static function submittedForApproval(array $task): bool

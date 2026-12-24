@@ -61,11 +61,8 @@ final class TaskHandoff
         return $flow['marketingOwner'] ?? (($flow['senderDepartment'] ?? '') === self::MARKETING ? $flow['senderId'] ?? '' : '');
     }
 
-    public static function options(User $actor, array $task, int $version): array
+    private static function teams(User $actor, array $task, bool $social, bool $reopening = false): array
     {
-        $task = self::normalize($actor,$task);
-        abort_unless(self::available($actor, $task), 403);
-        $social = !empty($task['socialFlow']);
         $package = $social && CustomerPackages::includesTask($task);
         $self = (string) $actor->employee_id;
         $managers = $social ? SocialSubtaskFlow::productionManagers(null, '') :
@@ -93,6 +90,8 @@ final class TaskHandoff
             if ($social) {
                 if ($dept === self::MARKETING && !SocialSubtaskFlow::canReceiveSocialTasks($user)) continue;
                 if (RecordAccess::taskDepartmentAccess($user, $dept, 'details') === 'none' && $dept !== self::MARKETING) continue;
+                if ($reopening && ($dept === self::MARKETING ? !SocialSubtaskFlow::canExecuteMarketingAssignment($user)
+                    : !$user->allowsWork(User::departmentApp($dept), 'status'))) continue;
             } elseif (PurchaseExecutiveReview::isRouted($candidate) || !RecordAccess::canExecuteTaskFromDetails($user, $candidate)) continue;
             $teams[$dept]['employees'][$id] = ['id'=>$id,'name'=>$person->data['name']];
         }
@@ -111,6 +110,15 @@ final class TaskHandoff
         }
         foreach ($teams as &$team) $team['employees'] = array_values($team['employees'] ?? []);
         unset($team);
+        return $teams;
+    }
+
+    public static function options(User $actor, array $task, int $version): array
+    {
+        $task = self::normalize($actor,$task);
+        abort_unless(self::available($actor, $task), 403);
+        $social = !empty($task['socialFlow']);
+        $teams = self::teams($actor, $task, $social);
         $flow = $task['socialFlow'] ?? $task['followUp'] ?? [];
         $from = $flow['handoffFrom'] ?? null;
         if (!$from && !empty($flow['senderId']) && !empty($flow['senderDepartment'])) {
@@ -122,6 +130,69 @@ final class TaskHandoff
                 'name'=>ManagerTaskDistribution::managerName($flow['keyAccountId'])];
         }
         return ['id'=>$task['id'],'version'=>$version,'teams'=>$teams,'sender'=>$from];
+    }
+
+    public static function packageReopenOptions(User $actor, string $id): array
+    {
+        abort_unless(TaskQueueTransfer::canManageStore($actor), 403);
+        return self::reopenChoices($actor, Task::findOrFail($id));
+    }
+
+    private static function reopenChoices(User $actor, Task $row): array
+    {
+        $task = $row->document();
+        abort_unless(RecordAccess::readable($actor, 'tasks', $task, 'details'), 404);
+        abort_if($row->parent_id, 409, 'اختر مهمة الباقة الرئيسية.');
+        CustomerPackages::requireReopenable($task);
+        $teams = [];
+        foreach (self::teams($actor, $task, true, true) as $dept => $team) {
+            if ($team['employees']) $teams[$dept] = $team['employees'];
+        }
+        $owner = $task['socialFlow']['keyAccountId'] ?? $task['followUp']['marketingOwner']
+            ?? $task['keyAccountFlow']['ownerEmployeeId'] ?? '';
+        $marketing = $teams[self::MARKETING] ?? [];
+        abort_unless($marketing, 409, 'لا يوجد موظف تسويق متاح لمتابعة التعديل حالياً.');
+        return ['id'=>(string) $row->id, 'version'=>$row->version, 'teams'=>$teams,
+            'marketingEmployeeId'=>in_array($owner, array_column($marketing, 'id'), true) ? $owner : ''];
+    }
+
+    public static function reopenPackage(User $actor, string $id, array $input): array
+    {
+        abort_unless(TaskQueueTransfer::canManageStore($actor), 403);
+        $command = TaskQueueTransfer::REOPEN_PACKAGE;
+        $result = R19Store::commit($actor, $command.':'.$id, $input, function (string $tx) use ($actor,$id,$input,$command) {
+            abort_unless(TaskQueueTransfer::canManageStore($actor), 403);
+            $row = Task::whereKey($id)->lockForUpdate()->firstOrFail();
+            abort_unless((int) $input['version'] === $row->version, 409, 'تغيّرت المهمة. حدّث القائمة قبل إعادة فتحها.');
+            $choices = self::reopenChoices($actor, $row);
+            $department = $input['department'];
+            $employee = $input['employeeId'];
+            $recipient = collect($choices['teams'][$department] ?? [])->first(fn ($p) => $p['id'] === $employee);
+            abort_unless($recipient, 422, 'اختر موظفاً متاحاً في القسم المحدد.');
+            $contact = $input['marketingEmployeeId'] ?? '';
+            abort_if($contact !== '' && ($department === self::MARKETING || $choices['marketingEmployeeId'] !== ''),
+                409, 'تغيّرت خيارات المتابعة. أعد فتح المهمة من القائمة.');
+            $owner = $department === self::MARKETING ? $employee : ($choices['marketingEmployeeId'] ?: $contact);
+            abort_unless(in_array($owner, array_column($choices['teams'][self::MARKETING], 'id'), true),
+                422, 'اختر موظف التسويق المسؤول عن متابعة التعديل.');
+            $task = $row->document();
+            $reason = trim($input['reason']);
+            // Start a fresh assignment on this same package slot, without copying an old approval or charging publication again.
+            $source = array_replace($task, ['socialFlow'=>['keyAccountId'=>$owner]]);
+            $event = [
+                'type'=>'package_task_reopened', 'actorId'=>(string) $actor->id, 'reason'=>$reason,
+                'fromDepartment'=>$task['department'], 'toDepartment'=>$department, 'toEmployeeId'=>$employee,
+                'marketingEmployeeId'=>$owner,
+                'previousCompletion'=>array_intersect_key($task, array_flip(['completedBy','completedAt','followUpFromDepartment'])),
+                'previousPublication'=>array_intersect_key($task['socialFlow'] ?? $task['followUp'] ?? [],
+                    array_flip(['publishedBy','publisherId','publisherName','publishedAt','spentAmount','currency'])),
+                'text'=>'أعاد فتح المهمة للتعديل وأسندها إلى '.$recipient['name'].' — '.$department."\n".$reason,
+            ];
+            $patch = self::patch($actor, $source, $department, $employee, $recipient['name'], $reason, false, $event);
+            $patch['status'] = 'in_progress';
+            return CommandContext::run($command, $id, fn () => self::saveAssignment($actor, $row, $patch, $tx));
+        });
+        return self::assignmentResult($actor, $result);
     }
 
     public static function perform(User $actor, string $id, array $input): array
@@ -138,18 +209,29 @@ final class TaskHandoff
             abort_unless($team && ($target === '' ? isset($team['manager']) || !empty($team['approval']) : $person),
                 422,'اختر موظفاً متاحاً من القسم المحدد أو مدير القسم.');
             $patch = self::patch($actor,$task,$dept,$target,$person['name'] ?? '',trim($input['note'] ?? ''),!empty($team['approval']));
-            $cmd = isset($patch['socialFlow']) ? SocialSubtaskFlow::COMMAND : TaskFollowUp::COMMAND;
-            $changes = [CommandContext::run($cmd,$id,fn () => Records::change($actor, [
-                'resource'=>'tasks','id'=>$id,'action'=>'update','version'=>$row->version,'data'=>$patch,
-            ],$tx))];
-            BusinessRules::afterTransaction($actor,$changes,$tx);
-            return ['id'=>$id];
+            return self::saveAssignment($actor, $row, $patch, $tx);
         });
-        $task = Task::findOrFail($id)->document();
+        return self::assignmentResult($actor, $result);
+    }
+
+    private static function saveAssignment(User $actor, Task $row, array $patch, string $tx): array
+    {
+        $id = (string) $row->id;
+        $cmd = isset($patch['socialFlow']) ? SocialSubtaskFlow::COMMAND : TaskFollowUp::COMMAND;
+        $changes = [CommandContext::run($cmd,$id,fn () => Records::change($actor, [
+            'resource'=>'tasks','id'=>$id,'action'=>'update','version'=>$row->version,'data'=>$patch,
+        ],$tx))];
+        BusinessRules::afterTransaction($actor,$changes,$tx);
+        return ['id'=>$id];
+    }
+
+    private static function assignmentResult(User $actor, array $result): array
+    {
+        $task = Task::findOrFail($result['id'])->document();
         return $result + ['task'=>RecordAccess::readable($actor,'tasks',$task,'details') ? RecordAccess::document($actor,'tasks',$task) : null];
     }
 
-    private static function patch(User $actor,array $task,string $dept,string $target,string $name,string $note,bool $approval): array
+    private static function patch(User $actor,array $task,string $dept,string $target,string $name,string $note,bool $approval,?array $event = null): array
     {
         $from = ['id'=>(string) $actor->employee_id,'name'=>$actor->name,'department'=>$task['department']];
         $owner = self::owner($actor,$task);
@@ -214,7 +296,7 @@ final class TaskHandoff
         }
         $patch += ['department'=>$dept,'assigneeId'=>$target,'assignee'=>$name,
             'assignmentMode'=>$social ? 'direct' : ($queue ? 'manager' : 'follow_up'),
-            'history'=>[...($task['history'] ?? []),['type'=>$social ? 'social_handoff' : 'task_follow_up',
+            'history'=>[...($task['history'] ?? []),$event ?? ['type'=>$social ? 'social_handoff' : 'task_follow_up',
                 'command'=>'handoff','fromEmployeeId'=>$from['id'],'toEmployeeId'=>$recipient,
                 'text'=>$text.($note !== '' ? "\n".$note : '')]]];
         if ($note !== '') $patch['workChat'] = [...($task['workChat'] ?? []),

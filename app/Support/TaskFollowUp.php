@@ -132,6 +132,11 @@ final class TaskFollowUp
     public static function observe(User $actor, ?array $old, array &$task, bool $takeover): void
     {
         $id = (string) $task['id'];
+        if (CommandContext::permits(TaskQueueTransfer::REOPEN_PACKAGE, $id)) {
+            // The command preserves the completed publication receipt in history before starting a new social flow.
+            unset($task['followUp']);
+            return;
+        }
         if (CommandContext::permits(self::COMMAND, $id)) {
             unset($task['approvalRoute'], $task['approvalIndex'], $task['reviewState'], $task['managerFinalPending']);
             return;
