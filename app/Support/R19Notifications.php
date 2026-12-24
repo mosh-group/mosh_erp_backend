@@ -120,6 +120,11 @@ final class R19Notifications
             && ((!empty($task['socialFlow']['senderId'])
                 && in_array($task['socialFlow']['stage'] ?? '', ['production_assignment', 'distribution'], true))
                 || ($task['followUp']['stage'] ?? '') === 'published');
+        // Taking the task personally keeps the same assignee, but resolves
+        // the opinion request. Its notification must leave the inbox too.
+        if ($previous && $task && TaskHandoff::isOpinion($previous) && !TaskHandoff::isOpinion($task)) {
+            $queueChanged = true;
+        }
         foreach (array_diff($before, $visible && !$queueChanged ? $after : []) as $former) {
             self::removeRoutineNotices($former, $taskId);
         }
@@ -154,7 +159,9 @@ final class R19Notifications
         if (!$activeChange || ($self && !$ownHandoff)) {
             return;
         }
-        $handoff = $assignment ? self::followUpHandoff($task) ?? self::productionHandoff($previous, $task) : null;
+        $opinionReturn = $assignment && !empty($task['returnedForRevision']) && TaskHandoff::isOpinion($previous ?? []);
+        $handoff = $opinionReturn ? ['مهمة معادة للمتابعة · ', 'راجع رأي مدير القسم ثم اختر «استلام التعديل».']
+            : ($assignment ? self::followUpHandoff($task) ?? self::productionHandoff($previous, $task) : null);
         $urgent = $assignment && self::isUrgentTask($task);
         if ($urgent && !$handoff) {
             // Ordinary urgent assignments already have a notice in sourceRows.
@@ -200,6 +207,10 @@ final class R19Notifications
 
     private static function followUpHandoff(array $task): ?array
     {
+        if (TaskHandoff::isOpinion($task)) {
+            $sender = $task['socialFlow']['opinionFrom']['name'] ?? $task['followUp']['opinionFrom']['name'] ?? 'موظف القسم';
+            return ['للاطلاع وإبداء الرأي · ', 'وصلك طلب من '.$sender.'. يمكنك إعادة المهمة للمرسل أو إسنادها أو تحويلها.'];
+        }
         $flow = $task['followUp'] ?? [];
         return match ($flow['stage'] ?? '') {
             'published' => ['تم النشر: ', 'مبلغ التمويل: '.$flow['spentAmount'].' '.$flow['currency'].'. أكّد الإنهاء لإغلاق المهمة.'],
@@ -248,7 +259,7 @@ final class R19Notifications
                 : 'راجع العمل وأرسله لمدير القسم المنفّذ للاعتماد النهائي أو اطلب تعديلاً من المنفّذ.'],
             'production_approval' => ['مهمة بانتظار التسليم النهائي: ', 'وافق موظف التسويق على العمل. اعتمده وسلّمه للتسويق أو أعده للمنفّذ للتعديل.'],
             'key_account' => ($previous['socialFlow']['stage'] ?? '') === 'production_approval'
-                ? ['تم التسليم للتسويق: ', 'اعتمد مدير القسم المنفّذ العمل وسلّمه إليك. أكمل المهمة ثم أرسلها لمدير التسويق لاعتماد النشر.']
+                ? ['تم التسليم للتسويق: ', 'سلّمك مدير القسم المنفّذ العمل. يمكنك إرساله للنشر مباشرة أو طلب رأي مديرك.']
                 : null,
             default => null,
         };
@@ -559,6 +570,8 @@ final class R19Notifications
                     'body' => ($changedLater ? 'تم تحديد المهمة كمستعجلة' : 'وصلتك مهمة مستعجلة').' · '.($d['customer'] ?? ''),
                     'createdAt' => self::iso($urgentAt, $task->created_at)];
             }
+            // Prior revision requests belonged to the worker, not the manager.
+            if (TaskHandoff::isOpinion($d)) continue;
             $hasReturn = false;
             foreach (is_array($d['workChat'] ?? null) ? $d['workChat'] : [] as $index => $message) {
                 if (!is_array($message)) continue;
@@ -566,6 +579,8 @@ final class R19Notifications
                 $text = (string) ($message['text'] ?? '');
                 if (!str_starts_with($messageId, 'MR49/return/') && !(($message['system'] ?? false) && preg_match('/أعيدت المهمة للتعديل|أُعيدت المهمة للتعديل/u', $text))) continue;
                 $hasReturn = true;
+                // Opinion handoffs already carry an assignment notice for this cycle.
+                if (str_starts_with($messageId, 'MR49/return/opinion-')) continue;
                 $id = self::id('task:'.$task->id.':'.$recipient.':return:'.($messageId ?: hash('sha256', json_encode([$index, $message]))));
                 $result[$id] = $base + ['id' => $id, 'taskEvent' => 'revision', 'title' => 'مطلوب تعديل: '.$title,
                     'body' => $text ?: 'راجع ملاحظات المدير ثم أكد استلام دورة التعديل.',
@@ -877,9 +892,10 @@ final class R19Notifications
         return $items;
     }
 
-    private static function project(User $user, array $box): array
+    /** Share the same authorization checks and bulk task lookup for reads and receipts. */
+    private static function visibleItems(User $user, array $items): array
     {
-        $items = array_filter($box['items'] ?? [], 'is_array');
+        $items = array_filter($items, 'is_array');
         $taskIds = array_filter(array_unique(array_column(array_filter($items,
             fn (array $notice) => ($notice['type'] ?? '') === 'task'), 'taskId')), fn ($id) => (string) $id !== '');
         $taskSnapshots = collect();
@@ -891,6 +907,12 @@ final class R19Notifications
         $packageManager = in_array(self::PACKAGE_DISTRIBUTION, array_column($items, 'type'), true)
             && self::canDistributePackages($user);
         $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots, $boards, $packageManager));
+        return [$stored, $taskSnapshots];
+    }
+
+    private static function project(User $user, array $box): array
+    {
+        [$stored, $taskSnapshots] = Setting::readOnlySnapshot(fn () => self::visibleItems($user, $box['items'] ?? []));
         $items = array_values($stored + self::activeCirculars($user));
         $unnamed = [];
         foreach ($items as $index => &$item) {
@@ -938,27 +960,28 @@ final class R19Notifications
         return self::project($user, $box);
     }
 
-    public static function acknowledge(User $user, string $id, array $input): array
+    /** Called under the business lock. New arrivals outside the displayed snapshot stay unread. */
+    private static function saveReceipts(User $user, array $ids, string $tx, bool $single): int
     {
-        Validator::make($input, ['requestId' => 'required|string|min:8|max:128'])->validate();
-        R19Store::commit($user, 'notifications.ack:'.$id, $input, function ($tx) use ($user, $id) {
-            $key = self::key($user);
-            $old = R19Store::get($key) ?? ['items' => [], '_version' => 0];
-            $next = self::merged($user, $old);
-            $notice = $next['items'][$id] ?? self::activeCirculars($user)[$id] ?? null;
-            abort_unless(is_array($notice) && self::visible($user, $notice), 404, 'الإشعار غير متاح لهذا الحساب.');
-            if (!empty($notice['readAt'])) {
-                // Another view may have acknowledged the source after this
-                // inbox was loaded. Persist that receipt before replying.
-                if (R19Store::hash($next['items']) !== R19Store::hash($old['items'])) {
-                    R19Store::put($key, $next, $old['_version']);
-                }
-                return ['id' => $id];
-            }
-            $at = now()->toIso8601String();
+        $key = self::key($user);
+        $old = R19Store::get($key) ?? ['items' => [], '_version' => 0];
+        $next = Setting::readOnlySnapshot(fn () => self::merged($user, $old));
+        $requested = array_fill_keys($ids, true);
+        $selected = array_intersect_key($next['items'], $requested);
+        if (count($selected) < count($requested)) {
+            $selected += array_intersect_key(self::activeCirculars($user), $requested);
+        }
+        [$visible] = Setting::readOnlySnapshot(fn () => self::visibleItems($user, $selected));
+        abort_if($single && !$visible, 404, 'الإشعار غير متاح لهذا الحساب.');
+
+        $at = now()->toIso8601String();
+        $changes = [];
+        $count = 0;
+        foreach ($visible as $id => $notice) {
+            if (!empty($notice['readAt'])) continue;
             $notice['readAt'] = $at;
             $next['items'][$id] = $notice;
-            R19Store::put($key, $next, $old['_version']);
+            $count++;
             if (($notice['type'] ?? '') === 'announcement' && $user->employee_id) {
                 $source = Announcement::findOrFail($notice['sourceId']);
                 $d = $source->document();
@@ -966,13 +989,39 @@ final class R19Notifications
                 $readBy = array_values(array_unique(array_merge(is_array($d['readBy'] ?? null) ? $d['readBy'] : [], [$owner])));
                 $readAt = is_array($d['readAtBy'] ?? null) ? $d['readAtBy'] : [];
                 $readAt[$owner] = $readAt[$owner] ?? $at;
-                $change = Records::change($user, ['resource' => 'announcements', 'action' => 'update', 'id' => $source->id,
+                $changes[] = Records::change($user, ['resource' => 'announcements', 'action' => 'update', 'id' => $source->id,
                     'version' => $source->version, 'data' => ['readBy' => $readBy, 'readAtBy' => $readAt]], $tx);
-                $changes = [$change];
-                BusinessRules::afterTransaction($user, $changes, $tx);
             }
             Audit::record($user, 'dashboard', 'r19-notifications', $id, 'acknowledge', null,
                 ['id' => $id, 'readAt' => $at, 'accountId' => $user->id], $tx);
+        }
+        if ($changes) BusinessRules::afterTransaction($user, $changes, $tx);
+        // Reconcile receipts recorded in another view even if there was nothing left to mark.
+        if ($count || R19Store::hash($next['items']) !== R19Store::hash($old['items'])) {
+            R19Store::put($key, $next, $old['_version']);
+        }
+        return $count;
+    }
+
+    public static function acknowledgeAll(User $user, array $input): array
+    {
+        $data = Validator::make($input, [
+            'requestId' => 'required|string|min:8|max:128',
+            'ids' => 'required|array|list|min:1|max:2000',
+            'ids.*' => ['required', 'string', 'regex:/^N19-[a-f0-9]{64}$/D'],
+        ])->validate();
+        R19Store::commit($user, 'notifications.ack-all', $data, fn ($tx) => [
+            'count' => self::saveReceipts($user, $data['ids'], $tx, single: false),
+        ]);
+        $box = R19Store::get(self::key($user)) ?? ['items' => []];
+        return ['inbox' => self::project($user, $box)];
+    }
+
+    public static function acknowledge(User $user, string $id, array $input): array
+    {
+        Validator::make($input, ['requestId' => 'required|string|min:8|max:128'])->validate();
+        R19Store::commit($user, 'notifications.ack:'.$id, $input, function ($tx) use ($user, $id) {
+            self::saveReceipts($user, [$id], $tx, single: true);
             return ['id' => $id];
         });
         $box = R19Store::get(self::key($user)) ?? ['items' => []];

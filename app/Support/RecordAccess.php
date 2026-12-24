@@ -147,6 +147,7 @@ class RecordAccess
 
     public static function canChangeTaskState(User $user, array $task): bool
     {
+        if (TaskHandoff::isOpinion($task)) return false;
         return $user->allowsWork(self::module('tasks', $task), 'status') || self::usesAssignedExecution($user, $task);
     }
 
@@ -239,6 +240,9 @@ class RecordAccess
             if (TaskHandoff::available($u, $document)) $document['handoffAvailable'] = true;
             unset($document['pendingManagerDistribution'], $document['followUpActions'], $document['followUpDestinations'],
                 $document['adminTransferDestinations'], $document['canApproveForPublishing']);
+            // An opinion is addressed to the manager for a decision, never for
+            // execution, formal approval or ordinary department distribution.
+            if (TaskHandoff::isOpinion($document)) continue;
             if (TaskFollowUp::requiresReview($document)) {
                 $document['followUp']['requiresReview'] = true;
             } elseif (TaskQueueTransfer::canApproveForPublishing($u, $document)) {

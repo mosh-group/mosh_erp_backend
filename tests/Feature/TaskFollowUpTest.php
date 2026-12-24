@@ -174,6 +174,90 @@ final class TaskFollowUpTest extends TestCase
         ]);
     }
 
+    public function test_opinion_is_available_to_each_departments_own_employee_and_the_manager_can_take_the_work(): void
+    {
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        $base = $this->task()->data;
+        // The task store is not a team, and administrative services is a logistics alias.
+        foreach (array_diff(BusinessRules::departments(), ['المهمات', 'الخدمات الإدارية']) as $department) {
+            Setting::findOrFail('department-managers')->update(['value' => [$department => 'lead']]);
+            $worker = Employee::findOrFail('worker');
+            $worker->update(['department' => $department, 'data' => ['department' => $department] + $worker->data]);
+            User::findOrFail('u-worker')->update(['department' => $department, 'data' => [
+                'taskScope' => 'mine', 'moduleOverrides' => [User::departmentApp($department) => [
+                    'view' => true, 'details' => true, 'status' => true,
+                ]],
+            ]]);
+            $this->task()->update(['department' => $department, 'employee_id' => 'worker',
+                'data' => ['department' => $department, 'assigneeId' => 'worker', 'assignee' => 'worker'] + $base]);
+            $team = $this->asUser('worker')->getJson($url.'-options')->assertOk()->json('data.teams.'.$department);
+            $this->assertTrue($team['opinion'] ?? false, $department);
+            $this->assertSame('lead', $team['managerId'], $department);
+            $this->postJson($url, ['department' => $department,
+                'version' => $this->task()->version, 'requestId' => (string) Str::uuid()])->assertOk();
+            $this->assertSame('opinion', $this->task()->data['followUp']['stage'], $department);
+            $this->asUser('lead')->postJson($url, ['department' => $department, 'employeeId' => 'lead',
+                'version' => $this->task()->version, 'requestId' => (string) Str::uuid()])->assertOk();
+            $this->assertSame('lead', $this->task()->employee_id, $department);
+            $this->assertNotSame('opinion', $this->task()->data['followUp']['stage'] ?? '', $department);
+            $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+                ->assertJsonPath('data.employeeState', 'new')->assertJsonMissingPath('data.pendingManagerDistribution');
+        }
+    }
+
+    public function test_opinion_round_trips_preserve_the_original_requester_and_never_start_the_managers_timer(): void
+    {
+        $this->routeToDesign();
+        $this->assignTo('worker');
+        $this->patchTask('worker', ['employeeState' => 'working'])->assertOk();
+        $this->travel(2)->minutes();
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        for ($round = 1; $round <= 2; ++$round) {
+            $options = $this->asUser('worker')->getJson($url.'-options')->assertOk()
+                ->assertJsonPath('data.teams.التصميم.opinion', true)
+                ->assertJsonPath('data.teams.التصميم.managerId', 'lead')
+                ->assertJsonPath('data.teams.المونتاج.managerId', 'editing');
+            $this->assertFalse((bool) $options->json('data.teams.المونتاج.opinion'));
+            $this->assertContains('other', $options->json('data.teams.التصميم.employees.*.id'));
+            $this->assertNotContains('lead', $options->json('data.teams.التصميم.employees.*.id'));
+
+            $request = ['department' => 'التصميم', 'version' => $this->task()->version,
+                'note' => 'ما رأيك؟ '.$round, 'requestId' => (string) Str::uuid()];
+            $this->postJson($url, $request)->assertOk();
+            $this->postJson($url, $request)->assertOk();
+            $pending = $this->task();
+            $this->assertSame($request['version'] + 1, $pending->version);
+            $this->assertSame('lead', $pending->employee_id);
+            $this->assertSame('opinion', $pending->data['followUp']['stage']);
+            $this->assertSame('worker', $pending->data['followUp']['opinionFrom']['id']);
+            $this->assertEmpty($pending->data['workTiming']['activeStartedAt']);
+            $this->assertSame(['worker'], array_column($pending->data['workTiming']['sessions'], 'workerId'));
+            $this->asUser('lead')->getJson('/api/task-views/mine')->assertOk()
+                ->assertJsonPath('data.0.id', self::ID)->assertJsonPath('data.0.handoffAvailable', true)
+                ->assertJsonMissingPath('data.0.pendingManagerDistribution');
+            $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.sender.id', 'worker');
+            foreach (['received', 'working'] as $state) {
+                $this->assertContains($this->patchTask('lead', ['employeeState' => $state])->status(), [403, 409, 422]);
+            }
+            $this->travel(5)->minutes();
+            $this->postJson($url, ['department' => 'التصميم', 'employeeId' => 'worker',
+                'version' => $pending->version, 'note' => 'عدّل القياس '.$round, 'requestId' => (string) Str::uuid()])->assertOk();
+            $returned = $this->task();
+            $this->assertSame('worker', $returned->employee_id);
+            $this->assertSame('new', $returned->data['employeeState']);
+            $this->assertTrue($returned->data['returnedForRevision']);
+            $this->assertSame('requester', $returned->data['followUp']['senderId']);
+            $this->assertArrayNotHasKey('opinionFrom', $returned->data['followUp']);
+            $this->assertContains('عدّل القياس '.$round, array_column($returned->data['workChat'], 'text'));
+            $this->assertSame($pending->data['workTiming']['totalMs'], $returned->data['workTiming']['totalMs']);
+            $this->patchTask('worker', ['employeeState' => 'received'])->assertOk()
+                ->assertJsonPath('data.followUp.requiresReview', true);
+            $this->assertEmpty($this->task()->data['workTiming']['activeStartedAt']);
+        }
+        $this->act('worker', 'request_review')->assertOk();
+        $this->assertSame('requester', $this->task()->employee_id);
+    }
+
     public function test_manager_routing_can_change_the_employee_before_acceptance_in_each_managed_department(): void
     {
         $base = $this->task()->data;
@@ -360,14 +444,12 @@ final class TaskFollowUpTest extends TestCase
     {
         Setting::findOrFail('department-managers')->update(['value'=>['التسويق'=>'editing', 'النشر'=>'photo']]);
         $this->managerRoute('editing', ['department'=>'النشر'])->assertOk();
-        $this->assertSame('requester', $this->task()->employee_id);
-        $this->asUser('editing')->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/approve-publishing', [
-            'version'=>$this->task()->version, 'requestId'=>(string) Str::uuid(),
-        ])->assertOk();
+        $this->assertSame('النشر', $this->task()->department);
+        $this->assertNull($this->task()->employee_id);
         $this->assertSame('requester', $this->task()->data['followUp']['senderId']);
     }
 
-    public function test_manager_routing_to_publishing_requires_the_marketing_approval_before_distribution(): void
+    public function test_manager_routing_to_publishing_queues_directly_and_keeps_the_marketing_contact(): void
     {
         Setting::findOrFail('department-managers')->update(['value' => [
             'التصميم' => 'lead', 'التسويق' => 'editing', 'النشر' => 'photo',
@@ -377,21 +459,14 @@ final class TaskFollowUpTest extends TestCase
             'version' => $this->task()->version, 'requestId' => (string) Str::uuid(),
             'department' => 'التصميم', 'employeeId' => 'worker',
         ])->assertOk();
-        $this->managerOptions('lead')->assertOk()->assertJsonFragment(['name' => 'النشر', 'approval' => true]);
-        $this->managerRoute('lead', ['department' => 'النشر'])->assertOk();
-        $pending = $this->task();
-        $this->assertSame('التسويق', $pending->department);
-        $this->assertSame('submitted', $pending->data['employeeState']);
-        $this->assertSame('publish', $pending->data['marketingApprovalIntent']);
-        $this->managerRoute('editing', ['department' => 'النشر'])->assertConflict();
-        $this->assertSame($pending->getRawOriginal(), $this->task()->getRawOriginal());
-        $this->asUser('editing')->postJson($url.'/approve-publishing', [
-            'version' => $pending->version, 'requestId' => (string) Str::uuid(),
-        ])->assertOk();
+        $this->managerOptions('lead')->assertOk()->assertJsonFragment(['name'=>'النشر', 'manager'=>'photo', 'approval'=>false]);
+        $this->managerRoute('lead', ['department'=>'النشر'])->assertOk();
         $queue = $this->task();
         $this->assertSame('النشر', $queue->department);
         $this->assertNull($queue->employee_id);
-        $this->assertTrue($queue->data['followUp']['publishingApproved']);
+        $this->assertSame('requester', $queue->data['followUp']['senderId']);
+        $this->assertTrue($queue->data['followUp']['publishingDirect']);
+        $this->assertArrayNotHasKey('publishingApproved', $queue->data['followUp']);
     }
 
     public function test_manager_routing_follows_the_effective_manager_even_if_options_were_loaded_before_delegation(): void

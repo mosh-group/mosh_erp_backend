@@ -32,7 +32,8 @@ final class ManagerTaskRouting
             || !empty($task['sharedTeamContainer']) || !empty($task['sharedRootTaskId'])
             || in_array($task['assignmentMode'] ?? '', ['shared', 'shared_team'], true)
             || ($task['sharedNodeType'] ?? '') === 'team'
-            || in_array($task['keyAccountFlow']['status'] ?? '', ['pending','approved'], true)
+            || ($task['keyAccountFlow']['status'] ?? '') === 'pending'
+            || (($task['keyAccountFlow']['status'] ?? '') === 'approved' && empty($task['socialFlow']))
             || PersonalTask::matches($task)) return false;
 
         $flow = $task['socialFlow'] ?? [];
@@ -100,7 +101,7 @@ final class ManagerTaskRouting
     {
         $flow = $task['followUp'] ?? [];
         if (!empty($flow['reviewRequester'])) return $flow['reviewRequester'];
-        if (empty($flow['senderId']) || !empty($flow['publishingApproved'])) return null;
+        if (empty($flow['senderId']) || TaskFollowUp::publishingRoute($flow)) return null;
         $queue = ($flow['stage'] ?? '') === 'routed'
             && ($flow['viaDistribution'] ?? ($task['assignmentMode'] ?? '') === 'manager')
             && ($flow['senderDepartment'] ?? '') !== $task['department'];
@@ -148,7 +149,7 @@ final class ManagerTaskRouting
         if ($flow = $task['socialFlow'] ?? []) {
             if ($task['department'] === self::PUBLISHING) {
                 if (!empty($flow['publishingQueue'])) {
-                    $flow['packageSentBy'] = (string) $actor->id;
+                    $flow[CustomerPackages::includesTask($task) ? 'packageSentBy' : 'directSentBy'] = (string) $actor->id;
                     unset($flow['publishingQueue'], $flow['productionDepartment']);
                 }
                 $flow['stage'] = 'publishing';
@@ -190,7 +191,7 @@ final class ManagerTaskRouting
         $flow = $task['socialFlow'] ?? [];
         $follow = $task['followUp'] ?? [];
         // Published work and protected corrections use the existing return/review commands.
-        if (!empty($follow['publishingApproved']) || !empty($follow['pendingReviews'])
+        if (TaskFollowUp::publishingRoute($follow) || !empty($follow['pendingReviews'])
             || ($follow['stage'] ?? '') === 'changes'
             || ($flow && (empty($flow['keyAccountId']) || $task['department'] === self::PUBLISHING))) return [];
         $managers = DepartmentManagers::workEffective();
@@ -203,12 +204,9 @@ final class ManagerTaskRouting
         if (($only !== null && $only !== self::PUBLISHING) || $task['department'] === self::PUBLISHING
             || !in_array(self::PUBLISHING, $targets, true) || self::reviewer($task)
             || !empty($follow['needsExecution']) || !empty($flow['needsExecution'])) return $result;
-        $package = $flow && CustomerPackages::includesTask($task);
-        if ($package && !SocialSubtaskFlow::publishers()) return $result;
-        if (!$package && !in_array(self::MARKETING, $targets, true)) return $result;
+        if ($flow && !SocialSubtaskFlow::publishers()) return $result;
         if (!$flow && (!empty($task['parentTaskId']) || BusinessRules::legacyAccountingPackage($task))) return $result;
-        $manager = $managers[$package ? self::PUBLISHING : self::MARKETING];
-        $result[self::PUBLISHING] = ['managerId'=>$manager, 'approval'=>!$package];
+        $result[self::PUBLISHING] = ['managerId'=>$managers[self::PUBLISHING], 'approval'=>false];
         return $result;
     }
 }

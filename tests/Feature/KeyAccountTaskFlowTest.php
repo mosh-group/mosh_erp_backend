@@ -161,23 +161,25 @@ final class KeyAccountTaskFlowTest extends TestCase
         return $manager;
     }
 
-    public function test_marketing_client_approval_never_sends_directly_to_a_publisher(): void
+    public function test_marketing_client_approval_keeps_the_owner_until_they_choose_a_destination(): void
     {
         $owner = $this->account('KEY', 'التسويق');
-        $publisher = $this->account('PUBLISHER', 'النشر');
-        $manager = $this->socialManager();
         $task = $this->task('MARKETING', $owner);
         $this->signInAs($owner);
         $this->command($task, 'send', 'marketing-send-client')->assertOk();
         $this->command($task->fresh(), 'approve', 'marketing-approve-client')->assertOk();
-        $this->assertSame($manager->employee_id, $task->fresh()->employee_id);
-        $this->assertSame('approval', $task->fresh()->data['socialFlow']['stage']);
+        $saved = $task->fresh();
+        $this->assertSame($owner->employee_id, $saved->employee_id);
+        $this->assertSame('key_account', $saved->data['socialFlow']['stage']);
+        $this->assertSame('approved', $saved->data['keyAccountFlow']['status']);
+        $this->assertArrayNotHasKey('destination', $saved->data['keyAccountFlow']);
+        $this->assertArrayNotHasKey('publisherId', $saved->data['socialFlow']);
     }
 
-    public function test_social_client_approval_requires_manager_approval_before_publishing(): void
+    public function test_social_client_approval_enables_direct_handoff_to_publishing(): void
     {
         $owner = $this->account('KEY');
-        $manager = $this->socialManager();
+        $this->socialManager();
         $publisher = $this->account('PUBLISHER', 'النشر');
         $startedAt = now()->subMinutes(4)->getTimestampMs();
         $task = $this->task('PUBLISH', $owner, [
@@ -200,17 +202,17 @@ final class KeyAccountTaskFlowTest extends TestCase
 
         $this->command($pending, 'approve', 'key-approve-client')->assertOk();
         $this->command($pending, 'approve', 'key-approve-client')->assertOk();
-        $review = $task->fresh();
-        $this->assertSame($manager->employee_id, $review->employee_id);
-        $this->assertSame('approval', $review->data['socialFlow']['stage']);
-        $this->assertSame('approved', $review->data['keyAccountFlow']['status']);
-        $this->signInAs($manager);
-        $this->postJson('/api/r34/social-subtasks/'.rawurlencode($review->id), [
-            'command' => 'approve', 'employeeId' => $publisher->employee_id,
-            'version' => $review->version, 'requestId' => 'social-manager-approval',
+        $ready = $task->fresh();
+        $this->assertSame($owner->employee_id, $ready->employee_id);
+        $this->assertSame('key_account', $ready->data['socialFlow']['stage']);
+        $this->assertSame('paused', $ready->data['employeeState']);
+        $this->assertSame('approved', $ready->data['keyAccountFlow']['status']);
+        $this->postJson('/api/r34/tasks/'.rawurlencode($ready->id).'/handoff', [
+            'department' => 'النشر', 'employeeId' => $publisher->employee_id,
+            'version' => $ready->version, 'requestId' => 'direct-publishing',
         ])->assertOk();
-        $this->signInAs($owner);
         $published = $task->fresh();
+        $this->assertArrayNotHasKey('approvedBy', $published->data['socialFlow']);
         $this->assertSame($publisher->employee_id, $published->employee_id);
         $this->assertSame('new', $published->data['employeeState']);
         $this->assertSame('Original copy', $published->data['description']);

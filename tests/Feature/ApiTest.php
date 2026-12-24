@@ -37,7 +37,8 @@ class ApiTest extends TestCase
 
         $this->postJson('/api/employees', [
             'id' => 'WELCOME-EMP', 'name' => 'Welcome Employee', 'department' => 'التصميم',
-            'jobTitle' => 'Designer', 'hireDate' => '2026-01-01', 'attendanceMode' => 'daily',
+            'jobTitle' => 'Designer', 'hireDate' => '2026-01-01', 'attendanceMode' => 'fingerprint',
+            'workdayHours' => 8, 'zktecoEnrollmentNumber' => '1001',
         ])->assertCreated();
         $employeeId = $this->postJson('/api/users', [
             'name' => 'Welcome Employee', 'username' => 'welcome_emp', 'password' => 'Synthetic-Password123!',
@@ -94,7 +95,7 @@ class ApiTest extends TestCase
     public function test_employee_relative_is_saved_and_legacy_notes_are_preserved(): void
     {
         $this->setupRoot();
-        $base = ['department'=>'التصميم','jobTitle'=>'Designer','hireDate'=>'2026-01-01','attendanceMode'=>'daily'];
+        $base = ['department'=>'التصميم','jobTitle'=>'Designer','hireDate'=>'2026-01-01','attendanceMode'=>'field','workdayHours'=>8];
         $this->postJson('/api/employees', $base + ['id'=>'RELATIVE','name'=>'Relative Fixture'])->assertCreated();
         $profile = $this->postJson('/api/employees', $base + [
             'id'=>'EMP-LINK','name'=>'Linked Fixture','hasRelatives'=>true,
@@ -267,8 +268,10 @@ class ApiTest extends TestCase
     }
     public function test_employee_cannot_read_sensitive_directory_or_mutate_company_data(): void {
         $this->setupRoot();
-        $this->postJson('/api/employees',['id'=>'E1','name'=>'Alice','department'=>'التصميم','nationalId'=>'PRIVATE','jobTitle'=>'Designer','hireDate'=>'2026-01-01','attendanceMode'=>'daily'])->assertCreated();
-        $this->postJson('/api/employees',['id'=>'E2','name'=>'Bob','department'=>'المبيعات','nationalId'=>'SECRET','salary'=>3000,'jobTitle'=>'Sales','hireDate'=>'2026-01-01','attendanceMode'=>'daily'])->assertCreated();
+        $this->postJson('/api/employees',['id'=>'E1','name'=>'Alice','department'=>'التصميم','nationalId'=>'PRIVATE','jobTitle'=>'Designer','hireDate'=>'2026-01-01',
+            'attendanceMode'=>'fingerprint','workdayHours'=>8,'zktecoEnrollmentNumber'=>'1001'])->assertCreated();
+        $this->postJson('/api/employees',['id'=>'E2','name'=>'Bob','department'=>'المبيعات','nationalId'=>'SECRET','salary'=>3000,'jobTitle'=>'Sales','hireDate'=>'2026-01-01',
+            'attendanceMode'=>'field','workdayHours'=>8])->assertCreated();
         $this->postJson('/api/users',['name'=>'Alice','username'=>'alice','password'=>'Test-password123','roleId'=>'role_employee','employeeId'=>'E1','active'=>true,'mustChange'=>false])->assertCreated();
         $this->postJson('/api/auth/logout')->assertOk();$this->postJson('/api/auth/login',['username'=>'alice','password'=>'Test-password123'])->assertOk();
         $this->getJson('/api/employees/E2')->assertOk()->assertJsonMissingPath('data.nationalId')->assertJsonMissingPath('data.salary');

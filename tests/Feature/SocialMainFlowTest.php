@@ -77,7 +77,7 @@ final class SocialMainFlowTest extends TestCase
         ]);
     }
 
-    public function test_flexible_handoff_sales_approval_from_another_department(): void
+    public function test_flexible_handoff_sales_direct_publishing_from_another_department(): void
     {
         $this->createMain();
         $this->loginAs('MANAGER');
@@ -87,12 +87,13 @@ final class SocialMainFlowTest extends TestCase
             'department'=>$dept,'employeeId'=>$employee,'version'=>$this->task()->version,'requestId'=>(string)Str::uuid()]);
         $send('التصميم','E-DESIGNER')->assertOk();
         $this->loginAs('DESIGNER');
-        $send(self::PUBLISHING,'E-FIRAS')->assertUnprocessable();
-        $send(self::PUBLISHING)->assertOk();
-        $this->assertStage('approval','E-MANAGER');
-        $this->loginAs('MANAGER');
-        $this->command('approve',['employeeId'=>'E-FIRAS'])->assertOk();
+        $send(self::PUBLISHING,'E-UNLISTED')->assertUnprocessable();
+        $send(self::PUBLISHING,'E-FIRAS')->assertOk();
         $this->assertStage('publishing','E-FIRAS',self::PUBLISHING);
+        $this->assertArrayNotHasKey('approvedBy', $this->task()->data['socialFlow']);
+        $this->loginAs('FIRAS');
+        $this->command('publish', ['spentAmount'=>'0', 'currency'=>'USD'])->assertOk();
+        $this->assertStage('published', 'E-KEY');
     }
 
     public function test_flexible_handoff_package_root(): void
@@ -603,7 +604,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assertDatabaseCount('invoices', 0);
     }
 
-    public function test_publishing_problem_goes_back_to_requester_without_spend_and_requires_new_approval(): void
+    public function test_publishing_problem_goes_back_to_requester_without_spend_and_clears_legacy_approval(): void
     {
         $package = $this->postJson('/api/customer-packages', [
             'name' => 'Page', 'customerId' => 'CLIENT', 'targets' => ['post' => 1, 'reel' => 0, 'story' => 0],
@@ -971,7 +972,7 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame('U-MANAGER', $this->task()->data['socialFlow']['approvedBy']);
     }
 
-    public function test_client_confirmation_is_available_to_one_owner_and_never_skips_the_manager(): void
+    public function test_client_confirmation_is_available_to_one_owner_who_can_send_to_publishing(): void
     {
         $this->createMain();
         $this->loginAs('MANAGER');
@@ -980,15 +981,19 @@ final class SocialMainFlowTest extends TestCase
         $client = fn (string $command) => $this->postJson(self::LEGACY.'/'.self::ID, [
             'command' => $command, 'version' => $this->task()->version, 'requestId' => (string) Str::uuid(),
         ]);
+        $publish = fn () => $this->postJson('/api/r34/tasks/'.self::ID.'/handoff', [
+            'department' => self::PUBLISHING, 'employeeId' => 'E-SHARIF', 'version' => $this->task()->version,
+            'requestId' => (string) Str::uuid(),
+        ]);
         $client('send')->assertNotFound();
         $this->command('claim')->assertOk();
         $client('send')->assertOk()->assertJsonPath('data.socialReview', true);
         $this->command('review')->assertForbidden();
-        $client('approve')->assertOk()->assertJsonPath('data.socialReview', true);
-        $this->assertStage('approval', 'E-MANAGER');
+        $publish()->assertForbidden();
+        $client('approve')->assertOk()->assertJsonPath('data.socialReview', false);
+        $this->assertStage('key_account', 'E-KEY');
         $this->assertLegacyPublishingBlocked();
-        $this->loginAs('MANAGER');
-        $this->command('approve', ['employeeId' => 'E-SHARIF'])->assertOk();
+        $publish()->assertOk();
         $this->assertStage('publishing', 'E-SHARIF', self::PUBLISHING);
     }
 

@@ -37,7 +37,14 @@ final class DelegatedTaskLog
         $history = $new['history'] ?? [];
         if ((CommandContext::permits(TaskFollowUp::COMMAND, $id) || CommandContext::permits(SocialSubtaskFlow::COMMAND, $id))
             && count($history) > count($old['history'] ?? []) && (end($history)['command'] ?? '') === 'handoff') {
-            $action = $changeDept ? 'تحويل المهمة' : 'إعادة توزيع المهمة';
+            $action = match (true) {
+                $changeDept => 'تحويل المهمة',
+                ($stage === 'opinion' || $was === 'opinion') && $assigned === (string) $actor->employee_id
+                    => 'إسناد المهمة لنفسي بعد الاطلاع',
+                ($stage === 'opinion' || $was === 'opinion') && !empty($new['returnedForRevision'])
+                    => 'إعادة المهمة بعد إبداء الرأي',
+                default => 'إعادة توزيع المهمة',
+            };
         } elseif (CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, $id)) {
             $action = 'اعتماد المهمة للنشر';
             $approval = true;

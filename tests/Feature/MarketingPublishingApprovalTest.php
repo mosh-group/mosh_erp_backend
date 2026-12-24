@@ -94,6 +94,117 @@ final class MarketingPublishingApprovalTest extends TestCase
         ]);
     }
 
+    public function test_opinion_and_publisher_reassignment_preserve_approval_and_marketing_recipient(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        $send = fn ($id = '') => $this->postJson($url, ['department'=>'النشر', 'employeeId'=>$id,
+            'version'=>$task->fresh()->version, 'requestId'=>(string) Str::uuid()]);
+        $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.teams.النشر.opinion', true);
+        $send('colleague')->assertOk();
+        $this->signIn('colleague');
+        $send()->assertOk();
+        $this->signIn('publisher');
+        $this->assertSame('opinion', $task->fresh()->data['followUp']['stage']);
+        $send('colleague')->assertOk();
+        $this->signIn('colleague');
+        $this->assertTrue($task->fresh()->data['followUp']['publishingApproved']);
+        $this->followUp(['command'=>'publish', 'spentAmount'=>'10.00', 'currency'=>'USD',
+            'version'=>$task->fresh()->version])->assertOk();
+        $this->assertSame('author', $task->fresh()->employee_id);
+    }
+
+    public function test_author_can_publish_after_feedback_even_when_the_manager_is_no_longer_available(): void
+    {
+        $task = $this->task(['employeeState'=>'received']);
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        $send = fn ($department, $employeeId = '', $note = '') => $this->postJson($url, [
+            'department'=>$department, 'employeeId'=>$employeeId, 'note'=>$note,
+            'version'=>$task->fresh()->version, 'requestId'=>(string) Str::uuid(),
+        ]);
+        $this->signIn('author');
+        $send('التسويق', '', 'هل النص مناسب؟')->assertOk();
+        $this->assertSame('opinion', $task->fresh()->data['followUp']['stage']);
+        $this->signIn('lead');
+        $send('التسويق', 'author', 'اختصر العنوان')->assertOk();
+        $this->assertTrue($task->fresh()->data['returnedForRevision']);
+        Setting::findOrFail('department-managers')->update(['value'=>['النشر'=>'publisher']]);
+        User::findOrFail('u-lead')->update(['active'=>false]);
+        $this->signIn('author');
+        $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+            '_version'=>$task->fresh()->version, 'employeeState'=>'received',
+        ])->assertOk();
+        $send('النشر', 'operator')->assertOk();
+        $saved = $task->fresh();
+        $this->assertSame('operator', $saved->employee_id);
+        $this->assertSame('author', $saved->data['followUp']['senderId']);
+        $this->assertTrue($saved->data['followUp']['publishingDirect']);
+        $this->assertContains('اختصر العنوان', array_column($saved->data['workChat'], 'text'));
+        $this->assertArrayNotHasKey('publishingApproved', $saved->data['followUp']);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_direct_publication_without_marketing_approval_preserves_confirmation_and_pricing(bool $queue): void
+    {
+        Setting::updateOrCreate(['id'=>Hierarchy::KEY], ['value'=>['executiveId'=>'peer', 'enabled'=>true], 'version'=>1]);
+        $task = $this->task(['employeeState'=>'received', 'reviewManager'=>'']);
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        $this->signIn('author');
+        if (!$queue) {
+            $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+                '_version'=>1, 'employeeState'=>'working',
+            ])->assertOk();
+            $this->travel(2)->minutes();
+        }
+        $options = $this->getJson($url.'-options')->assertOk()
+            ->assertJsonPath('data.teams.التسويق.opinion',true)
+            ->assertJsonPath('data.teams.النشر.managerId','publisher')
+            ->assertJsonMissingPath('data.teams.النشر.approval');
+        $this->assertContains('operator', $options->json('data.teams.النشر.employees.*.id'));
+        $send = fn ($id) => ['department'=>'النشر', 'employeeId'=>$id,
+            'version'=>$task->fresh()->version, 'requestId'=>(string) Str::uuid()];
+        $this->postJson($url, $send('editor'))->assertUnprocessable();
+        $request = $send($queue ? '' : 'operator');
+        $this->postJson($url, $request)->assertOk();
+        $this->postJson($url, $request)->assertOk();
+        $this->assertSame($request['version'] + 1, $task->fresh()->version);
+        if (!$queue) $this->assertSame(0, $task->fresh()->data['workTiming']['activeStartedAt']);
+        $this->assertSame('النشر', $task->fresh()->department);
+        if ($queue) {
+            $this->assertNull($task->fresh()->employee_id);
+            $this->signIn('publisher');
+            $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+                '_version'=>2, 'assignmentMode'=>'manager_assigned', 'assigneeId'=>'operator',
+            ])->assertOk();
+        }
+        $row = $task->fresh();
+        $this->assertSame('operator', $row->employee_id);
+        $this->assertSame('author', $row->data['followUp']['senderId']);
+        $this->assertTrue($row->data['followUp']['publishingDirect']);
+        $this->assertArrayNotHasKey('publishingApproved', $row->data['followUp']);
+        $this->assertArrayNotHasKey('marketingApprovalIntent', $row->data);
+        $this->assertNotContains('marketing_publishing_approval', array_column($row->data['history'], 'type'));
+        $this->signIn('operator');
+        $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUpActions', ['publish', 'publish_return']);
+        $this->followUp(['version'=>$row->version, 'note'=>'قياس غير صحيح'])->assertOk();
+        $this->assertSame('author', $task->fresh()->employee_id);
+        $this->assertArrayNotHasKey('publishingDirect', $task->fresh()->data['followUp']);
+        $this->signIn('author');
+        $this->postJson($url, $send('colleague'))->assertOk();
+        $this->signIn('colleague');
+        $this->followUp(['command'=>'publish', 'version'=>$task->fresh()->version, 'spentAmount'=>'25.50',
+            'currency'=>'USD'])->assertOk()->assertJsonPath('data.stage','published');
+        $this->assertSame('author', $task->fresh()->employee_id);
+        $this->signIn('author');
+        $this->followUp(['command'=>'confirm_published', 'version'=>$task->fresh()->version])->assertOk();
+        $saved = $task->fresh()->data;
+        $this->assertSame('pending', $saved['pricingStatus']);
+        $this->assertSame('25.50', $saved['followUp']['spentAmount']);
+        $this->assertEqualsCanonicalizing(['author','colleague'], array_column($saved['workTiming']['approvedExecutions'], 'employeeId'));
+    }
+
     public function test_workdesk_recommendation_is_visible_in_the_queue_and_only_lasts_one_review_cycle(): void
     {
         $task = $this->task(['employeeState' => 'received']);

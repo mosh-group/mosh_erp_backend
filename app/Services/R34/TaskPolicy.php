@@ -1,7 +1,7 @@
 <?php
 namespace App\Services\R34;
 use App\Models\User;
-use App\Support\{CustomerPackages, KeyAccountTaskFlow, PersonalTask, SocialSubtaskFlow};
+use App\Support\{CustomerPackages, KeyAccountTaskFlow, PersonalTask, SocialSubtaskFlow, TaskFollowUp, TaskHandoff};
 /** Guards run on ALL generic task writes, including root and bulk transactions. */
 final class TaskPolicy
 {
@@ -20,6 +20,13 @@ final class TaskPolicy
             }
         }
         $cancellationCommand = CommandContext::permits('cancel-task',$id) || CommandContext::permits('restore-task',$id);
+        if (!$cancellationCommand && $old && TaskHandoff::isOpinion($old)
+            && !CommandContext::permits(TaskFollowUp::COMMAND, $id) && !CommandContext::permits(SocialSubtaskFlow::COMMAND, $id)) {
+            foreach (['department','assigneeId','assignee','assignmentMode','status','employeeState','returnedForRevision',
+                'parentTaskId','sharedDistributionRoot','sharedTeamContainer','managerFinalPending','marketingApprovalIntent'] as $field) {
+                abort_if(($new[$field] ?? null) !== ($old[$field] ?? null), 409, 'اختر المستلم من إجراء إبداء الرأي أولاً.');
+            }
+        }
         if (!$cancellationCommand) {
             abort_if(($new['cancellation']??null)!==($old['cancellation']??null),403,'مصادقة إلغاء المهمة لا تُعدّل من الحفظ العام.');
             abort_if(Cancellation::cancelled($new) && !Cancellation::cancelled($old ?? []),403,'استخدم إجراء إلغاء المهمة المخصص.');

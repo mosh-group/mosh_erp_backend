@@ -24,4 +24,9 @@ final class R19NotificationController extends Controller
     {
         return $this->ok(R19Notifications::acknowledge($request->user(), $id, $request->all()));
     }
+
+    public function acknowledgeAll(Request $request)
+    {
+        return $this->ok(R19Notifications::acknowledgeAll($request->user(), $request->all()));
+    }
 }

@@ -245,13 +245,86 @@ final class DelegatedTaskRoutingTest extends TestCase
         $this->assertEmpty($record->data['workTiming']['activeStartedAt']);
     }
 
+    public function test_opinion_follows_the_current_delegate_and_rejects_expired_authority(): void
+    {
+        $task = $this->task('OPINION', 'worker', ['employeeState'=>'received']);
+        $url = '/api/r34/tasks/OPINION/handoff';
+        $this->start();
+        $this->loginAs('worker');
+        $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.teams.التصميم.managerId', 'temp')
+            ->assertJsonPath('data.teams.التصميم.opinion', true);
+        $this->postJson($url, ['department'=>self::DESIGN, 'version'=>1, 'requestId'=>(string) Str::uuid()])->assertOk();
+        $this->assertSame('temp', $task->fresh()->employee_id);
+        $this->loginAs('temp');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.followUp.stage', 'opinion')
+            ->assertJsonPath('data.0.assigneeId', 'temp')->assertJsonPath('data.0.handoffAvailable', true);
+        $this->getJson('/api/r19/notifications')->assertOk()
+            ->assertJsonFragment(['title'=>'للاطلاع وإبداء الرأي · OPINION']);
+        $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.sender.id', 'worker');
+        $this->travel(2)->hours();
+        $this->loginAs('temp');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
+        $reply = ['department'=>self::DESIGN, 'employeeId'=>'worker', 'version'=>2];
+        $this->assertContains($this->postJson($url, $reply + ['requestId'=>(string) Str::uuid()])->status(), [403, 404]);
+        $this->assertSame(2, $task->fresh()->version);
+        $this->loginAs('lead');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.assigneeId', 'lead')
+            ->assertJsonPath('data.0.followUp.opinionFrom.id', 'worker');
+        $this->postJson($url, $reply + ['requestId'=>(string) Str::uuid()])->assertOk();
+        $this->assertSame('worker', $task->fresh()->employee_id);
+        $this->assertTrue($task->fresh()->data['returnedForRevision']);
+        $this->loginAs('worker');
+        $items = $this->getJson('/api/r19/notifications')->assertOk()->json('data.items');
+        $this->assertSame(['OPINION'], array_column($items, 'taskId'));
+        $this->assertContains('مهمة معادة للمتابعة · OPINION', array_column($items, 'title'));
+    }
+
+    public function test_opinion_can_be_forwarded_to_another_department_with_the_same_manager(): void
+    {
+        $row = $this->task('TWO', 'worker', ['employeeState'=>'received']);
+        $url = '/api/r34/tasks/TWO/handoff';
+        $this->loginAs('worker');
+        $this->postJson($url, ['department'=>self::DESIGN, 'version'=>$row->version,
+            'requestId'=>(string) Str::uuid()])->assertOk();
+        $this->loginAs('lead');
+        $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.teams.التصوير.managerId', 'lead')
+            ->assertJsonMissingPath('data.teams.التصميم.managerId');
+        $this->postJson($url, ['department'=>'التصوير', 'version'=>$row->fresh()->version,
+            'requestId'=>(string) Str::uuid()])->assertOk();
+        $this->assertSame('التصوير', $row->fresh()->department);
+        $this->assertSame('manager', $row->fresh()->data['assignmentMode']);
+        $this->assertNull($row->fresh()->employee_id);
+    }
+
+    public function test_opinion_is_not_a_publishing_approval_or_a_distribution_request(): void
+    {
+        $task = $this->task('AD', 'sender', ['department'=>self::MARKETING, 'employeeState'=>'received']);
+        $this->loginAs('sender');
+        $url = '/api/r34/tasks/AD/handoff';
+        $send = fn ($department, $employeeId = '') => $this->postJson($url, compact('department','employeeId') + [
+            'version'=>$task->fresh()->version, 'requestId'=>(string) Str::uuid(),
+        ]);
+        $send(self::MARKETING)->assertOk();
+        $this->loginAs('head');
+        $this->getJson('/api/tasks/AD')->assertOk()->assertJsonPath('data.followUp.stage', 'opinion')
+            ->assertJsonMissingPath('data.pendingManagerDistribution')->assertJsonMissingPath('data.canApproveForPublishing');
+        $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.teams.النشر.managerId', 'publisher')->assertJsonMissingPath('data.teams.النشر.approval');
+        $send('النشر', 'publisher')->assertUnprocessable();
+        $send('النشر')->assertOk();
+        $this->assertSame('النشر', $task->fresh()->department);
+        $this->assertNull($task->fresh()->employee_id);
+        $this->assertTrue($task->fresh()->data['followUp']['publishingDirect']);
+        $this->assertSame('sender', $task->fresh()->data['followUp']['senderId']);
+        $this->assertArrayNotHasKey('marketingApprovalIntent', $task->fresh()->data);
+    }
+
     public function test_flexible_handoff_ordinary(): void
     {
         $this->task('MOVE','sender',['department'=>self::MARKETING]);
         $this->loginAs('sender');
         $send = fn ($dept,$employee='') => $this->postJson('/api/r34/tasks/MOVE/handoff', [
             'department'=>$dept,'employeeId'=>$employee,'note'=>'ملاحظة','version'=>Task::find('MOVE')->version,'requestId'=>(string)Str::uuid()]);
-        $this->getJson('/api/r34/tasks/MOVE/handoff-options')->assertOk()->assertJsonPath('data.teams.النشر.approval',true);
+        $this->getJson('/api/r34/tasks/MOVE/handoff-options')->assertOk()->assertJsonPath('data.teams.النشر.managerId','publisher')->assertJsonMissingPath('data.teams.النشر.approval');
         $send(self::DESIGN,'colleague')->assertUnprocessable();
         $send(self::DESIGN,'worker')->assertOk();
         $this->assertSame('worker', Task::find('MOVE')->employee_id);
@@ -267,12 +340,12 @@ final class DelegatedTaskRoutingTest extends TestCase
         $send('النشر','publisher')->assertUnprocessable();
         $send('النشر')->assertOk();
         $row = Task::find('MOVE');
-        $this->assertSame(self::MARKETING,$row->department);
-        $this->assertSame('submitted',$row->data['employeeState']);
-        $this->assertSame('publish',$row->data['marketingApprovalIntent']);
-        $this->loginAs('head');
-        $this->postJson('/api/r34/tasks/MOVE/approve-publishing',['version'=>$row->version,'requestId'=>(string)Str::uuid()])->assertOk();
-        $this->assertSame('النشر',Task::find('MOVE')->department);
+        $this->assertSame('النشر',$row->department);
+        $this->assertSame('new',$row->data['employeeState']);
+        $this->assertNull($row->employee_id);
+        $this->assertSame('sender',$row->data['followUp']['senderId']);
+        $this->assertTrue($row->data['followUp']['publishingDirect']);
+        $this->assertArrayNotHasKey('publishingApproved',$row->data['followUp']);
     }
 
     public function test_marketing_delivery_decisions_and_delegation_expiry(): void

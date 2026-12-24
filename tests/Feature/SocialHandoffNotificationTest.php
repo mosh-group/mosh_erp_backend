@@ -46,7 +46,7 @@ final class SocialHandoffNotificationTest extends TestCase
             ['production', $worker, 'ملاحظات التعديل', 'تعديل الألوان'],
             ['requester_review', $requester, 'للاعتماد النهائي'],
             ['production_approval', $manager, 'سلّمه للتسويق'],
-            ['key_account', $requester, 'لمدير التسويق'],
+            ['key_account', $requester, 'للنشر مباشرة أو طلب رأي مديرك'],
         ];
         foreach ([false, true] as $urgent) {
             $id = $urgent ? 'social-urgent' : 'social-normal';
