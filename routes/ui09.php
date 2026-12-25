@@ -2,6 +2,7 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\CommunicationController as C;
 Route::prefix('communication')->group(function(){
+ Route::post('typing',[C::class,'typing']);
  Route::get('directory',[C::class,'directory']);Route::get('counts',[C::class,'counts']);Route::get('messages',[C::class,'index']);Route::post('messages',[C::class,'send']);
  Route::post('chat-groups',[C::class,'createGroup']);
  Route::post('read',[C::class,'read']);Route::get('messages/{id}',[C::class,'show']);Route::patch('messages/{id}',[C::class,'state']);
