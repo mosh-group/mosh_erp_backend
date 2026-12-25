@@ -9,6 +9,8 @@ use Illuminate\Support\Str;
 
 class CommunicationController extends Controller
 {
+ use HandlesStaffChat;
+
  private static function guard(User $u): void {abort_unless($u->active&&!$u->must_change,403);}
  public static function canRead(User $u,string $id): bool {
   return $u->active&&!$u->must_change&&(DB::table('communication_participants')->where(['message_id'=>$id,'user_id'=>$u->id])->exists()||$u->globalPermission('communicationOversight'));
@@ -39,6 +41,7 @@ class CommunicationController extends Controller
  public function counts(Request $r) {
   self::guard($r->user());$q=$this->query($r->user())->whereNull('p.read_at')->where('p.is_sender',false)->where('p.box','!=','trash');
   $user=$r->user();
+  if(!$r->boolean('background'))$this->markOnline($user);
   // Keep normal polling lightweight. Hidden Marketing sections need the actual assignment to check access.
   $checkAssignment=SocialSubtaskFlow::canReceiveSocialTasks($user)
    && (!$user->allows('marketing','view') || !$user->allows('marketing','details'));
@@ -74,11 +77,7 @@ class CommunicationController extends Controller
   $over=$r->boolean('oversight');$q=$this->query($u,$over)->where('m.kind',$v['kind']);
   $groupId=$v['groupId']??null;
   abort_if($groupId&&($v['kind']!=='chat'||$over||!empty($v['peer'])),422);
-  if($v['kind']==='chat'&&!$over){
-   if($groupId){$this->group($u,$groupId);$q->where('m.thread_key',$groupId);}
-   elseif($peer=$v['peer']??''){$ids=[(string)$u->id,$peer];sort($ids);$q->where('m.thread_key',hash('sha256',implode('|',$ids)));}
-   else $q->whereIn('m.id',DB::table('communication_messages as c')->join('communication_participants as cp','cp.message_id','=','c.id')->where('cp.user_id',$u->id)->where('c.kind','chat')->groupBy('c.thread_key')->selectRaw('MAX(c.id)'));
-  }
+  if($v['kind']==='chat'&&!$over)return $this->chatPage($r,$u,$v,$q);
   if($v['kind']==='mail'&&!$over){
    $folder=$v['folder']??'inbox';
    if($folder==='starred')$q->where('p.starred',true)->where('p.box','!=','trash');
@@ -96,7 +95,8 @@ class CommunicationController extends Controller
   $own=DB::table('communication_participants')->where(['message_id'=>$id,'user_id'=>$u->id])->exists();
   $m=$this->query($u,!$own)->where('m.id',$id)->first();abort_unless($m,404);
   if(!$own)Audit::record($u,'security','communication',$id,'oversight-read');
-  return $this->ok($this->document($m)+['readOnly'=>!$own]);
+  $document=$own&&$m->kind==='chat'?$this->chatDocuments($u,[$m])[0]:$this->document($m);
+  return $this->ok($document+['readOnly'=>!$own]);
  }
  private function attachments(User $u,array $keys): array {
   $out=[];
@@ -155,7 +155,7 @@ class CommunicationController extends Controller
    Audit::record($actor,'communication','communication',$id,'create-group',null,['memberCount'=>$recipients->count()+1],$tx);
    return ['id'=>$id];
   });
-  return $this->ok($this->document($this->group($actor,$result['id'])),201);
+  return $this->ok($this->chatDocuments($actor,[$this->group($actor,$result['id'])])[0],201);
  }
 
  public function send(Request $r)
@@ -184,7 +184,7 @@ class CommunicationController extends Controller
     abort_if($v['kind']==='chat'&&count($v['recipientIds'])!==1,422,'اختر موظفاً واحداً للدردشة.');
     $recipients=$this->recipients($u,$v['recipientIds']);
     if($v['kind']==='chat'){
-     $ids=[(string)$u->id,(string)$recipients->first()->id];sort($ids);$thread=hash('sha256',implode('|',$ids));
+     $thread=$this->directKey($u,(string)$recipients->first()->id);
     }
    }
    if($parent=$v['replyTo']??''){
@@ -201,7 +201,8 @@ class CommunicationController extends Controller
    Audit::record($u,'communication','communication',$id,'send',null,['kind'=>$v['kind'],'recipientCount'=>$recipients->count()],$tx);
    return ['id'=>$id];
   });
-  return $this->ok($this->document($this->query($u)->where('m.id',$result['id'])->first()),201);
+  $message=$this->query($u)->where('m.id',$result['id'])->first();
+  return $this->ok($message->kind==='chat'?$this->chatDocuments($u,[$message])[0]:$this->document($message),201);
  }
  public function read(Request $r) {
   self::guard($r->user());$v=$r->validate(['ids'=>'required|array|max:100','ids.*'=>'string|max:40']);
@@ -212,7 +213,10 @@ class CommunicationController extends Controller
  public function state(Request $r,string $id) {
   $u=$r->user();self::guard($u);$v=$r->validate(['folderId'=>'sometimes|nullable|string|max:40','box'=>'sometimes|in:inbox,sent,archive,trash','starred'=>'sometimes|boolean','unread'=>'sometimes|boolean']);
   $p=DB::table('communication_participants')->where(['message_id'=>$id,'user_id'=>$u->id])->first();abort_unless($p,404);
-  abort_unless(DB::table('communication_messages')->where(['id'=>$id,'kind'=>'mail'])->exists(),422);
+  $message=DB::table('communication_messages')->where('id',$id)->first();
+  abort_unless($message,404);
+  if($message->kind==='chat')return $this->chatState($r,$u,$message,$p);
+  abort_unless($message->kind==='mail',422);
   $data=[];if(array_key_exists('folderId',$v)){$folder=$v['folderId']?:null;if($folder)$this->folder($u,$folder);$data['folder_id']=$folder;$data['box']=$p->is_sender?'sent':'inbox';}
   if(isset($v['box'])){$data['box']=in_array($v['box'],['inbox','sent'])?($p->is_sender?'sent':'inbox'):$v['box'];$data['folder_id']=null;}
   if(isset($v['starred']))$data['starred']=$v['starred'];if(isset($v['unread']))$data['read_at']=$v['unread']?null:now();
