@@ -41,6 +41,7 @@ Route::prefix('r34')->group(function(){
     Route::post('tasks/{task}/admin-transfer', [TaskFollowUpController::class, 'adminTransfer'])->where('task', '.+');
     Route::get('tasks/{task}/package-reopen-options', [TaskFollowUpController::class, 'packageReopenOptions'])->where('task', '.+');
     Route::post('tasks/{task}/package-reopen', [TaskFollowUpController::class, 'packageReopen'])->where('task', '.+');
+    Route::post('tasks/{task}/package-revision', [TaskFollowUpController::class, 'packageRevision'])->where('task', '.+');
     Route::post('tasks/{task}/approve-publishing', [TaskFollowUpController::class, 'approvePublishing'])->where('task', '.+');
     Route::get('social-subtasks/options', [SocialSubtaskController::class, 'options']);
     Route::get('social-subtasks/{task}', [SocialSubtaskController::class, 'show'])->where('task', '.+');
