@@ -63,6 +63,20 @@ final class TaskFollowUpController extends Controller
         return $this->ok(TaskHandoff::reopenPackage($request->user(), $task, $input));
     }
 
+    public function packageRevision(Request $request, string $task)
+    {
+        $input = $request->validate([
+            'department' => 'missing',
+            'employeeId' => 'missing',
+            'marketingEmployeeId' => 'missing',
+            'assigneeId' => 'missing',
+            'reason' => ['required','string','max:1000','regex:/[^\s\p{C}]/u'],
+            'version' => 'required|integer|min:1',
+            'requestId' => 'required|string|min:8|max:128',
+        ]);
+        return $this->ok(TaskHandoff::requestPackageRevision($request->user(), $task, $input));
+    }
+
     public function adminTransfer(Request $request, string $task)
     {
         $input = $request->validate([

@@ -165,8 +165,7 @@ final class TaskHandoff
         foreach (self::teams($actor, $task, true, true) as $dept => $team) {
             if ($team['employees']) $teams[$dept] = $team['employees'];
         }
-        $owner = $task['socialFlow']['keyAccountId'] ?? $task['followUp']['marketingOwner']
-            ?? $task['keyAccountFlow']['ownerEmployeeId'] ?? '';
+        $owner = CustomerPackages::marketingOwner($task);
         $marketing = $teams[self::MARKETING] ?? [];
         abort_unless($marketing, 409, 'لا يوجد موظف تسويق متاح لمتابعة التعديل حالياً.');
         return ['id'=>(string) $row->id, 'version'=>$row->version, 'teams'=>$teams,
@@ -192,24 +191,48 @@ final class TaskHandoff
             $owner = $department === self::MARKETING ? $employee : ($choices['marketingEmployeeId'] ?: $contact);
             abort_unless(in_array($owner, array_column($choices['teams'][self::MARKETING], 'id'), true),
                 422, 'اختر موظف التسويق المسؤول عن متابعة التعديل.');
-            $task = $row->document();
-            $reason = trim($input['reason']);
-            // Start a fresh assignment on this same package slot, without copying an old approval or charging publication again.
-            $source = array_replace($task, ['socialFlow'=>['keyAccountId'=>$owner]]);
-            $event = [
-                'type'=>'package_task_reopened', 'actorId'=>(string) $actor->id, 'reason'=>$reason,
-                'fromDepartment'=>$task['department'], 'toDepartment'=>$department, 'toEmployeeId'=>$employee,
-                'marketingEmployeeId'=>$owner,
-                'previousCompletion'=>array_intersect_key($task, array_flip(['completedBy','completedAt','followUpFromDepartment'])),
-                'previousPublication'=>array_intersect_key($task['socialFlow'] ?? $task['followUp'] ?? [],
-                    array_flip(['publishedBy','publisherId','publisherName','publishedAt','spentAmount','currency'])),
-                'text'=>'أعاد فتح المهمة للتعديل وأسندها إلى '.$recipient['name'].' — '.$department."\n".$reason,
-            ];
-            $patch = self::patch($actor, $source, $department, $employee, $recipient['name'], $reason, $event);
-            $patch['status'] = 'in_progress';
-            return CommandContext::run($command, $id, fn () => self::saveAssignment($actor, $row, $patch, $tx));
+            return self::saveReopenedPackage($actor, $row, $department, $employee, $recipient['name'], $owner, $input['reason'], $tx);
         });
         return self::assignmentResult($actor, $result);
+    }
+
+    /** The marketing manager receives the same task and can then distribute it. */
+    public static function requestPackageRevision(User $actor, string $id, array $input): array
+    {
+        $result = R19Store::commit($actor, 'package-revision:'.$id, $input, function (string $tx) use ($actor, $id, $input) {
+            abort_unless(CustomerPackages::canManageRevisions($actor), 403, 'طلب التعديل من الباقة متاح لمدير التسويق فقط.');
+            $row = Task::whereKey($id)->lockForUpdate()->firstOrFail();
+            $task = $row->document();
+            abort_if($row->parent_id || (int) $input['version'] !== $row->version, 409, 'تغيّرت المهمة. حدّث القائمة قبل طلب التعديل.');
+            abort_unless(CustomerPackages::publishedForRevision($task), 409, 'اختر مهمة باقة منشورة ومنتهية.');
+            CustomerPackages::requireReopenable($task);
+            $employee = (string) $actor->employee_id;
+            return self::saveReopenedPackage($actor, $row, self::MARKETING, $employee,
+                $actor->employee->data['name'] ?? $actor->name, $employee, $input['reason'], $tx);
+        });
+        return self::assignmentResult($actor, $result);
+    }
+
+    private static function saveReopenedPackage(User $actor, Task $row, string $department, string $employee,
+        string $name, string $owner, string $reason, string $tx): array
+    {
+        $task = $row->document();
+        $reason = trim($reason);
+        // Start a fresh assignment on this same package slot, without copying an old approval or charging publication again.
+        $source = array_replace($task, ['socialFlow'=>['keyAccountId'=>$owner]]);
+        $event = [
+            'type'=>'package_task_reopened', 'actorId'=>(string) $actor->id, 'reason'=>$reason,
+            'fromDepartment'=>$task['department'], 'toDepartment'=>$department, 'toEmployeeId'=>$employee,
+            'marketingEmployeeId'=>$owner, 'previousMarketingEmployeeId'=>CustomerPackages::marketingOwner($task),
+            'previousCompletion'=>array_intersect_key($task, array_flip(['completedBy','completedAt','followUpFromDepartment'])),
+            'previousPublication'=>array_intersect_key($task['socialFlow'] ?? $task['followUp'] ?? [],
+                array_flip(['publishedBy','publisherId','publisherName','publishedAt','spentAmount','currency'])),
+            'text'=>'أعاد فتح المهمة للتعديل وأسندها إلى '.$name.' — '.$department."\n".$reason,
+        ];
+        $patch = self::patch($actor, $source, $department, $employee, $name, $reason, $event);
+        $patch['status'] = 'in_progress';
+        return CommandContext::run(TaskQueueTransfer::REOPEN_PACKAGE, (string) $row->id,
+            fn () => self::saveAssignment($actor, $row, $patch, $tx));
     }
 
     public static function routeAsManager(User $actor, string $id, array $input): array

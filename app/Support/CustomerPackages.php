@@ -13,6 +13,7 @@ use Illuminate\Support\Str;
 final class CustomerPackages
 {
     use CustomerPackageBilling;
+    use CustomerPackageRevisions;
 
     private const PREFIX = '_mosh_private_customer_package_';
     private const TYPES = ['post', 'reel', 'story'];
@@ -135,6 +136,7 @@ final class CustomerPackages
         return Setting::readOnlySnapshot(function () use ($actor, $id, $archived) {
             $package = self::find($id, $archived);
             $detail = self::project([$package], $actor, true)[0];
+            if (!$archived) self::addRevisionActions($actor, $detail);
             if (!$archived && Cancellation::isGeneralManager($actor)) {
                 $detail['archivePreview'] = self::preview($package, self::taskTree($id));
             }
@@ -297,11 +299,10 @@ final class CustomerPackages
             ->where('value->customerId', $customerId)->exists(), 409, 'العميل مرتبط بباقة ولا يمكن حذفه.');
     }
 
-    /** Recheck the agreement and its live invoices under the business lock before reassignment. */
-    public static function requireReopenable(array $task): void
+    private static function reopenableRoot(array $task): bool
     {
         $id = $task['customerPackageId'] ?? '';
-        abort_unless(is_string($id) && Str::isUlid($id) && in_array($task['packageItemType'] ?? '', self::TYPES, true)
+        return is_string($id) && Str::isUlid($id) && in_array($task['packageItemType'] ?? '', self::TYPES, true)
             && ($task['department'] ?? '') === 'المهمات' && ($task['employeeState'] ?? '') === 'finished'
             && in_array($task['status'] ?? '', ['completed', 'in_progress'], true)
             && empty($task['assigneeId']) && empty($task['assignee']) && empty($task['parentTaskId'])
@@ -314,12 +315,20 @@ final class CustomerPackages
             && !in_array($task['assignmentMode'] ?? '', ['shared','shared_team'], true)
             && (empty($task['socialFlow']) || ($task['socialFlow']['stage'] ?? '') === 'completed')
             && (empty($task['followUp']) || ($task['followUp']['stage'] ?? '') === 'completed')
-            && empty($task['followUp']['pendingReviews']) && ($task['keyAccountFlow']['status'] ?? '') !== 'pending',
-            409, 'إعادة الفتح متاحة لمهمة باقة رئيسية منتهية في قسم المهمات فقط.');
+            && empty($task['followUp']['pendingReviews']) && ($task['keyAccountFlow']['status'] ?? '') !== 'pending';
+    }
+
+    /** Recheck the agreement and its live invoices under the business lock before reassignment. */
+    public static function requireReopenable(array $task): void
+    {
+        abort_unless(self::reopenableRoot($task), 409, 'إعادة الفتح متاحة لمهمة باقة رئيسية منتهية في قسم المهمات فقط.');
+        $id = $task['customerPackageId'];
         $package = R19Store::get(self::PREFIX.$id);
         abort_unless($package && ($package['id'] ?? '') === $id && !isset($package['archive'])
             && ($package['customerId'] ?? null) === ($task['customerId'] ?? ''),
             409, 'تحقّق من ارتباط المهمة بباقة نشطة للعميل نفسه.');
+        ['counts' => $counts] = self::progress([$id]);
+        abort_if(self::complete($package['targets'], $counts[$id]), 409, 'اكتملت الباقة ولا يمكن إعادة فتح مهامها.');
         abort_if(!empty($task['finance21InvoiceId']) || !empty($task['finance21ExternalInvoice']) || self::invoices([$id]),
             409, 'ترتبط الباقة بفاتورة أو مسودة. راجع المحاسبة قبل إعادة فتح المهمة.');
         // Legacy drafts can reference only a task or one of its children, without a package ID.
@@ -438,6 +447,39 @@ final class CustomerPackages
             ->where(fn (Builder $q) => $q->whereNull('data->deletedAt')->orWhere('data->deletedAt', ''));
     }
 
+    private static function complete(array $targets, array $counts): bool
+    {
+        foreach (self::TYPES as $type) {
+            if ($counts[$type]['done'] < $targets[$type]) return false;
+        }
+        return true;
+    }
+
+    /** Use the same live approvals (including child work) for display and reopening. */
+    private static function progress(array $ids, bool $details = false): array
+    {
+        $counts = array_fill_keys($ids, array_fill_keys(self::TYPES, ['created' => 0, 'done' => 0]));
+        // Keep chat histories, attachments and billing data out of both projections.
+        $fields = ['customerPackageId', 'packageItemType', 'employeeState', 'returnedForRevision', 'sharedDistributionRoot'];
+        if ($details) array_push($fields, 'title', 'department', 'assignee', 'assigneeId', 'taskNo', 'number');
+        $columns = ['id', 'status', 'data->socialFlow->stage as socialStage',
+            ...array_map(fn ($field) => "data->$field as $field", $fields)];
+        $query = self::linkedTasks($ids);
+        if ($details) $query->orderBy('created_at')->orderBy('id');
+        $rows = $query->get($columns);
+        $approved = $blocked = [];
+        foreach ($rows as $row) {
+            if (self::done($row->getAttributes())) $approved[$row->id] = filter_var($row->sharedDistributionRoot, FILTER_VALIDATE_BOOLEAN);
+            if (in_array($row->status, ['invoiced', 'archived_invoiced', 'archived_no_invoice'], true)) $blocked[$row->customerPackageId] = true;
+        }
+        $approved = array_diff_key($approved, self::incompleteRoots($approved));
+        foreach ($rows as $row) {
+            $counts[$row->customerPackageId][$row->packageItemType]['created']++;
+            if (isset($approved[$row->id])) $counts[$row->customerPackageId][$row->packageItemType]['done']++;
+        }
+        return compact('counts', 'rows', 'approved', 'blocked');
+    }
+
     /** Compute progress from current task state, never from mutable counters or handoff history. */
     private static function project(array $packages, User $viewer, bool $details = false): array
     {
@@ -463,30 +505,14 @@ final class CustomerPackages
         // Archived packages use the frozen counts and the read-only cancellation archive.
         if (isset($packages[0]['archive'])) return array_values($items);
 
-        // Keep chat histories, attachments and billing data out of both projections.
-        $fields = ['customerPackageId', 'packageItemType', 'employeeState', 'returnedForRevision', 'sharedDistributionRoot'];
-        if ($details) array_push($fields, 'title', 'department', 'assignee', 'assigneeId', 'taskNo', 'number');
-        $columns = ['id', 'status', 'data->socialFlow->stage as socialStage',
-            ...array_map(fn ($field) => "data->$field as $field", $fields)];
-        $query = self::linkedTasks(array_keys($items));
-        if ($details) $query->orderBy('created_at')->orderBy('id');
-        $rows = $query->get($columns);
-        $approved = $blocked = [];
-        foreach ($rows as $row) {
-            if (self::done($row->getAttributes())) $approved[$row->id] = filter_var($row->sharedDistributionRoot, FILTER_VALIDATE_BOOLEAN);
-            if (in_array($row->status, ['invoiced', 'archived_invoiced', 'archived_no_invoice'], true)) $blocked[$row->customerPackageId] = true;
-        }
-        $approved = array_diff_key($approved, self::incompleteRoots($approved));
-        foreach ($rows as $row) {
+        ['counts' => $counts, 'rows' => $rows, 'approved' => $approved, 'blocked' => $blocked] =
+            self::progress(array_keys($items), $details);
+        foreach ($counts as $id => $values) $items[$id]['counts'] = $values;
+        if ($details) foreach ($rows as $row) {
             $id = $row->customerPackageId;
             $type = $row->packageItemType;
-            // A departmental approval can leave the task in progress, awaiting the next handoff.
             $task = $row->getAttributes();
             $done = isset($approved[$row->id]);
-            $items[$id]['counts'][$type]['created']++;
-            if ($done) $items[$id]['counts'][$type]['done']++;
-            if (!$details) continue;
-
             $task['department'] = $row->department;
             $canOpen = RecordAccess::readable($viewer, 'tasks', $task, 'details');
             $items[$id]['tasks'][] = [
