@@ -2,7 +2,7 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\User;
+use App\Models\{Setting, User};
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{Cache, DB};
@@ -17,6 +17,110 @@ trait HandlesStaffChat
         $ids = [(string) $actor->id, $peer];
         sort($ids);
         return hash('sha256', implode('|', $ids));
+    }
+
+    private static function chatPreferencePrefix(User $actor): string
+    {
+        return 'staff:chat:'.hash('sha256', (string) $actor->id).':';
+    }
+
+    /** Keep the thread key in the indexed setting ID so joins use the same
+     * text collation as messages, independent of MySQL's JSON collation. */
+    private static function chatPreferences(User $actor): Builder
+    {
+        $prefix = self::chatPreferencePrefix($actor);
+        // A group ULID starts with 0–7 and a direct thread with a hexadecimal digit.
+        return DB::table('settings')->whereBetween('id', [$prefix.'0', $prefix.'g'])
+            ->select(['value->pinned_at as pinned_at', 'value->archived_at as archived_at',
+                'value->manual_unread as manual_unread', 'value->cleared_through as cleared_through'])
+            ->selectRaw('substr(id, ?) AS thread_key', [strlen($prefix) + 1]);
+    }
+
+    /**
+     * Derive the thread from a visible chat message, never a caller-supplied
+     * thread key. Serialize preference changes on the account row so that two
+     * different conversations cannot simultaneously claim the fifth pin.
+     */
+    public function updateChatThread(Request $request, string $id)
+    {
+        $actor = $request->user();
+        self::guard($actor);
+        $action = $request->validate([
+            'action' => 'required|string|in:pin,unpin,archive,unarchive,unread,read,clearUnread,delete',
+        ])['action'];
+
+        DB::transaction(function () use ($actor, $id, $action) {
+            $user = User::whereKey($actor->id)->lockForUpdate()->firstOrFail();
+            self::guard($user);
+            $message = self::participantMessages($user)->where('m.kind', 'chat')->where('m.id', $id)
+                ->first(['m.id', 'm.thread_key']) ?? abort(404);
+            $key = self::chatPreferencePrefix($user).$message->thread_key;
+            $row = Setting::whereKey($key)->lockForUpdate()->first() ?? new Setting(['id' => $key]);
+            $state = $row->value ?? [];
+
+            if ($action === 'pin') {
+                if (isset($state['pinned_at'])) return;
+                abort_if(self::chatPreferences($user)->whereNotNull('value->pinned_at')->count() >= 5, 422,
+                    'يمكنك تثبيت ٥ محادثات فقط. ألغِ تثبيت إحداها أولاً.');
+            }
+
+            if ($action === 'delete' || $action === 'read') {
+                $messages = DB::table('communication_messages')->where('kind', 'chat')
+                    ->where('thread_key', $message->thread_key)->select('id');
+                // A message arriving after the menu opened must survive, still unread.
+                $messages->where('id', '<=', $message->id);
+                $participants = DB::table('communication_participants')->where('user_id', $user->id)
+                    ->where('box', '!=', 'trash')->whereIn('message_id', $messages);
+                if ($action === 'delete') {
+                    $participants->update(['box' => 'trash', 'starred' => false]);
+                } else {
+                    $participants->where('is_sender', false)->whereNull('read_at')->update(['read_at' => now()]);
+                }
+            }
+
+            $changes = match ($action) {
+                'pin' => ['pinned_at' => now()->format('Y-m-d H:i:s.u'), 'archived_at' => null],
+                'unpin' => ['pinned_at' => null],
+                'archive' => ['archived_at' => now()->toDateTimeString(), 'pinned_at' => null],
+                'unarchive' => ['archived_at' => null],
+                'unread' => ['manual_unread' => 1],
+                'read', 'clearUnread' => ['manual_unread' => null],
+                'delete' => ['cleared_through' => $message->id, 'pinned_at' => null,
+                    'archived_at' => null, 'manual_unread' => null],
+            };
+            // Absent keys become SQL NULL on both MySQL and SQLite.
+            $value = array_filter(array_replace($state, $changes), fn ($v) => $v !== null);
+            if ($value === $state) return;
+            if (!$value) {
+                $row->delete();
+                return;
+            }
+            $row->value = $value;
+            $row->version = (int) $row->version + 1;
+            $row->save();
+        }, 3);
+
+        return $this->ok(['saved' => true]);
+    }
+
+    private function chatSummary(User $actor): Builder
+    {
+        return self::participantMessages($actor)->where('m.kind', 'chat')
+            ->groupBy('m.thread_key')
+            ->selectRaw('m.thread_key, MAX(m.id) AS latest_id,
+                SUM(CASE WHEN p.read_at IS NULL AND p.is_sender = ? THEN 1 ELSE 0 END) AS unread_count', [false]);
+    }
+
+    private function threadFlags(?object $state, ?object $summary): array
+    {
+        return [
+            'pinned' => isset($state->pinned_at),
+            'archived' => isset($state->archived_at),
+            'manualUnread' => (bool) ($state->manual_unread ?? false),
+            'clearedThrough' => $state->cleared_through ?? null,
+            'latestMessageId' => $summary->latest_id ?? null,
+            'unreadCount' => (int) ($summary->unread_count ?? 0),
+        ];
     }
 
     private function markOnline(User $actor): void
@@ -70,7 +174,7 @@ trait HandlesStaffChat
             'before' => 'sometimes|ulid|prohibits:after,around',
             'after' => 'sometimes|ulid|prohibits:around',
             'around' => 'sometimes|ulid',
-            'filter' => 'nullable|in:all,groups,unread,starred',
+            'filter' => 'nullable|in:all,groups,unread,starred,archived',
         ]);
         $this->markOnline($actor);
         $thread = null;
@@ -87,26 +191,31 @@ trait HandlesStaffChat
         }
         abort_if($cursor && (!$thread || ($input['page'] ?? 1) > 1 || ($term !== '' && isset($input['around']))), 422);
 
-        $unread = DB::table('communication_messages as u')
-            ->join('communication_participants as up', 'up.message_id', '=', 'u.id')
-            ->where('up.user_id', $actor->id)->where('u.kind', 'chat')
-            ->whereNull('up.read_at')->where('up.is_sender', false)
-            ->groupBy('u.thread_key')->selectRaw('u.thread_key, count(*) as n');
         if ($thread) {
             $query->where('m.thread_key', $thread);
         } else {
-            $query->leftJoinSub($unread, 'unread', 'unread.thread_key', '=', 'm.thread_key')
-                ->addSelect('unread.n as unreadCount');
+            $summary = $this->chatSummary($actor);
+            $preferences = self::chatPreferences($actor);
+            $archive = DB::query()->fromSub($preferences, 'pref')->whereNotNull('pref.archived_at')
+                ->joinSub($summary, 'summary', 'summary.thread_key', '=', 'pref.thread_key')
+                ->selectRaw('COUNT(*) AS total,
+                    SUM(CASE WHEN summary.unread_count > 0 OR pref.manual_unread = ? THEN 1 ELSE 0 END) AS unread', [true])
+                ->first();
+            $query->joinSub($summary, 'summary', 'summary.thread_key', '=', 'm.thread_key')
+                ->leftJoinSub($preferences, 'pref', 'pref.thread_key', '=', 'm.thread_key')
+                ->addSelect('summary.latest_id', 'summary.unread_count', 'pref.pinned_at',
+                    'pref.archived_at', 'pref.manual_unread', 'pref.cleared_through');
             if ($filter === 'starred') {
                 $query->where('p.starred', true);
             } else {
-                $latest = DB::table('communication_messages as c')
-                    ->join('communication_participants as cp', 'cp.message_id', '=', 'c.id')
-                    ->where('cp.user_id', $actor->id)->where('c.kind', 'chat')
-                    ->groupBy('c.thread_key')->selectRaw('max(c.id)');
-                $query->whereIn('m.id', $latest);
+                $query->whereColumn('m.id', 'summary.latest_id')
+                    ->orderByRaw('CASE WHEN pref.pinned_at IS NULL THEN 1 ELSE 0 END')
+                    ->orderByDesc('pref.pinned_at');
+                if ($filter === 'archived') $query->whereNotNull('pref.archived_at');
+                else $query->whereNull('pref.archived_at');
                 if ($filter === 'groups') $query->whereRaw('length(m.thread_key) = 26');
-                if ($filter === 'unread') $query->whereNotNull('unread.n');
+                if ($filter === 'unread') $query->where(fn (Builder $q) => $q
+                    ->where('summary.unread_count', '>', 0)->orWhere('pref.manual_unread', true));
             }
         }
         if ($term !== '') {
@@ -127,7 +236,12 @@ trait HandlesStaffChat
 
         $page = $this->chatWindow($query, $input);
         $page['items'] = $this->chatDocuments($actor, $page['items']);
-        if ($thread) $page['thread'] = $this->threadDetails($actor, $thread, $group, $peer);
+        if ($thread) {
+            $page['thread'] = $this->threadDetails($actor, $thread, $group, $peer);
+        } else {
+            $page['archivedCount'] = (int) $archive->total;
+            $page['archivedUnreadCount'] = (int) $archive->unread;
+        }
         return $this->ok($page)->header('Cache-Control', 'private, no-store');
     }
 
@@ -194,9 +308,13 @@ trait HandlesStaffChat
                     'body' => Str::limit($quote->body, 240),
                     'attachments' => json_decode($quote->attachments, true),
                 ];
+            } else {
+                $doc['reply_to'] = null;
             }
-            if (property_exists($row, 'unreadCount')) {
-                $doc['unreadCount'] = (int) $row->unreadCount;
+            if (property_exists($row, 'unread_count')) {
+                $doc += $this->threadFlags($row, $row);
+                unset($doc['latest_id'], $doc['unread_count'], $doc['pinned_at'],
+                    $doc['archived_at'], $doc['manual_unread'], $doc['cleared_through']);
                 if (!isset($doc['groupId'])) {
                     $peer = $row->sender_id === $actor->id ? ($doc['recipients'][0]['id'] ?? null) : $row->sender_id;
                     $doc['peer'] = $peer;
@@ -236,7 +354,9 @@ trait HandlesStaffChat
                 $typing[] = $member['name'];
             }
         }
-        return [
+        $state = (object) Setting::valueOf(self::chatPreferencePrefix($actor).$thread);
+        $summary = $this->chatSummary($actor)->where('m.thread_key', $thread)->first();
+        return $this->threadFlags($state, $summary) + [
             'title' => $group?->subject ?? collect($members)->firstWhere('id', $peer)['name'] ?? '',
             'adminId' => $group?->sender_id, 'members' => $members,
             'online' => !$group && !empty($active['staff-online:'.$peer]),
@@ -246,8 +366,10 @@ trait HandlesStaffChat
 
     private function chatState(Request $request, User $actor, object $message, object $participant)
     {
+        abort_if($participant->box === 'trash', 404);
         $input = $request->validate(['starred' => 'required|boolean']);
-        DB::table('communication_participants')->where('id', $participant->id)->update(['starred' => $input['starred']]);
+        DB::table('communication_participants')->where('id', $participant->id)->where('box', '!=', 'trash')
+            ->update(['starred' => $input['starred']]);
         return $this->ok(['saved' => true]);
     }
 }
