@@ -12,18 +12,23 @@ class CommunicationController extends Controller
  use HandlesStaffChat;
 
  private static function guard(User $u): void {abort_unless($u->active&&!$u->must_change,403);}
+ // A chat participant in trash remains a member, but their removed messages
+ // are not a source of history, search results, replies or attachment grants.
+ private static function participantMessages(User $u) {
+  return DB::table('communication_messages as m')->join('communication_participants as p','p.message_id','=','m.id')
+   ->where('p.user_id',$u->id)->where(fn($q)=>$q->where('m.kind','!=','chat')->orWhere('p.box','!=','trash'));
+ }
  public static function canRead(User $u,string $id): bool {
-  return $u->active&&!$u->must_change&&(DB::table('communication_participants')->where(['message_id'=>$id,'user_id'=>$u->id])->exists()||$u->globalPermission('communicationOversight'));
+  return $u->active&&!$u->must_change&&(self::participantMessages($u)->where('m.id',$id)->exists()||$u->globalPermission('communicationOversight'));
  }
  public static function fileAllowed(User $u,string $id): bool {
   if(!self::canRead($u,$id))return false;
-  if(!DB::table('communication_participants')->where(['message_id'=>$id,'user_id'=>$u->id])->exists())Audit::record($u,'security','communication',$id,'oversight-attachment');
+  if(!self::participantMessages($u)->where('m.id',$id)->exists())Audit::record($u,'security','communication',$id,'oversight-attachment');
   return true;
  }
  private function query(User $u,bool $oversight=false) {
-  $q=DB::table('communication_messages as m');
-  if($oversight){abort_unless($u->globalPermission('communicationOversight'),403);return $q->select('m.*');}
-  return $q->join('communication_participants as p','p.message_id','=','m.id')->where('p.user_id',$u->id)
+  if($oversight){abort_unless($u->globalPermission('communicationOversight'),403);return DB::table('communication_messages as m')->select('m.*');}
+  return self::participantMessages($u)
    ->select('m.*','p.box','p.folder_id','p.starred','p.read_at','p.is_sender');
  }
  private function document(object $m,?array $readBy=null): array {
@@ -68,7 +73,12 @@ class CommunicationController extends Controller
     'at' => \Illuminate\Support\Carbon::parse($latest->created_at, config('app.timezone'))->utc()->format('Y-m-d\TH:i:s.u\Z'),
    ] : null;
   }
-  return $this->ok(['assignedTasks'=>$tasks,'chat'=>(clone $q)->where('m.kind','chat')->count(),'mail'=>(clone $q)->where('m.kind','mail')->count(),
+  // A manual reminder counts once only if there is no unread incoming message.
+  // Never manufacture a latestIncoming event or change a read receipt for it.
+  $chats=(clone $q)->where('m.kind','chat');
+  $reminders=DB::query()->fromSub(self::chatPreferences($user),'pref')->where('manual_unread',1)
+   ->whereNotIn('thread_key',(clone $chats)->select('m.thread_key'))->count();
+  return $this->ok(['assignedTasks'=>$tasks,'chat'=>$chats->count()+$reminders,'mail'=>(clone $q)->where('m.kind','mail')->count(),
    'notificationVersion'=>\App\Support\R19Notifications::version($user), 'latestIncoming'=>$latestIncoming])
    ->header('Cache-Control', 'private, no-store');
  }
@@ -105,7 +115,7 @@ class CommunicationController extends Controller
    $allowed=(string)$f->owner_id===(string)$u->id;
    if(!$allowed)foreach(FileLink::where('file_id',$f->id)->where('resource','communication')->get() as $link) {
     // Forwarding requires participation, never the oversight permission alone.
-    if(DB::table('communication_participants')->where(['message_id'=>$link->record_id,'user_id'=>$u->id])->exists())$allowed=true;
+    if(self::participantMessages($u)->where('m.id',$link->record_id)->exists())$allowed=true;
    }
    abort_unless($allowed,403,'المرفق ليس متاحاً للإرسال.');$out[]=$f;
   }
@@ -113,7 +123,11 @@ class CommunicationController extends Controller
  }
  private function group(User $actor,string $id): object
  {
-  return $this->query($actor)->where('m.kind','chat')->whereColumn('m.id','m.thread_key')->where('m.id',$id)->first()??abort(404);
+  // Membership is recorded on the opening message, even after clearing the
+  // conversation. Only use the header fields here; never return its body.
+  return DB::table('communication_messages as m')->join('communication_participants as p','p.message_id','=','m.id')
+   ->where('p.user_id',$actor->id)->where('m.kind','chat')->whereColumn('m.id','m.thread_key')->where('m.id',$id)
+   ->first(['m.id','m.sender_id','m.subject'])??abort(404);
  }
 
  private function recipients(User $actor,array $ids): Collection
@@ -155,7 +169,8 @@ class CommunicationController extends Controller
    Audit::record($actor,'communication','communication',$id,'create-group',null,['memberCount'=>$recipients->count()+1],$tx);
    return ['id'=>$id];
   });
-  return $this->ok($this->chatDocuments($actor,[$this->group($actor,$result['id'])])[0],201);
+  $opening=$this->query($actor)->where('m.id',$result['id'])->first()??abort(404);
+  return $this->ok($this->chatDocuments($actor,[$opening])[0],201);
  }
 
  public function send(Request $r)
@@ -188,9 +203,8 @@ class CommunicationController extends Controller
     }
    }
    if($parent=$v['replyTo']??''){
-    abort_unless(DB::table('communication_participants')->where(['message_id'=>$parent,'user_id'=>$u->id])->exists(),404);
-    $old=DB::table('communication_messages')->where('id',$parent)->first();
-    abort_unless($old&&$old->kind===$v['kind'],422);
+    $old=self::participantMessages($u)->where('m.id',$parent)->first(['m.kind','m.thread_key'])??abort(404);
+    abort_unless($old->kind===$v['kind'],422);
     if($v['kind']==='chat')abort_unless($old->thread_key===$thread,422);else $thread=$old->thread_key;
    }
    $this->storeMessage($u,[
@@ -201,12 +215,14 @@ class CommunicationController extends Controller
    Audit::record($u,'communication','communication',$id,'send',null,['kind'=>$v['kind'],'recipientCount'=>$recipients->count()],$tx);
    return ['id'=>$id];
   });
-  $message=$this->query($u)->where('m.id',$result['id'])->first();
+  $message=$this->query($u)->where('m.id',$result['id'])->first()??abort(404);
   return $this->ok($message->kind==='chat'?$this->chatDocuments($u,[$message])[0]:$this->document($message),201);
  }
  public function read(Request $r) {
   self::guard($r->user());$v=$r->validate(['ids'=>'required|array|max:100','ids.*'=>'string|max:40']);
-  DB::table('communication_participants')->where('user_id',$r->user()->id)->whereIn('message_id',$v['ids'])->whereNull('read_at')->update(['read_at'=>now()]);
+  DB::table('communication_participants')->where('user_id',$r->user()->id)->whereIn('message_id',$v['ids'])->whereNull('read_at')
+   ->where(fn($q)=>$q->where('box','!=','trash')->orWhereIn('message_id',DB::table('communication_messages')->where('kind','mail')->select('id')))
+   ->update(['read_at'=>now()]);
   return $this->ok(['saved'=>true]);
  }
  private function folder(User $u,string $id) {return DB::table('communication_folders')->where(['id'=>$id,'user_id'=>$u->id])->first()??abort(404);}
