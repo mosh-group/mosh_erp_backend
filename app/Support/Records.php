@@ -22,7 +22,7 @@ class Records
     }
     public static function model(string $resource): string { return 'App\\Models\\'.self::spec($resource)['model']; }
     public static function find(string $resource,string $id): DataRecord { $class=self::model($resource); return $class::findOrFail($id); }
-    public static function change(User $actor,array $op,string $tx): array {
+    public static function change(User $actor,array $op,string $tx,?WorkBreak $break=null): array {
         $resource=$op['resource']; $action=$op['action'];
         if (str_starts_with($resource,'settings/')) return self::setting($actor,substr($resource,9),$op,$tx);
         $spec=self::spec($resource); $class=self::model($resource);
@@ -119,11 +119,21 @@ class Records
             if (array_key_exists('assigneeId', $input) && blank($input['assigneeId']) && !array_key_exists('assignee', $input)) $new['assignee'] = '';
         }
         self::identity($resource,$new,$old);
+        if ($resource === 'work-presence') {
+            // Slot reservations are derived by WorkBreak and never writable as record fields.
+            if ($break?->pausing) {
+                $new['breakSlots'] = $break->slots;
+            } elseif (($old['mode'] ?? '') === 'break' && $new['mode'] !== 'break') {
+                abort_if(!empty($old['breakSlots']) && !$break && $new['mode'] !== 'off',
+                    409, 'اضغط «إنهاء الاستراحة» من لوحة العمل أولاً.');
+                unset($new['breakSlots']);
+            }
+        }
         if ($resource === 'support-requests' && ($new['type'] ?? '') === 'logistics') {
             StockRules::normalizeLogistics($actor, $old, $new);
         }
         RecordAccess::write($actor,$resource,$action==='create'?'create':'edit',$old,$new);
-        BusinessRules::validate($actor,$resource,$old,$new);
+        BusinessRules::validate($actor,$resource,$old,$new,$break?->at);
         // The note belongs to one closing event only. Avoid copying it into
         // the live presence row, later transitions or bootstrap responses.
         $auditOnly = [];
@@ -134,13 +144,14 @@ class Records
         }
         if ($resource === 'work-presence' && isset($new['directWorkDetails'])) {
             $auditOnly['directWorkDetails'] = $new['directWorkDetails'];
+            $auditOnly['directWorkDepartment'] = DirectWork::department($actor->load('employee'));
             unset($new['directWorkDetails']);
         }
         if ($resource === 'tasks') TaskExecutionRoster::observe($actor, $old, $new);
         if ($resource === 'tasks' && $proposal !== null) TaskPricing::propose($actor, $new, $proposal);
         $now=now()->toIso8601String();
         $new['createdAt']=$old['createdAt']??$now; $new['createdBy']=$old['createdBy']??$actor->name;
-        $new['updatedAt']=$resource==='work-presence'?now()->getTimestampMs():$now; $new['updatedBy']=$actor->name;
+        $new['updatedAt']=$resource==='work-presence'?($break?->at ?? now()->getTimestampMs()):$now; $new['updatedBy']=$actor->name;
         if (isset($new['history']) && is_array($new['history'])) {
             $history=$old['history']??[];
             foreach (array_slice($new['history'],count($history)) as $entry) { if (!is_array($entry)) continue; $entry['by']=$actor->name; $entry['time']=$now; $history[]=$entry; }

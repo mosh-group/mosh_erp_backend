@@ -87,6 +87,7 @@ Route::prefix('api')->group(function () {
         Route::get('work-delegations/task-actions', [\App\Http\Controllers\WorkDelegationController::class, 'taskActions']);
         Route::get('direct-work-settings', [\App\Http\Controllers\DirectWorkSettingsController::class, 'index']);
         Route::post('direct-work-settings', [\App\Http\Controllers\DirectWorkSettingsController::class, 'change']);
+        Route::get('direct-work-archive', \App\Http\Controllers\DirectWorkArchiveController::class);
         Route::prefix('direct-work-reviews')->controller(DirectWorkReviewController::class)->group(function () {
             Route::get('/', 'index');
             Route::get('customers', 'customers')->middleware('throttle:60,1,direct-work-clients');

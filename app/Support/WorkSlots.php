@@ -30,6 +30,11 @@ final class WorkSlots
      * starts exclusive, including direct-work switches which require a note. */
     public static function checkStart(string $worker, ?string $taskId, bool $parallel): void
     {
+        if (!\App\Services\R34\CommandContext::permits(WorkBreak::RESUME, $worker)) {
+            $holding = WorkPresence::where('employee_id', $worker)->where('data->mode', 'break')
+                ->whereJsonLength('data->breakSlots', '>', 0)->exists();
+            BusinessRules::need(!$holding, 'اضغط «إنهاء الاستراحة» قبل بدء مهمة أخرى.');
+        }
         $direct = WorkPresence::where('employee_id', $worker)->where('data->directWork', true)->exists();
         BusinessRules::need(!$direct || ($taskId !== null && $parallel), 'أنهِ المهمة الجانبية وسجّل تفاصيلها أولاً.');
         $other = array_diff(self::tasks($worker), [$taskId]);

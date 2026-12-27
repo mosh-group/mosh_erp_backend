@@ -66,6 +66,7 @@ final class WorkdayReport
                 $employee->data['attendanceRecords'] ?? [], $tasks, $presence, $audit,
                 WorkdayHistory::since($eid)
             );
+            $report['breakSupported'] = true;
             if ($report['live']) {
                 $now = \Illuminate\Support\Carbon::createFromTimestampMs($asOf, $zone)->toImmutable();
                 $report['attendanceToday'] = R19HrPresence::selfService($employee, $now);
@@ -167,6 +168,17 @@ final class WorkdayReport
                 }
             }
         }
+        // Ending the day while on break supplies a note for the last work
+        // interval. Attach it there without manufacturing a new direct session.
+        $finishedOnBreak = [];
+        foreach ($audit as $event) {
+            $details = $event['after']['directWorkDetails'] ?? null;
+            if (!$details || !is_array($event['before'] ?? null)) continue;
+            $before = $event['before'];
+            if ((string) ($before['employeeId'] ?? '') === (string) $employee['id'] && DirectWork::held($before)) {
+                $finishedOnBreak[$before['id']][$before['breakAt']] = $details;
+            }
+        }
         $orders = [];
         foreach ($audit as $event) {
             if (!is_array($event)) continue;
@@ -183,14 +195,22 @@ final class WorkdayReport
             $closed = ['id' => 'presence:'.($event['id'] ?? '').':closed', 'kind' => $kind,
                 'startAt' => $before[$field] ?? null,
                 'endAt' => TaskExecutionClock::epoch($after['updatedAt'] ?? null) ?? ($event['at'] ?? null)];
+            if (DirectWork::held($before) && $next === 'direct') {
+                $closed['endAt'] = $after['directWorkAt'];
+            }
             if ($kind === 'direct') {
                 $closed['id'] = self::directId($before);
                 if (isset($before['directWorkTitle'])) {
                     $closed['directWorkTitle'] = $before['directWorkTitle'];
                     $closed['slot'] = 'back';
                 }
-                $closed += array_intersect_key($after['directWorkDetails'] ?? [],
-                    array_flip(['description','assignedBy','billable']));
+                $details = $after['directWorkDetails'] ?? [];
+                if (DirectWork::held($after)) {
+                    $closed['endAt'] = $after['breakAt'];
+                    $details = $finishedOnBreak[$after['id']][$after['breakAt']] ?? [];
+                }
+                $closed += array_intersect_key($details, array_flip(['description','assignedBy','billable']));
+                if (isset($before['directWorkTitle'])) $closed += ['description'=>$before['directWorkTitle']];
             }
             $add($closed);
         }
