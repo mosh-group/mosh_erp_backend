@@ -650,6 +650,44 @@ final class SocialMainFlowTest extends TestCase
             ->assertJsonPath('data.spentAmount', '100.00')->assertJsonPath('data.remainingAmount', '50.00');
     }
 
+    public function test_package_publishing_spends_only_its_own_reserve_and_card_corrections_leave_the_package_intact(): void
+    {
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'Campaign', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'budget' => '150', 'currency' => 'USD', 'requestId' => 'reserved-package',
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'reel']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $cards = '/api/publishing-payment-cards';
+        $id = $this->postJson($cards, ['bank' => 'Test Bank', 'last4' => '0123', 'currency' => 'USD',
+            'openingCents' => 0, 'requestId' => 'package-card'])->assertCreated()->json('data.id');
+        $url = $cards.'/'.$id;
+        $this->postJson($url.'/entries', ['kind' => 'deposit', 'version' => 1, 'requestId' => 'client-transfer',
+            'customerId' => 'CLIENT', 'amountCents' => 12000, 'allocationCents' => 12000])->assertOk();
+        $report = ['paymentCardId' => $id, 'paymentFeeBps' => 520, 'spentAmount' => '100', 'paymentCardVersion' => 2];
+        $this->command('publish', $report)->assertConflict();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.packageBudget.spentAmount', '0.00');
+        $this->command('publish', ['paymentConfirmReserved' => true] + $report)->assertOk();
+        $version = $this->task()->version;
+        $entry = $this->getJson($url)->assertOk()->assertJsonPath('data.balanceCents', 1480)
+            ->assertJsonPath('data.reservedCents', 2000)->assertJsonPath('data.availableCents', -520)
+            ->assertJsonPath('data.entries.0.customerId', 'CLIENT')->assertJsonPath('data.entries.0.shortfallCents', 520)
+            ->assertJsonPath('data.entries.0.allocationDeltaCents', -10000)->json('data.entries.0.id');
+        $this->postJson($url.'/corrections', ['action' => 'refund', 'entryId' => $entry, 'version' => 3,
+            'requestId' => 'refund-funding', 'reason' => 'رجع المبلغ للبطاقة'])->assertOk()
+            ->assertJsonPath('data.balanceCents', 12000)->assertJsonPath('data.reservedCents', 12000);
+        $this->assertSame($version, $this->task()->version);
+        $this->loginAs('MANAGER');
+        $this->getJson('/api/customer-packages/'.$package)->assertOk()
+            ->assertJsonPath('data.spentAmount', '100.00')->assertJsonPath('data.remainingAmount', '50.00');
+    }
+
     public function test_publication_and_owner_confirmation_are_distinct_and_debit_the_package_exactly_once(): void
     {
         $package = $this->postJson('/api/customer-packages', [

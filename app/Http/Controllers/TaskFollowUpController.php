@@ -115,6 +115,8 @@ final class TaskFollowUpController extends Controller
             'paymentCardId' => 'prohibited_unless:command,publish|required_with:paymentFeeBps|string|ulid',
             'paymentFeeBps' => 'prohibited_unless:command,publish|required_with:paymentCardId|integer:strict|between:0,10000',
             'paymentUsdRateMicros' => 'prohibited_unless:command,publish|integer:strict|between:1,9999999',
+            'paymentCardVersion' => 'prohibited_unless:command,publish|integer:strict|min:1',
+            'paymentConfirmReserved' => 'prohibited_unless:command,publish|boolean:strict',
             'note' => in_array($request->input('command'), ['publish_return', 'request_info', 'supplement'], true)
                 ? ['required', 'string', 'max:1000', 'regex:/[^\s\p{C}]/u'] : 'nullable|string|max:2000',
             'version' => 'required|integer|min:1',

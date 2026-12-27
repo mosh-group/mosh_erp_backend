@@ -9,7 +9,7 @@ use Illuminate\Support\Str;
 /** Private publishing ledger. It stores only the bank and four display digits. */
 final class PublishingPaymentCards
 {
-    use PublishingCardImport;
+    use PublishingCardImport, PublishingCardAllocations, PublishingCardCorrections;
 
     private const CARDS = '_mosh_private_publishing_payment_card_';
     private const ENTRIES = '_mosh_private_publishing_payment_entry_';
@@ -51,7 +51,8 @@ final class PublishingPaymentCards
     {
         return array_intersect_key($card, array_flip(['id','bank','last4','currency','feeBps','balanceCents',
                 'openingPending','usdRateMicros','history']))
-            + ['version' => $card['_version']];
+            + ['version' => $card['_version'], 'allocations' => $card['allocations'] ?? []]
+            + self::balances($card);
     }
 
     private static function card(string $id): array
@@ -102,6 +103,14 @@ final class PublishingPaymentCards
                 }
             }
         }
+        // Rows recorded before client allocations and imported history had
+        // no reservations. Project them without changing the original receipts.
+        foreach ($entries as $index => $entry) {
+            $entries[$index] += [
+                'customerId' => '', 'customer' => '', 'allocationDeltaCents' => 0,
+                'reservedCents' => 0, 'availableCents' => $entry['balanceCents'],
+            ];
+        }
         return self::summary($card) + ['entries' => $entries];
     }
 
@@ -130,7 +139,7 @@ final class PublishingPaymentCards
             if (isset($values['historyToken'])) {
                 self::importHistory($actor, $card, $values['historyToken'], $tx);
             } else {
-                self::post($actor, $card, 'opening', $values['openingCents'], $tx);
+                self::post($actor, $card, $tx, [self::movement($card, 'opening', $values['openingCents'])]);
             }
             return ['id' => $id];
         });
@@ -204,19 +213,6 @@ final class PublishingPaymentCards
             + array_intersect_key($card, ['usdRateMicros' => true]);
     }
 
-    public static function addEntry(User $actor, string $id, array $input): array
-    {
-        self::authorize($actor);
-        $values = Validator::make($input, self::COMMAND + [
-            'kind' => 'required|in:deposit,expense',
-            'note' => ['required_if:kind,expense', 'nullable', 'string', 'max:500', 'regex:/[^\s\p{C}]/u'],
-            'amountCents' => 'required|integer:strict|between:1,'.self::MAX_CENTS,
-        ])->validate();
-        return self::edit($actor, $id, 'entry', $values, function (array $card, string $tx) use ($actor, $values) {
-            self::post($actor, $card, $values['kind'], $values['amountCents'], $tx, trim($values['note'] ?? ''));
-        });
-    }
-
     /** Called from the same transaction as publication, after checking task ownership and version. */
     public static function recordFunding(User $actor, array $task, array $input, string $tx): void
     {
@@ -235,31 +231,38 @@ final class PublishingPaymentCards
                 'تغيّر سعر الصرف. حدّث قائمة البطاقات وراجع الخصم.');
         }
         abort_unless($card['feeBps'] === $input['paymentFeeBps'], 409, 'تغيّرت عمولة البطاقة. راجع مبلغ الخصم قبل النشر.');
-        self::post($actor, $card, 'funding', $source['amountCents'], $tx, '', $source + [
+        $confirmed = ($input['paymentConfirmReserved'] ?? false) === true;
+        if ($confirmed || isset($input['paymentCardVersion'])) {
+            abort_unless(($input['paymentCardVersion'] ?? null) === $card['_version'], 409,
+                'تغيّرت بيانات البطاقة. حدّث القائمة وراجع مخصّصات العملاء.');
+        }
+        $entry = self::movement($card, 'funding', $source['amountCents'], $source + [
             'taskId' => (string) $task['id'],
             'taskNo' => (string) (($task['taskNo'] ?? '') ?: ($task['number'] ?? $task['id'])),
+            'customerId' => (string) ($task['customerId'] ?? ''),
             'title' => $task['title'] ?? '', 'customer' => $task['customer'] ?? '',
         ]);
+        self::post($actor, $card, $tx, [$entry], $confirmed);
     }
 
-    private static function post(User $actor, array $card, string $kind, int $amount, string $tx, string $note = '', array $source = []): void
+    /** Append a payment or both sides of a correction inside the caller's transaction. */
+    private static function post(User $actor, array $card, string $tx, array $entries, bool $confirmed = false): void
     {
-        $debit = in_array($kind, ['expense', 'funding'], true);
-        $rate = $debit ? $card['feeBps'] : 0;
-        // Round once, half up, in cents. Both values fit signed 64-bit arithmetic.
-        $fee = self::fee($amount, $rate);
-        $balance = $card['balanceCents'] + ($debit ? -$amount - $fee : $amount);
-        abort_if($balance < 0, 409, 'رصيد البطاقة لا يكفي لتغطية المبلغ والعمولة. أودع مبلغاً أو اختر بطاقة أخرى.');
-        abort_if($balance > self::MAX_CENTS, 422, 'يتجاوز الرصيد الحد المتاح للبطاقة.');
-        $card['balanceCents'] = $balance;
         $id = $card['id'];
-        $entry = [
-            'id' => (string) Str::ulid(), 'kind' => $kind, 'amountCents' => $amount, 'feeBps' => $rate,
-            'feeCents' => $fee, 'balanceCents' => $balance, 'note' => $note, 'at' => now()->toIso8601String(),
-            'by' => $actor->name, 'actorId' => (string) $actor->id,
-        ] + $source + array_intersect_key($card, ['usdRateMicros' => true]);
-        $updated = R19Store::put(self::CARDS.$id, $card, $card['_version']);
-        R19Store::put(self::entryKey($id, $updated['_version'] + ($card['history']['count'] ?? 0)), $entry, 0);
-        Audit::record($actor, 'social', self::RESOURCE, $id, $kind, after: ['entryId' => $entry['id']], transaction: $tx);
+        $previous = self::balances($card)['availableCents'];
+        $at = now()->toIso8601String();
+        foreach ($entries as $index => $entry) {
+            $entry += self::applyMovement($card, $entry) + [
+                'id' => (string) Str::ulid(), 'at' => $at, 'by' => $actor->name, 'actorId' => (string) $actor->id,
+            ];
+            if ($index === array_key_last($entries)) {
+                $entry += self::checkCoverage($card, $previous, $entry, $confirmed);
+            }
+            $card = R19Store::put(self::CARDS.$id, $card, $card['_version']);
+            R19Store::put(self::entryKey($id, $card['_version'] + ($card['history']['count'] ?? 0)), $entry, 0);
+            Audit::record($actor, 'social', self::RESOURCE, $id, $entry['kind'],
+                after: ['entryId' => $entry['id']] + array_intersect_key($entry,
+                    array_flip(['reversesId', 'replacesId', 'action', 'shortfallCents'])), transaction: $tx);
+        }
     }
 }

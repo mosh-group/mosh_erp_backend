@@ -501,6 +501,41 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->getJson($api.'/history?currency=JOD&feeBps=520&usdRateMicros=708000')->assertOk()->assertJsonPath('data.count', 0);
     }
 
+    public function test_follow_up_publish_requires_current_reserve_warning_even_for_fee_only_shortfall(): void
+    {
+        $task = $this->distributedPublishingTask();
+        Customer::create(['id' => 'same-name', 'data' => ['name' => 'Client']]);
+        $api = '/api/publishing-payment-cards';
+        $id = $this->postJson($api, ['bank' => 'Test Bank', 'last4' => '3012', 'currency' => 'JOD',
+            'usdRateMicros' => 708000, 'openingCents' => 0, 'requestId' => 'open-reserved'])->assertCreated()->json('data.id');
+        $url = $api.'/'.$id;
+        foreach (['client', 'same-name'] as $i => $customer) {
+            $this->postJson($url.'/entries', ['kind' => 'deposit', 'amountCents' => 20000, 'allocationCents' => 20000,
+                'customerId' => $customer, 'requestId' => 'reserve-'.$customer, 'version' => $i + 1])->assertOk();
+        }
+        $publish = ['command' => 'publish', 'spentAmount' => '25.00', 'currency' => 'USD',
+            'paymentCardId' => $id, 'paymentUsdRateMicros' => 708000, 'paymentFeeBps' => 520];
+        $this->followUp($publish)->assertConflict();
+        $confirmed = ['paymentConfirmReserved' => true, 'requestId' => 'publish-reserved'] + $publish;
+        $this->followUp($confirmed)->assertConflict();
+        $this->followUp(['paymentCardVersion' => 2] + $confirmed)->assertConflict();
+        $this->assertSame($task->version, $task->fresh()->version);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.balanceCents', 40000)->assertJsonCount(3, 'data.entries');
+        $this->followUp(['paymentCardVersion' => 3] + $confirmed)->assertOk();
+        $this->followUp(['paymentCardVersion' => 3] + $confirmed)->assertOk();
+        $entry = $this->getJson($url)->assertOk()->assertJsonCount(4, 'data.entries')->assertJsonPath('data.balanceCents', 21380)
+            ->assertJsonPath('data.reservedCents', 22300)->assertJsonPath('data.availableCents', -920)
+            ->assertJsonPath('data.entries.0.customerId', 'client')->assertJsonPath('data.entries.0.allocationDeltaCents', -17700)
+            ->assertJsonPath('data.entries.0.shortfallCents', 920)
+            ->assertJsonPath('data.entries.0.affectedCustomers.0.customerId', 'same-name')->json('data.entries.0.id');
+        $this->postJson($url.'/corrections', ['action' => 'edit', 'entryId' => $entry, 'version' => 4,
+            'requestId' => 'reassign-task', 'amountCents' => 2500, 'customerId' => 'same-name',
+            'reason' => 'تغيير عميل المهمة'])->assertUnprocessable();
+        $receipt = $task->fresh()->data['followUp'];
+        $this->assertArrayNotHasKey('paymentConfirmReserved', $receipt);
+        $this->assertArrayNotHasKey('paymentCardVersion', $receipt);
+    }
+
     public function test_publishing_payment_card_is_not_required_for_zero_spend(): void
     {
         $this->distributedPublishingTask();

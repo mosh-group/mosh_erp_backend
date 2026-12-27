@@ -22,6 +22,11 @@ final class PublishingPaymentCardController extends Controller
         return $this->result(PublishingPaymentCards::options($request->user()));
     }
 
+    public function customers(Request $request): JsonResponse
+    {
+        return $this->result(PublishingPaymentCards::customers($request->user()));
+    }
+
     public function show(Request $request, string $cardId): JsonResponse
     {
         return $this->result(PublishingPaymentCards::show($request->user(), $cardId));
@@ -50,6 +55,11 @@ final class PublishingPaymentCardController extends Controller
     public function addEntry(Request $request, string $cardId): JsonResponse
     {
         return $this->result(PublishingPaymentCards::addEntry($request->user(), $cardId, $request->all()));
+    }
+
+    public function correct(Request $request, string $cardId): JsonResponse
+    {
+        return $this->result(PublishingPaymentCards::correct($request->user(), $cardId, $request->all()));
     }
 
     public function changeFee(Request $request, string $cardId): JsonResponse
