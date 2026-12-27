@@ -96,6 +96,82 @@ final class SocialMainFlowTest extends TestCase
         $this->assertStage('published', 'E-KEY');
     }
 
+    public function test_post_publication_regular_social_task_keeps_all_normal_transfer_destinations(): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds'=>['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $url = '/api/r34/tasks/'.self::ID.'/handoff';
+        $send = fn ($department, $employeeId = '') => $this->postJson($url, [
+            'department'=>$department, 'employeeId'=>$employeeId, 'version'=>$this->task()->version,
+            'requestId'=>(string) Str::uuid(),
+        ]);
+        $choices = fn () => $this->getJson($url.'-options')->assertOk()->json('data.teams');
+        $normal = $choices();
+        $send(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish', ['spentAmount'=>'18', 'currency'=>'USD'])->assertOk();
+        $this->loginAs('KEY');
+        $this->assertSame($normal, $choices());
+        $this->assertArrayHasKey('المونتاج', $normal);
+        $send(self::MARKETING)->assertOk();
+        $this->assertStage('opinion', 'E-MANAGER');
+        $this->loginAs('MANAGER');
+        $send(self::MARKETING, 'E-KEY')->assertOk();
+        $this->assertStage('published', 'E-KEY');
+        $this->loginAs('KEY');
+        $send('المونتاج', 'E-EDITOR')->assertOk();
+        $this->loginAs('EDITOR');
+        $this->getJson('/api/tasks/'.self::ID)->assertOk()->assertJsonMissingPath('data.pendingPublication')
+            ->assertJsonMissingPath('data.socialFlow.spentAmount');
+        $send(self::MARKETING, 'E-KEY')->assertOk();
+        $this->assertStage('published', 'E-KEY');
+        $this->loginAs('KEY');
+        $send(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->loginAs('FIRAS');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.additionalPublication', true);
+        $this->command('publish_return', ['note'=>'تعديل المقاس'])->assertOk();
+        $this->loginAs('KEY');
+        $this->assertStage('key_account', 'E-KEY');
+        $this->command('complete')->assertForbidden();
+        $send(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish', ['spentAmount'=>'0', 'currency'=>'USD'])->assertOk();
+        $this->loginAs('KEY');
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.previousPublications.0.spentAmount', '18.00')
+            ->assertJsonPath('data.spentAmount', '0.00')->assertJsonMissingPath('data.additionalPublication');
+        $this->command('complete')->assertOk();
+        $this->assertSame(1, count(array_keys(array_column($this->task()->data['workTiming']['approvedExecutions'], 'employeeId'), 'E-FIRAS', true)));
+    }
+
+    public function test_post_publication_shared_marketing_return_waits_until_one_recipient_claims_it(): void
+    {
+        $this->createMain();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds'=>['E-KEY']])->assertOk();
+        $send = fn ($department, $employeeId = '') => $this->postJson('/api/r34/tasks/'.self::ID.'/handoff', [
+            'department'=>$department, 'employeeId'=>$employeeId, 'version'=>$this->task()->version,
+            'requestId'=>(string) Str::uuid(),
+        ]);
+        $this->loginAs('KEY');
+        $send(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish', ['spentAmount'=>'0', 'currency'=>'USD'])->assertOk();
+        $this->loginAs('KEY');
+        $send('التصميم','E-DESIGNER')->assertOk();
+        $this->loginAs('DESIGNER');
+        $send(self::MARKETING)->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('distribute', ['employeeIds'=>['E-KEY','E-OTHER']])->assertOk();
+        $this->loginAs('OTHER');
+        $this->command('complete')->assertForbidden();
+        $this->command('claim')->assertOk();
+        $this->assertStage('published', 'E-OTHER');
+        $this->getJson('/api/tasks/'.self::ID)->assertOk()->assertJsonPath('data.handoffAvailable', true);
+        $this->command('complete')->assertOk();
+    }
+
     public function test_flexible_handoff_package_root(): void
     {
         $packageId = $this->postJson('/api/customer-packages', [
@@ -508,6 +584,70 @@ final class SocialMainFlowTest extends TestCase
         $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.publishers', []);
         $this->command('publish_transfer', ['employeeId' => 'E-SHARIF'])->assertUnprocessable();
         $this->assertSame($before, $this->task()->getRawOriginal());
+    }
+
+    public function test_pre_card_package_spend_imports_to_jod_without_reposting_to_the_client(): void
+    {
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'Campaign', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'budget' => '150', 'currency' => 'USD', 'requestId' => 'historic-package',
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'reel']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $this->command('publish', ['spentAmount' => '100'])->assertOk();
+        $version = $this->task()->version;
+        $cards = '/api/publishing-payment-cards';
+        $token = $this->getJson($cards.'/history?currency=JOD&feeBps=520&usdRateMicros=708000')
+            ->assertOk()->assertJsonPath('data.count', 1)->assertJsonPath('data.totalCents', 74482)->json('data.token');
+        $this->postJson($cards, ['bank' => 'Test Bank', 'last4' => '0123', 'currency' => 'JOD',
+            'feeBps' => 520, 'usdRateMicros' => 708000, 'historyToken' => $token, 'requestId' => 'import-card'])
+            ->assertCreated()->assertJsonCount(1, 'data.entries')->assertJsonPath('data.balanceCents', null);
+        $this->assertSame($version, $this->task()->version);
+        $this->loginAs('MANAGER');
+        $this->getJson('/api/customer-packages/'.$package)->assertOk()
+            ->assertJsonPath('data.spentAmount', '100.00')->assertJsonPath('data.remainingAmount', '50.00');
+    }
+
+    public function test_publishing_payment_card_and_customer_budget_commit_together_with_distinct_totals(): void
+    {
+        $package = $this->postJson('/api/customer-packages', [
+            'name' => 'Campaign', 'customerId' => 'CLIENT', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'budget' => '150', 'currency' => 'USD', 'requestId' => 'paid-package',
+        ])->assertCreated()->json('data.id');
+        $this->loginAs('MANAGER');
+        $this->createMain(['customerPackageId' => $package, 'packageItemType' => 'reel']);
+        $this->command('distribute', ['employeeIds' => ['E-KEY']])->assertOk();
+        $this->loginAs('KEY');
+        $this->command('review')->assertOk();
+        $this->loginAs('MANAGER');
+        $this->command('approve', ['employeeId' => 'E-FIRAS'])->assertOk();
+        $this->loginAs('FIRAS');
+        $cards = '/api/publishing-payment-cards';
+        $id = $this->postJson($cards, ['bank' => 'Test Bank', 'last4' => '0123', 'currency' => 'USD',
+            'feeBps' => 520, 'openingCents' => 20000, 'requestId' => 'package-card'])->assertCreated()->json('data.id');
+        // Currency comes from the customer package. Card fees are not advertising spend.
+        $report = ['paymentCardId' => $id, 'paymentFeeBps' => 520, 'spentAmount' => '100',
+            'version' => $this->task()->version, 'requestId' => 'publish-package'];
+        $this->command('publish', ['spentAmount' => '200'] + $report)->assertConflict();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.packageBudget.spentAmount', '0.00');
+        User::whereKey('U-KEY')->update(['active' => false]);
+        $this->command('publish', $report)->assertConflict();
+        $this->getJson($cards.'/'.$id)->assertOk()->assertJsonPath('data.balanceCents', 20000)->assertJsonCount(1, 'data.entries');
+        User::whereKey('U-KEY')->update(['active' => true]);
+        $this->command('publish', $report)->assertOk();
+        $this->command('publish', $report)->assertOk();
+        $this->getJson($cards.'/'.$id)->assertOk()->assertJsonPath('data.balanceCents', 9480)
+            ->assertJsonCount(2, 'data.entries')->assertJsonPath('data.entries.0.feeCents', 520)
+            ->assertJsonPath('data.entries.0.amountCents', 10000);
+        $this->loginAs('MANAGER');
+        $this->getJson('/api/customer-packages/'.$package)->assertOk()
+            ->assertJsonPath('data.spentAmount', '100.00')->assertJsonPath('data.remainingAmount', '50.00');
     }
 
     public function test_publication_and_owner_confirmation_are_distinct_and_debit_the_package_exactly_once(): void

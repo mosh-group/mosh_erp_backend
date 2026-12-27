@@ -112,6 +112,9 @@ final class TaskFollowUpController extends Controller
             'employeeIds' => 'prohibited',
             'spentAmount' => ['required_if:command,publish', 'prohibited_unless:command,publish', 'string', CustomerPackages::AMOUNT_FORMAT],
             'currency' => 'required_if:command,publish|prohibited_unless:command,publish|string|in:'.CustomerPackages::CURRENCIES,
+            'paymentCardId' => 'prohibited_unless:command,publish|required_with:paymentFeeBps|string|ulid',
+            'paymentFeeBps' => 'prohibited_unless:command,publish|required_with:paymentCardId|integer:strict|between:0,10000',
+            'paymentUsdRateMicros' => 'prohibited_unless:command,publish|integer:strict|between:1,9999999',
             'note' => in_array($request->input('command'), ['publish_return', 'request_info', 'supplement'], true)
                 ? ['required', 'string', 'max:1000', 'regex:/[^\s\p{C}]/u'] : 'nullable|string|max:2000',
             'version' => 'required|integer|min:1',

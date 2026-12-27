@@ -318,6 +318,98 @@ final class CustomerPackagesTest extends TestCase
         $this->postJson($url.'/pricing', ['requestId' => 'another-price'] + $fees)->assertConflict();
     }
 
+    public function test_marketing_finish_preserves_the_agreement_and_automatic_billing(): void
+    {
+        $this->login();
+        $id = $this->postJson(self::API, ['serviceFee' => '500', 'adFee' => '300',
+            'targets' => ['post' => 1, 'reel' => 1, 'story' => 0]] + self::PACKAGE)->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        foreach (['post', 'reel'] as $kind) {
+            $this->postJson('/api/tasks', $this->task($kind, $id, $kind))->assertCreated();
+            $this->patchJson('/api/tasks/'.$kind, ['_version' => 1, 'status' => 'completed'])->assertOk();
+        }
+        $before = Task::orderBy('id')->get()->toArray();
+        $input = ['requestId' => 'finish-marketing', 'version' => 1];
+        $accounting = $this->login('المحاسبة', 'role_manager');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.billingStatus', 'ready')
+            ->assertJsonMissingPath('data.finishVersion')->assertJsonMissingPath('data.finishedAt');
+        $this->postJson($url.'/finish', $input)->assertForbidden();
+        $this->login('التسويق', 'role_employee');
+        $this->postJson($url.'/finish', $input)->assertForbidden();
+        $manager = $this->login('التسويق', 'role_manager');
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.finishVersion');
+        $this->postJson($url.'/finish', $input)->assertForbidden();
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => $manager->employee_id]]);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.finishVersion', 1);
+        $at = $this->postJson($url.'/finish', $input)->assertOk()->assertJsonPath('data.finishedBy', $manager->name)
+            ->assertJsonMissingPath('data.finishVersion')->assertJsonMissingPath('data.billingStatus')
+            ->assertJsonMissingPath('data.serviceFee')->assertJsonMissingPath('data.version')->json('data.finishedAt');
+        $this->assertNotEmpty($at);
+        $this->postJson($url.'/finish', $input)->assertOk()->assertJsonPath('data.finishedAt', $at);
+        $this->postJson($url.'/finish', ['requestId' => 'finish-again', 'version' => 2])->assertConflict();
+        $this->assertSame(1, \App\Models\AuditEvent::where('resource', 'customer-packages')->where('action', 'finish')->count());
+        $this->assertSame($before, Task::orderBy('id')->get()->toArray());
+        $this->getJson(self::API.'?archived=1')->assertOk()->assertJsonCount(0, 'data.items');
+        $this->assertDatabaseCount('invoices', 0);
+
+        $this->actingAs($accounting);
+        $version = $this->getJson(self::API)->assertOk()->assertJsonPath('data.items.0.finishedAt', $at)
+            ->assertJsonPath('data.items.0.billingStatus', 'ready')->json('data.items.0.version');
+        $invoice = $this->postJson($url.'/invoice-draft', ['requestId' => 'finished-invoice', 'version' => $version])
+            ->assertOk()->assertJsonPath('data.created', true)->json('data.invoice.id');
+        $this->postJson($url.'/invoice-draft', ['requestId' => 'finished-invoice-retry', 'version' => $version])
+            ->assertOk()->assertJsonPath('data.created', false)->assertJsonPath('data.invoice.id', $invoice);
+        $this->assertEqualsCanonicalizing(['post', 'reel'], Invoice::findOrFail($invoice)->data['finance21']['taskIds']);
+        $this->assertDatabaseCount('invoices', 1);
+    }
+
+    public function test_admin_finish_rechecks_live_targets_subtasks_and_version_without_requiring_a_price(): void
+    {
+        $admin = $this->login();
+        $id = $this->postJson(self::API, ['targets' => ['post' => 0, 'reel' => 1, 'story' => 0]] + self::PACKAGE)
+            ->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        $input = ['requestId' => 'finish-by-admin', 'version' => 1];
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.finishVersion');
+        $this->postJson($url.'/finish', $input)->assertConflict();
+        $this->postJson('/api/tasks', $this->task('root', $id))->assertCreated();
+        $this->postJson('/api/tasks', ['parentTaskId' => 'root'] + $this->task('child'))->assertCreated();
+        foreach (['child', 'root'] as $task) {
+            $this->patchJson('/api/tasks/'.$task, ['_version' => 1, 'status' => 'completed'])->assertOk();
+        }
+        $this->getJson($url)->assertOk()->assertJsonPath('data.finishVersion', 1);
+        $this->postJson($url.'/finish', ['version' => 2] + $input)->assertConflict();
+        // The child can change while the manager has an older detail page open.
+        $child = Task::findOrFail('child');
+        $original = $child->data;
+        $child->update(['status' => 'in_progress', 'data' => ['status' => 'in_progress'] + $original]);
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.finishVersion');
+        $this->postJson($url.'/finish', $input)->assertConflict();
+        $child->update(['status' => 'completed', 'data' => $original]);
+        $version = $this->postJson($url.'/finish', $input)->assertOk()->assertJsonPath('data.finishedBy', $admin->name)
+            ->assertJsonPath('data.billingStatus', 'unpriced')->json('data.version');
+        $this->postJson($url.'/pricing', ['requestId' => 'finished-price', 'version' => $version,
+            'serviceFee' => '499', 'adFee' => '300'])->assertOk()->assertJsonPath('data.billingStatus', 'ready')
+            ->assertJsonPath('data.finishedBy', $admin->name);
+    }
+
+    public function test_admin_can_finish_after_accounting_has_already_created_a_draft(): void
+    {
+        $this->login();
+        $id = $this->postJson(self::API, ['serviceFee' => '100', 'adFee' => '0', 'budget' => '0',
+            'targets' => ['reel' => 1, 'post' => 0, 'story' => 0]] + self::PACKAGE)->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        $this->postJson('/api/tasks', $this->task('reel', $id))->assertCreated();
+        $this->patchJson('/api/tasks/reel', ['_version' => 1, 'status' => 'completed'])->assertOk();
+        $draft = $this->postJson($url.'/invoice-draft', ['requestId' => 'draft-first', 'version' => 1])
+            ->assertOk()->json('data.invoice.id');
+        $before = Invoice::findOrFail($draft)->data;
+        $this->postJson($url.'/finish', ['requestId' => 'finish-after-draft', 'version' => 1])
+            ->assertOk()->assertJsonPath('data.billingStatus', 'draft')->assertJsonPath('data.invoice.id', $draft);
+        $this->assertSame($before, Invoice::findOrFail($draft)->data);
+        $this->assertDatabaseCount('invoices', 1);
+    }
+
     public function test_one_package_draft_requires_all_targets_and_every_real_task_to_be_complete(): void
     {
         $admin = $this->login();
@@ -451,6 +543,7 @@ final class CustomerPackagesTest extends TestCase
         $this->postJson($url.'/archive', $input)->assertOk()->assertJsonPath('data.archived', true);
         $this->postJson($url.'/archive', $input)->assertOk();
         $this->getJson($url)->assertNotFound();
+        $this->postJson($url.'/finish', ['requestId' => 'finish-archived', 'version' => 2])->assertNotFound();
         $this->getJson(self::API)->assertOk()->assertJsonCount(0, 'data.items');
         $this->getJson(self::API.'?archived=1')->assertOk()->assertJsonCount(1, 'data.items')
             ->assertJsonPath('data.items.0.archive.roots', 0);

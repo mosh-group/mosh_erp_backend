@@ -1,7 +1,7 @@
 <?php
 namespace App\Support;
 
-use App\Models\{AuditEvent, Employee, Task, User, WorkPresence};
+use App\Models\{AuditEvent, Customer, Employee, Task, User, WorkPresence};
 use Illuminate\Support\Facades\DB;
 
 /** Personal, read-only daily activity report. Session timestamps are generated
@@ -10,7 +10,7 @@ final class WorkdayReport
 {
     public static function forUser(User $actor, string $date): ?array
     {
-        if (!$actor->employee_id) return null;
+        if (!$actor->active || !$actor->employee_id) return null;
         $employee = Employee::find((string)$actor->employee_id);
         if (!$employee) return null;
         $eid = (string)$employee->id;
@@ -22,8 +22,8 @@ final class WorkdayReport
 
         // One read transaction prevents a response mixing pre- and post-commit
         // versions of a task and its work-presence transition.
-        return DB::transaction(function () use ($actor, $employee, $eid, $name, $zone, $date, $asOf, $start, $end, $allowName) {
-            $tasks = [];
+        return DB::transaction(function () use ($employee, $eid, $name, $zone, $date, $asOf, $start, $end, $allowName) {
+            $tasks = $customers = [];
             // Personal historic sessions still count after reassignment. Only
             // the employee's own intervals are emitted, never another's data.
             $query = Task::where(function ($q) use ($eid, $name, $allowName) {
@@ -33,7 +33,7 @@ final class WorkdayReport
             });
             foreach ($query->cursor() as $row) {
                 $d = $row->document();
-                if (!RecordAccess::readable($actor, 'tasks', $d)) $d['title'] = 'مهمة سابقة';
+                $customers[$d['id']] = $row->customer_id ?: ($d['customerId'] ?? '');
                 $tasks[] = $d;
             }
             $deleted = AuditEvent::where('resource', 'tasks')->where('action', 'delete')
@@ -46,7 +46,7 @@ final class WorkdayReport
                 $d = $row->before_data;
                 if (!is_array($d)) continue;
                 $d['_deletedAt'] = $row->created_at->getTimestampMs();
-                if (!RecordAccess::readable($actor, 'tasks', $d)) $d['title'] = 'مهمة سابقة';
+                $customers[$d['id'] ?? ''] ??= $d['customerId'] ?? '';
                 $tasks[] = $d;
             }
             $presence = WorkPresence::where('employee_id', $eid)->get()->map(fn($r) => $r->document())->all();
@@ -66,6 +66,7 @@ final class WorkdayReport
                 $employee->data['attendanceRecords'] ?? [], $tasks, $presence, $audit,
                 WorkdayHistory::since($eid)
             );
+            self::fillCustomerNames($report, $customers);
             $report['breakSupported'] = true;
             if ($report['live']) {
                 $now = \Illuminate\Support\Carbon::createFromTimestampMs($asOf, $zone)->toImmutable();
@@ -73,6 +74,55 @@ final class WorkdayReport
             }
             return $report;
         });
+    }
+
+    /** Some older tasks only contain a customer ID. Resolve names for this day's
+     * own intervals in batches, without returning customer records or IDs. */
+    private static function fillCustomerNames(array &$report, array $customers): void
+    {
+        $missing = [];
+        foreach (['activities', 'backgroundActivities'] as $field) {
+            foreach ($report[$field] as $index => $row) {
+                if ($row['kind'] !== 'task' || $row['customer'] !== '') continue;
+                $id = $customers[$row['taskId']] ?? '';
+                if (is_scalar($id) && (string) $id !== '') $missing[(string) $id][] = [$field, $index];
+            }
+        }
+        foreach (array_chunk(array_keys($missing), 400) as $ids) {
+            foreach (Customer::whereKey($ids)->get(['id', 'data->name as customerName']) as $customer) {
+                foreach ($missing[$customer->id] as [$field, $index]) {
+                    $report[$field][$index]['customer'] = trim((string) $customer->customerName);
+                }
+            }
+        }
+    }
+
+    /** Only the three display fields of an employee's own work survive a handoff.
+     * Prefer their first recorded completion following the session, before later edits. */
+    private static function taskLabel(array $task, string $employeeId, ?int $end): array
+    {
+        $snapshot = [];
+        if ($end !== null) {
+            $timing = $task['workTiming'] ?? [];
+            $entries = $timing['approvedExecutions'] ?? [];
+            if (!is_array($entries)) $entries = [];
+            $entries[] = $timing['confirmedExecution'] ?? null;
+            $closest = PHP_INT_MAX;
+            foreach ($entries as $entry) {
+                if (!is_array($entry) || ($entry['employeeId'] ?? null) !== $employeeId) continue;
+                $at = TaskExecutionClock::epoch($entry['completedAt'] ?? null);
+                if ($at !== null && $at >= $end && $at < $closest) {
+                    $snapshot = $entry;
+                    $closest = $at;
+                }
+            }
+        }
+        $text = static fn ($v) => is_string($v) || is_int($v) ? trim((string) $v) : '';
+        return [
+            'taskTitle' => $text($snapshot['title'] ?? '') ?: $text($task['title'] ?? '') ?: 'مهمة',
+            'taskNo' => $text($snapshot['taskNo'] ?? '') ?: $text($task['taskNo'] ?? '') ?: $text($task['number'] ?? ''),
+            'customer' => $text($snapshot['customer'] ?? '') ?: $text($task['customer'] ?? ''),
+        ];
     }
 
     /** Pure assembly is deliberately separated for deterministic regression tests. */
@@ -115,7 +165,7 @@ final class WorkdayReport
         [$dayStart, $dayEnd] = $day ?? [0, PHP_INT_MAX];
         $cutoff = min($dayEnd, $asOf);
         $activities = []; $issues = []; $seen = [];
-        $add = function (array $r) use (&$activities, &$issues, &$seen, $dayStart, $dayEnd, $cutoff, $asOf, $daily): void {
+        $add = function (array $r, ?array $task = null) use (&$activities, &$issues, &$seen, $dayStart, $dayEnd, $cutoff, $asOf, $daily, $employee): void {
             $a = TaskExecutionClock::epoch($r['startAt'] ?? null);
             $b = TaskExecutionClock::epoch($r['endAt'] ?? null);
             $open = ($r['open'] ?? false) === true;
@@ -133,6 +183,10 @@ final class WorkdayReport
             if (isset($seen[$key])) return;
             $seen[$key] = true;
             $r['startAt'] = $a; $r['endAt'] = min($b, $asOf); $r['open'] = $open;
+            if ($task !== null) {
+                $r += $daily ? self::taskLabel($task, (string) $employee['id'], $open ? null : $b)
+                    : ['taskTitle' => $task['title'] ?? 'مهمة'];
+            }
             $activities[] = $r;
         };
         foreach ($tasks as $t) {
@@ -141,24 +195,24 @@ final class WorkdayReport
             foreach ($w['sessions'] ?? [] as $index => $s) {
                 if (!is_array($s) || !self::owns($s, $employee)) continue;
                 $add(['id' => 'task:'.($t['id'] ?? '').':'.($s['id'] ?? $index), 'kind' => 'task',
-                    'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
-                    'startAt' => $s['startAt'] ?? null, 'endAt' => $s['endAt'] ?? null, 'slot' => $s['slot'] ?? null]);
+                    'taskId' => (string)($t['id'] ?? ''),
+                    'startAt' => $s['startAt'] ?? null, 'endAt' => $s['endAt'] ?? null, 'slot' => $s['slot'] ?? null], $t);
             }
             $shares = TaskExecutionClock::activeShares($t);
             if (array_key_exists($employee['id'], $shares)) {
                 $add(['id' => 'task:'.($t['id'] ?? '').':share', 'kind' => 'task',
-                    'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
+                    'taskId' => (string)($t['id'] ?? ''),
                     'startAt' => $shares[$employee['id']], 'endAt' => $t['_deletedAt'] ?? $asOf,
                     'slot' => $t['socialFlow']['productionTimers'][$employee['id']]['activeSlot'] ?? null,
-                    'open' => !isset($t['_deletedAt'])]);
+                    'open' => !isset($t['_deletedAt'])], $t);
             } elseif (($t['employeeState'] ?? '') === 'working' && ($t['status'] ?? 'in_progress') === 'in_progress'
                 && self::owns(['workerId' => ($w['activeWorkerId'] ?? '') ?: ($t['assigneeId'] ?? ''),
                     'worker' => ($w['activeWorker'] ?? '') ?: ($t['assignee'] ?? '')], $employee)) {
                 $add(['id' => 'task:'.($t['id'] ?? '').':active', 'kind' => 'task',
-                    'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
+                    'taskId' => (string)($t['id'] ?? ''),
                     'startAt' => $w['activeStartedAt'] ?? $w['active_started_at'] ?? null,
                     'slot' => $w['activeSlot'] ?? null,
-                    'endAt' => $t['_deletedAt'] ?? $asOf, 'open' => !isset($t['_deletedAt'])]);
+                    'endAt' => $t['_deletedAt'] ?? $asOf, 'open' => !isset($t['_deletedAt'])], $t);
             }
             foreach ($w['unmeasuredSessions'] ?? [] as $gap) {
                 $at = TaskExecutionClock::epoch($gap['recordedAt'] ?? null);

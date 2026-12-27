@@ -56,7 +56,7 @@ class Records
         $allowed=array_merge($spec['fields'],['id','_version','createdAt','createdBy','updatedAt','updatedBy']);
         if ($resource === 'tasks') {
             // Full-form clients may echo projections. The server owns the route and recipients.
-            unset($input['approvedInvoiceId']);
+            unset($input['approvedInvoiceId'], $input['pendingPublication']);
             $proposal = $input['pricing'] ?? null;
             unset($input['pricing']);
             abort_if($proposal !== null && $old !== null, 403, 'يُقترح السعر عند الإنشاء فقط.');

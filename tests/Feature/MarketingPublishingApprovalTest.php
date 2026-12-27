@@ -341,6 +341,177 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->assertEqualsCanonicalizing(['designer', 'author', 'operator'], array_column($final['workTiming']['approvedExecutions'], 'employeeId'));
     }
 
+    public function test_post_publication_design_delivery_restores_the_receipt_and_preserves_execution_credits(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        $action = fn ($command, $fields = []) => $this->followUp([
+            'command' => $command, 'version' => $task->fresh()->version,
+        ] + $fields);
+        $action('publish', ['spentAmount' => '12.50', 'currency' => 'USD'])->assertOk();
+        $receipt = $task->fresh()->data['followUp'];
+
+        $this->signIn('author');
+        $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.handoffAvailable', true)
+            ->assertJsonPath('data.followUpActions', ['confirm_published']);
+        $this->getJson($url.'-options')->assertOk()->assertJsonPath('data.teams.التصميم.managerId', 'designer');
+        $this->postJson($url, [
+            'department' => 'التصميم', 'note' => 'تصميم غلاف للبارزة',
+            'version' => $task->fresh()->version, 'requestId' => (string) Str::uuid(),
+        ])->assertOk();
+        $this->assertSame('التصميم', $task->fresh()->department);
+        $this->assertSame('in_progress', $task->fresh()->status);
+        $this->signIn('designer');
+        $patch = fn ($data) => $this->patchJson('/api/tasks/'.rawurlencode(self::ID), [
+            '_version' => $task->fresh()->version,
+        ] + $data);
+        $patch(['assignmentMode' => 'manager_self', 'assigneeId' => 'designer'])->assertOk();
+        $patch(['employeeState' => 'working', 'pendingPublication'=>['spentAmount'=>'900.00']])->assertOk();
+        $this->travel(2)->minutes();
+        $action('confirm_published')->assertForbidden();
+        $action('request_review')->assertOk()->assertJsonPath('data.stage', 'published');
+
+        $returned = $task->fresh();
+        $this->assertSame('author', $returned->employee_id);
+        $this->assertSame('التسويق', $returned->department);
+        $this->assertSame('new', $returned->data['employeeState']);
+        $this->assertSame('in_progress', $returned->status);
+        $this->assertSame('published', $returned->data['followUp']['stage']);
+        foreach (['senderId', 'publisherId', 'publisherName', 'publishedAt', 'publishedBy', 'spentAmount', 'currency'] as $key) {
+            $this->assertSame($receipt[$key], $returned->data['followUp'][$key]);
+        }
+        $this->assertCount(1, array_keys(array_column($returned->data['history'], 'command'), 'publish', true));
+        $this->signIn('author');
+        $action('confirm_published')->assertOk();
+        $saved = $task->fresh()->data;
+        $this->assertSame('completed', $saved['status']);
+        $this->assertSame('pending', $saved['pricingStatus']);
+        $credits = $saved['workTiming']['approvedExecutions'];
+        $this->assertEqualsCanonicalizing(['author', 'designer', 'operator'], array_column($credits, 'employeeId'));
+        $this->assertSame(TaskExecutionClock::epoch($receipt['publishedAt']), array_column($credits, 'completedAt', 'employeeId')['operator']);
+    }
+
+    public function test_post_publication_handoff_back_to_publishing_requires_a_fresh_report(): void
+    {
+        $task = $this->task(['employeeState' => 'received']);
+        $url = '/api/r34/tasks/'.rawurlencode(self::ID).'/handoff';
+        $send = fn ($id) => $this->postJson($url, [
+            'department' => 'النشر', 'employeeId' => $id,
+            'version' => $task->fresh()->version, 'requestId' => (string) Str::uuid(),
+        ]);
+        $this->signIn('author');
+        $send('operator')->assertOk();
+        $this->signIn('operator');
+        $this->followUp(['command' => 'publish', 'version' => $task->fresh()->version,
+            'spentAmount' => '10', 'currency' => 'USD'])->assertOk();
+        $this->signIn('author');
+        $send('colleague')->assertOk();
+        $this->signIn('colleague');
+        $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertOk()
+            ->assertJsonPath('data.followUpActions', ['publish', 'publish_return'])
+            ->assertJsonPath('data.followUp.additionalPublication', true)
+            ->assertJsonMissingPath('data.pendingPublication')
+            ->assertJsonMissingPath('data.followUp.spentAmount');
+        $this->followUp(['command' => 'publish', 'version' => $task->fresh()->version,
+            'currency' => 'USD'])->assertUnprocessable();
+        $this->followUp(['command' => 'publish', 'version' => $task->fresh()->version,
+            'spentAmount' => '4.25', 'currency' => 'USD'])->assertOk();
+        $returned = $task->fresh();
+        $this->assertSame('author', $returned->employee_id);
+        $this->assertSame('published', $returned->data['followUp']['stage']);
+        $this->assertSame('colleague', $returned->data['followUp']['publisherId']);
+        $this->assertSame('4.25', $returned->data['followUp']['spentAmount']);
+        $this->assertCount(2, array_keys(array_column($returned->data['history'], 'command'), 'publish', true));
+        $this->assertSame('10.00', $returned->data['followUp']['previousPublications'][0]['spentAmount']);
+        $this->signIn('author');
+        $this->followUp(['command'=>'confirm_published','version'=>$returned->version])->assertOk();
+        $this->assertEqualsCanonicalizing(['author','operator','colleague'],
+            array_column($task->fresh()->data['workTiming']['approvedExecutions'], 'employeeId'));
+    }
+
+    public function test_post_publication_handoff_back_through_the_marketing_queue_waits_for_assignment(): void
+    {
+        $task = $this->distributedPublishingTask();
+        $this->followUp(['command'=>'publish','version'=>$task->version,'spentAmount'=>'3','currency'=>'USD'])->assertOk();
+        $path = '/api/tasks/'.rawurlencode(self::ID);
+        $send = fn ($department) => $this->postJson('/api/r34/tasks/'.rawurlencode(self::ID).'/handoff', [
+            'department'=>$department, 'version'=>$task->fresh()->version, 'requestId'=>(string) Str::uuid(),
+        ]);
+        $this->signIn('author');
+        $send('التصميم')->assertOk();
+        $this->signIn('designer');
+        $send('التسويق')->assertOk();
+        $this->signIn('lead');
+        $this->assertNull($task->fresh()->employee_id);
+        $this->followUp(['command'=>'confirm_published', 'version'=>$task->fresh()->version])->assertForbidden();
+        $this->patchJson($path, ['_version'=>$task->fresh()->version, 'assignmentMode'=>'manager_assigned',
+            'assigneeId'=>'author'])->assertOk();
+        $this->signIn('author');
+        $this->getJson($path)->assertOk()->assertJsonPath('data.followUp.stage', 'published')
+            ->assertJsonPath('data.followUp.spentAmount', '3.00')->assertJsonPath('data.handoffAvailable', true)
+            ->assertJsonPath('data.followUpActions', ['confirm_published']);
+    }
+
+    public function test_publishing_payment_card_charges_only_the_selected_card_once_with_its_current_fee(): void
+    {
+        $original = $this->distributedPublishingTask();
+        $api = '/api/publishing-payment-cards';
+        $card = ['bank' => 'Test Bank', 'last4' => '3012', 'currency' => 'USD',
+            'openingCents' => 10000, 'feeBps' => 520, 'requestId' => 'open-usd-card'];
+        $usd = $this->postJson($api, $card)->assertCreated()->json('data.id');
+        $eur = $this->postJson($api, ['last4' => '2002', 'currency' => 'EUR', 'requestId' => 'open-eur-card'] + $card)
+            ->assertCreated()->json('data.id');
+        $base = ['command' => 'publish', 'spentAmount' => '25.00', 'currency' => 'USD'];
+        $this->followUp($base)->assertUnprocessable();
+        $this->followUp(['paymentCardId' => $eur, 'paymentFeeBps' => 520] + $base)->assertUnprocessable();
+        $this->followUp(['paymentCardId' => $usd, 'paymentFeeBps' => 0] + $base)->assertConflict();
+        $report = ['paymentCardId' => $usd, 'paymentFeeBps' => 520, 'requestId' => 'publish-usd-once'] + $base;
+        $this->followUp(['spentAmount' => '100.00'] + $report)->assertConflict();
+        $this->assertSame($original->version, $original->fresh()->version);
+        $this->getJson($api.'/'.$usd)->assertOk()->assertJsonPath('data.balanceCents', 10000);
+        $this->followUp($report)->assertOk()->assertJsonPath('data.stage', 'published');
+        $this->followUp($report)->assertOk();
+        $this->getJson($api.'/'.$usd)->assertOk()->assertJsonPath('data.balanceCents', 7370)
+            ->assertJsonCount(2, 'data.entries')->assertJsonPath('data.entries.0.kind', 'funding')
+            ->assertJsonPath('data.entries.0.amountCents', 2500)->assertJsonPath('data.entries.0.feeCents', 130);
+        $this->getJson($api.'/'.$eur)->assertOk()->assertJsonPath('data.balanceCents', 10000);
+        $receipt = $original->fresh()->data['followUp'];
+        $this->assertSame('25.00', $receipt['spentAmount']);
+        $this->assertArrayNotHasKey('paymentCardId', $receipt);
+        $this->assertArrayNotHasKey('paymentFeeBps', $receipt);
+    }
+
+    public function test_usd_publishing_with_a_dinar_card_checks_the_rate_and_keeps_the_original_currency(): void
+    {
+        $original = $this->distributedPublishingTask();
+        $api = '/api/publishing-payment-cards';
+        $card = ['bank' => 'Test Bank', 'last4' => '3012', 'currency' => 'JOD', 'usdRateMicros' => 708000,
+            'openingCents' => 100000, 'feeBps' => 520, 'requestId' => 'open-jod-card'];
+        $id = $this->postJson($api, $card)->assertCreated()->json('data.id');
+        $base = ['command' => 'publish', 'spentAmount' => '100.00', 'currency' => 'USD',
+            'paymentCardId' => $id, 'paymentFeeBps' => 520];
+        $this->followUp($base)->assertConflict();
+        $this->followUp(['paymentUsdRateMicros' => 710000] + $base)->assertConflict();
+        $this->followUp(['paymentUsdRateMicros' => 708000] + $base)->assertOk();
+        $this->getJson($api.'/'.$id)->assertOk()->assertJsonPath('data.balanceCents', 25518)
+            ->assertJsonPath('data.entries.0.sourceCurrency', 'USD')->assertJsonPath('data.entries.0.sourceCents', 10000)
+            ->assertJsonPath('data.entries.0.amountCents', 70800)->assertJsonPath('data.entries.0.feeCents', 3682);
+        $this->assertSame('USD', $original->fresh()->data['followUp']['currency']);
+        $this->getJson($api.'/history?currency=JOD&feeBps=520&usdRateMicros=708000')->assertOk()->assertJsonPath('data.count', 0);
+    }
+
+    public function test_publishing_payment_card_is_not_required_for_zero_spend(): void
+    {
+        $this->distributedPublishingTask();
+        $api = '/api/publishing-payment-cards';
+        $this->postJson($api, ['bank' => 'Test Bank', 'last4' => '3012', 'currency' => 'USD',
+            'openingCents' => 10000, 'feeBps' => 520, 'requestId' => 'open-usd-card'])->assertCreated();
+        $this->followUp(['command' => 'publish', 'spentAmount' => '0.00', 'currency' => 'USD'])->assertOk();
+        $this->getJson($api)->assertOk()->assertJsonPath('data.cards.0.balanceCents', 10000)
+            ->assertJsonPath('data.cards.0.version', 1);
+    }
+
     public function test_only_original_marketing_submitter_confirms_publication_before_executive_pricing(): void
     {
         Setting::updateOrCreate(['id' => Hierarchy::KEY], [

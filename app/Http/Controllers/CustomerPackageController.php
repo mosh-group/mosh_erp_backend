@@ -17,6 +17,12 @@ final class CustomerPackageController extends Controller
         return $this->ok(CustomerPackages::show($request->user(), $id, $request->boolean('archived')))->header('Cache-Control', 'private, no-store');
     }
 
+    public function finish(Request $request, string $id): JsonResponse
+    {
+        return $this->ok(CustomerPackages::finish($request->user(), $id, $request->all()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function archive(Request $request, string $id): JsonResponse
     {
         return $this->ok(CustomerPackages::archive($request->user(), $id, $request->all()))

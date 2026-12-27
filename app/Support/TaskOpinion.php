@@ -10,7 +10,8 @@ final class TaskOpinion
 {
     public static function publishing(array $task): bool
     {
-        return ($task['socialFlow']['stage'] ?? '') === 'publishing' || TaskFollowUp::publishingRoute($task['followUp'] ?? []);
+        return ($task['socialFlow']['stage'] ?? '') === 'publishing'
+            || (($task['followUp']['stage'] ?? '') === 'routed' && TaskFollowUp::publishingRoute($task['followUp']));
     }
 
     /** Reconstruct the execution context without copying a second task or nesting previous rounds. */
