@@ -597,7 +597,7 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->signIn($name);
     }
 
-    private function assertRevisionChoice(Setting $package, bool $allowed): void
+    private function assertRevisionChoice(Setting $package, bool $allowed): array
     {
         $items = $this->getJson('/api/customer-packages/'.$package->value['id'])->assertOk()->json('data.tasks');
         $item = collect($items)->firstWhere('id', self::ID);
@@ -605,7 +605,50 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->assertSame($allowed, $item['canRequestRevision'] ?? false);
         if ($allowed) $this->assertSame(5, $item['version']);
         else $this->assertArrayNotHasKey('version', $item);
-        foreach (['socialFlow','followUp','workChat','history','attachments'] as $key) $this->assertArrayNotHasKey($key, $item);
+        foreach (['socialFlow','followUp','workChat','history','attachments','workTiming'] as $key) $this->assertArrayNotHasKey($key, $item);
+        return $item;
+    }
+
+    public function test_marketing_manager_can_identify_the_completed_reel_without_opening_its_task(): void
+    {
+        $package = $this->finishedPackage();
+        $task = $this->task();
+        $task->update(['data'=>['taskNo'=>'TASK/00474'] + $task->data]);
+        $this->signInForPackage('MARKETING');
+        $item = $this->assertRevisionChoice($package, true);
+        $this->assertTrue($item['done']);
+        $this->assertFalse($item['canOpen']);
+        $this->assertSame('TASK/00474', $item['taskNo']);
+        $this->assertSame('Reel 1', $item['title']);
+        $this->getJson('/api/tasks/'.rawurlencode(self::ID))->assertNotFound();
+
+        $this->signInForPackage('OTHER');
+        $restricted = $this->assertRevisionChoice($package, false);
+        $this->assertFalse($restricted['canOpen']);
+        $this->assertSame('', $restricted['title']);
+    }
+
+    public function test_completed_package_title_grant_does_not_include_other_clients_or_active_private_tasks(): void
+    {
+        $package = $this->finishedPackage(reels: 3);
+        $base = $this->task()->data;
+        foreach (['OTHER-CLIENT', 'ACTIVE'] as $id) {
+            $status = $id === 'ACTIVE' ? 'in_progress' : 'completed';
+            $fields = $id === 'ACTIVE'
+                ? ['employeeState'=>'working', 'assigneeId'=>'E-DESIGNER', 'assignee'=>'DESIGNER', 'department'=>'التصميم']
+                : ['customerId'=>'another-client'];
+            Task::create(['id'=>$id, 'status'=>$status, 'department'=>$fields['department'] ?? 'المهمات',
+                'data'=>['id'=>$id, 'title'=>'Private '.$id, 'status'=>$status] + $fields + $base]);
+        }
+        $this->signInForPackage('MARKETING');
+        $tasks = $this->getJson('/api/customer-packages/'.$package->value['id'])->assertOk()->json('data.tasks');
+        $rows = array_column($tasks, null, 'id');
+        $this->assertSame('Reel 1', $rows[self::ID]['title']);
+        foreach (['OTHER-CLIENT', 'ACTIVE'] as $id) {
+            $this->assertFalse($rows[$id]['canOpen']);
+            $this->assertSame('', $rows[$id]['title']);
+            $this->assertSame('', $rows[$id]['assignee']);
+        }
     }
 
     public function test_marketing_manager_reopens_only_the_same_task_once_and_preserves_publication_and_package(): void
@@ -825,7 +868,9 @@ final class SocialSubtaskFlowTest extends TestCase
         $package = $this->finishedPackage(reels: 1);
         $this->assertDatabaseCount('invoices', 0);
         $this->signIn('MARKETING');
-        $this->assertRevisionChoice($package, false);
+        $item = $this->assertRevisionChoice($package, false);
+        $this->assertSame('Reel 1', $item['title']);
+        $this->assertFalse($item['canOpen']);
         $this->postJson(self::REVISION, $this->revisionInput())->assertConflict();
         $this->signIn('ADMIN');
         $this->getJson(self::REOPEN.'-options')->assertConflict();
@@ -1034,6 +1079,93 @@ final class SocialSubtaskFlowTest extends TestCase
         $this->command('complete')->assertOk();
         $this->assertSame('199.99', Setting::findOrFail($key)->value['spentAmount']);
         $this->assertSame('in_progress', $parent->fresh()->status);
+    }
+
+    private function publishedPackageForHandoff(): Setting
+    {
+        $id = (string) Str::ulid();
+        $package = Setting::create(['id' => '_mosh_private_customer_package_'.$id, 'version' => 1, 'value' => [
+            'id' => $id, 'customerId' => 'CLIENT', 'name' => 'Page', 'number' => 'PKG-01',
+            'budget' => '200.00', 'currency' => 'EUR', 'targets' => ['post' => 0, 'reel' => 1, 'story' => 0],
+            'createdAt' => now()->toIso8601String(),
+        ]]);
+        $parent = Task::findOrFail('PARENT');
+        $parent->update(['data' => ['customerPackageId' => $id, 'packageItemType' => 'reel'] + $parent->data]);
+        $this->createTask()->assertCreated();
+        $this->signIn('KEY');
+        $this->taskHandoff(self::PUBLISHING, 'E-FIRAS')->assertOk();
+        $this->signIn('FIRAS');
+        $this->command('publish', ['spentAmount' => '10.00'])->assertOk();
+        $this->assertStage('published', self::MARKETING, 'E-KEY');
+        $this->signIn('KEY');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.handoffAvailable', true);
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['complete']);
+        return $package->fresh();
+    }
+
+    public function test_post_publication_package_delivery_can_be_confirmed_without_another_charge(): void
+    {
+        $package = $this->publishedPackageForHandoff();
+        $original = $this->task();
+        $this->signIn('MARKETING');
+        $this->taskHandoff('التصميم', 'E-DESIGNER')->assertForbidden();
+        $this->assertSame($original->version, $this->task()->version);
+        $this->signIn('KEY');
+        $this->taskHandoff('التصميم')->assertOk();
+        $this->assignWorker('التصميم', 'WALID', 'DESIGNER');
+        $this->command('complete')->assertForbidden();
+        $this->updateTask(['employeeState' => 'received'])->assertOk();
+        $this->travel(5)->minutes();
+        $this->command('send_requester')->assertOk();
+        $this->assertStage('published', self::MARKETING, 'E-KEY');
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['complete'])
+            ->assertJsonPath('data.spentAmount', '10.00')->assertJsonPath('data.currency', 'EUR');
+        $this->command('complete', ['version' => $original->version])->assertConflict();
+        $this->command('complete')->assertOk();
+        $completed = $this->task();
+        $this->assertSame('completed', $completed->status);
+        foreach (['publishedAt', 'publishedBy', 'publisherId', 'publisherName', 'spentAmount', 'currency'] as $field) {
+            $this->assertSame($original->data['socialFlow'][$field], $completed->data['socialFlow'][$field]);
+        }
+        $this->assertSame($original->data['workChat'], $completed->data['workChat']);
+        $this->assertSame($package->version, $package->fresh()->version);
+        $this->assertSame('10.00', $package->fresh()->value['spentAmount']);
+        $this->assertContains('E-FIRAS', array_column($completed->data['workTiming']['approvedExecutions'], 'employeeId'));
+        $this->assertContains($this->taskHandoff('التصميم', 'E-DESIGNER')->status(), [403, 404]);
+    }
+
+    public function test_post_publication_package_handoff_can_publish_again_for_only_the_extra_spend(): void
+    {
+        $package = $this->publishedPackageForHandoff();
+        $this->taskHandoff('التصميم', 'E-DESIGNER')->assertOk();
+        $this->assertStage('production', 'التصميم', 'E-DESIGNER');
+        $this->signIn('DESIGNER');
+        $this->taskHandoff(self::MARKETING, 'E-KEY')->assertOk();
+        $this->assertStage('published', self::MARKETING, 'E-KEY');
+        $this->signIn('KEY');
+        $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.handoffAvailable', true);
+        $this->taskHandoff(self::PUBLISHING, 'E-SHARIF')->assertOk();
+        $this->assertStage('publishing', self::PUBLISHING, 'E-SHARIF');
+        $this->assertSame($package->version, $package->fresh()->version);
+        $this->signIn('SHARIF');
+        $this->detail()->assertOk()->assertJsonPath('data.packageBudget.remainingAmount', '190.00');
+        $publish = ['spentAmount' => '2.50', 'version' => $this->task()->version, 'requestId' => (string) Str::uuid()];
+        $this->command('publish', $publish)->assertOk();
+        $this->command('publish', $publish)->assertOk();
+        $this->assertStage('published', self::MARKETING, 'E-KEY');
+        $this->signIn('KEY');
+        $this->detail()->assertOk()->assertJsonPath('data.actions', ['complete'])
+            ->assertJsonPath('data.spentAmount', '2.50')->assertJsonPath('data.packageBudget.remainingAmount', '187.50');
+        $this->command('complete')->assertOk();
+        $completed = $this->task();
+        $this->assertSame('completed', $completed->status);
+        $this->assertSame('U-SHARIF', $completed->data['socialFlow']['publishedBy']);
+        $this->assertSame('12.50', $package->fresh()->value['spentAmount']);
+        $this->assertSame(1, Task::where('parent_id', 'PARENT')->count());
+        $credited = array_column($completed->data['workTiming']['approvedExecutions'], 'employeeId');
+        $this->assertContains('E-FIRAS', $credited);
+        $this->assertContains('E-SHARIF', $credited);
     }
 
     public function test_published_subtask_uses_the_package_from_its_parent_and_only_charges_once(): void

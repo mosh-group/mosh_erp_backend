@@ -277,21 +277,11 @@ final class TaskExecutionClock
                 $w['approvedExecutions'][] = self::executionSnapshot($old, $ms);
             }
             $w['finishedAt'] = $ms;
-            $w['confirmedExecution'] = array_replace(self::executionSnapshot($old, self::epoch($flow['publishedAt'])), [
-                'department' => SocialSubtaskFlow::PUBLISHING,
-                'employeeId' => $flow['publisherId'], 'employeeName' => $flow['publisherName'],
-            ]);
+            self::creditPublishers($w, $old, $flow, publisherFinishes: true);
         } elseif ($state === 'finished' && ($old['socialFlow']['stage'] ?? '') === 'published'
             && ($d['socialFlow']['stage'] ?? '') === 'completed') {
             // Only the Marketing confirmation approves both contributions. No extra work session.
-            $flow = $old['socialFlow'];
-            $publisher = self::executionSnapshot($old, self::epoch($flow['publishedAt']));
-            $publisher['department'] = SocialSubtaskFlow::PUBLISHING;
-            $publisher['employeeId'] = $flow['publisherId'];
-            $publisher['employeeName'] = $flow['publisherName'];
-            $w['approvedExecutions'] = array_values(array_filter($w['approvedExecutions'] ?? [],
-                fn ($entry) => ($entry['employeeId'] ?? '') !== $flow['publisherId']));
-            $w['approvedExecutions'][] = $publisher;
+            self::creditPublishers($w, $old, $old['socialFlow'], publisherFinishes: false);
             $w['finishedAt'] = $ms;
             $w['confirmedExecution'] = self::executionSnapshot($old, $ms);
         } elseif ($state === 'submitted' && $prior !== 'submitted') {
@@ -304,6 +294,28 @@ final class TaskExecutionClock
         // Drop competing aliases after canonicalization; the audit log retains the original row.
         foreach (['active_started_at','activeSession','active_session','total_ms','totalSeconds','total_seconds'] as $key) unset($w[$key]);
         $w['clockVersion']='server-r7';$d['workTiming']=$w;
+    }
+
+    /** Marketing confirms all reports together. Credit each publisher once for this task. */
+    private static function creditPublishers(array &$timing, array $task, array $flow, bool $publisherFinishes): void
+    {
+        $publishers = [];
+        foreach ([...($flow['previousPublications'] ?? []), $flow] as $report) {
+            $publishers[$report['publisherId']] = array_replace(self::executionSnapshot($task, self::epoch($report['publishedAt'])), [
+                'department'=>SocialSubtaskFlow::PUBLISHING,
+                'employeeId'=>$report['publisherId'], 'employeeName'=>$report['publisherName'],
+            ]);
+        }
+        // For ordinary tasks the normal completion hook records the final publisher.
+        // For marketing tasks it records the Marketing recipient instead.
+        if ($publisherFinishes) {
+            $timing['confirmedExecution'] = $publishers[$flow['publisherId']];
+            unset($publishers[$flow['publisherId']]);
+        }
+        if (!$publishers) return;
+        $other = array_filter($timing['approvedExecutions'] ?? [], fn ($row) =>
+            ($row['department'] ?? '') !== SocialSubtaskFlow::PUBLISHING || !isset($publishers[$row['employeeId'] ?? '']));
+        $timing['approvedExecutions'] = [...array_values($other), ...array_values($publishers)];
     }
 
     private static function executionSnapshot(array $task, ?int $completedAt): array

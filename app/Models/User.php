@@ -322,6 +322,7 @@ class User extends LaravelUser implements Authenticatable
                 array_map(fn ($permission) => $this->globalPermission($permission), self::ZKTECO_HR_READ_PERMISSIONS)),
             'manageExternalContacts'=>\App\Support\ExternalContactDirectory::canManage($this),
             'canAccessPublishingCalendar'=>\App\Support\PublishingCalendar::canAccess($this),
+            ...\App\Support\PublishingPaymentCards::permissions($this),
             'canAccessCompanyFollowup'=>\App\Support\CompanyFollowup::canAccess($this),
             'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
             'canReceiveSocialTasks'=>SocialSubtaskFlow::canReceiveSocialTasks($this),

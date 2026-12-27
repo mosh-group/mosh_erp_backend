@@ -3,11 +3,13 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\{AuthController,AccountController,BootstrapController,ResourceController,TransactionController,FileController,ReportController,ZktecoAdminController,PlatformProgramController};
 use App\Http\Controllers\WebPushSubscriptionController;
 use App\Http\Controllers\PublishingCalendarController;
+use App\Http\Controllers\PublishingPaymentCardController;
 use App\Http\Controllers\PackagePromotionCardController;
 use App\Http\Controllers\CompanyFollowupController;
 use App\Http\Controllers\CustomerPackageController;
 use App\Http\Controllers\HandbookController;
 use App\Http\Controllers\PersonalReminderController;
+use App\Http\Controllers\ClientWaitingController;
 use App\Http\Controllers\DirectWorkReviewController;
 use App\Http\Controllers\DirectWorkChargeController;
 Route::prefix('api')->group(function () {
@@ -31,6 +33,17 @@ Route::prefix('api')->group(function () {
             Route::get('{year}/{month}', 'show')->where($period);
             Route::put('{year}/{month}', 'save')->where($period);
             Route::delete('{year}/{month}', 'delete')->where($period);
+        });
+        Route::prefix('publishing-payment-cards')->controller(PublishingPaymentCardController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::get('options', 'options');
+            Route::get('history', 'history');
+            Route::get('{cardId}', 'show')->whereUlid('cardId');
+            Route::post('/', 'store');
+            Route::post('{cardId}/entries', 'addEntry')->whereUlid('cardId');
+            Route::post('{cardId}/fee', 'changeFee')->whereUlid('cardId');
+            Route::post('{cardId}/opening', 'opening')->whereUlid('cardId');
+            Route::post('{cardId}/exchange', 'exchange')->whereUlid('cardId');
         });
         Route::prefix('publishing-calendar/promotion-cards')->controller(PackagePromotionCardController::class)->group(function () {
             Route::get('/', 'index');
@@ -112,6 +125,7 @@ Route::prefix('api')->group(function () {
         Route::post('customer-packages', [CustomerPackageController::class, 'store']);
         Route::post('customer-packages/{id}/pricing', [CustomerPackageController::class, 'pricing'])->whereUlid('id');
         Route::post('customer-packages/{id}/invoice-draft', [CustomerPackageController::class, 'invoiceDraft'])->whereUlid('id');
+        Route::post('customer-packages/{id}/finish', [CustomerPackageController::class, 'finish'])->whereUlid('id');
         Route::post('customer-packages/{id}/archive', [CustomerPackageController::class, 'archive'])->whereUlid('id');
         Route::get('marketing/task-tracking', \App\Http\Controllers\MarketingTaskTrackingController::class);
         Route::get('platform/programs', [PlatformProgramController::class, 'index']);
@@ -134,8 +148,11 @@ Route::prefix('api')->group(function () {
         Route::get('reports/{report}',[ReportController::class,'report']);
         Route::post('task-views/reserve', \App\Http\Controllers\TaskIdReservationController::class);
         Route::get('task-views/summary', [ResourceController::class, 'taskSummary']);
+        Route::get('task-views/department-activity', \App\Http\Controllers\DepartmentActivityController::class);
         Route::get('task-views/company', [ResourceController::class, 'companyTasks']);
         Route::get('task-views/mine', [ResourceController::class, 'ownTasks']);
+        Route::get('task-views/client-waiting', [ClientWaitingController::class, 'index']);
+        Route::post('task-views/client-waiting', [ClientWaitingController::class, 'update']);
         Route::post('task-views/mine', [ResourceController::class, 'createOwnTask']);
         Route::get('task-views/completed', [ResourceController::class, 'completedOwnTasks']);
         Route::get('task-views/family/{id}', [ResourceController::class, 'taskFamily'])->where('id', '.*');

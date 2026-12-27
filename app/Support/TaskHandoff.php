@@ -62,6 +62,14 @@ final class TaskHandoff
                 && ($task['assigneeId'] ?? '') === (string) $actor->employee_id;
         }
         $task = self::normalize($actor,$task);
+        if (($task['socialFlow']['stage'] ?? $task['followUp']['stage'] ?? '') === 'published') {
+            // Only the Marketing recipient who can close the task may send it on instead.
+            if (($task['employeeState'] ?? '') !== 'new' || ($task['department'] ?? '') !== self::MARKETING
+                || ($task['assigneeId'] ?? '') !== (string) $actor->employee_id) return false;
+            return !empty($task['socialFlow'])
+                ? in_array('complete', SocialSubtaskFlow::actions($actor, $task), true)
+                : in_array('confirm_published', TaskFollowUp::actions($actor, $task), true);
+        }
         if ($flow = $task['socialFlow'] ?? []) {
             if (($flow['stage'] ?? '') === 'publishing') {
                 return in_array('publish', SocialSubtaskFlow::actions($actor, $task), true);
@@ -77,7 +85,7 @@ final class TaskHandoff
         }
         if (!BusinessRules::taskEmployeeEligible($actor->employee, $task['department'] ?? '')
             || !ManagerTaskDistribution::ordinary($task) || !empty($task['followUp']['pendingReviews'])
-            || in_array($task['followUp']['stage'] ?? '', ['published','completed'], true)) return false;
+            || ($task['followUp']['stage'] ?? '') === 'completed') return false;
         if (TaskFollowUp::publishingRoute($task['followUp'] ?? [])) {
             return in_array('publish', TaskFollowUp::actions($actor, $task), true);
         }
@@ -159,7 +167,7 @@ final class TaskHandoff
         $teams = TaskOpinion::publishing($source) ? [] : self::teams($actor, $source, $social, opinion: self::isOpinion($task));
         TaskOpinion::recipients($actor, $task, $source, $teams);
         $from = $flow['opinionFrom'] ?? $flow['handoffFrom'] ?? null;
-        if (!$from && !empty($flow['senderId']) && !empty($flow['senderDepartment'])) {
+        if (!$from && !empty($flow['senderId']) && !empty($flow['senderDepartment']) && ($flow['stage'] ?? '') !== 'published') {
             $from = ['id'=>$flow['senderId'],'department'=>$flow['senderDepartment'],
                 'name'=>$flow['senderName'] ?? ManagerTaskDistribution::managerName($flow['senderId'])];
         }
@@ -247,7 +255,7 @@ final class TaskHandoff
             'marketingEmployeeId'=>$owner, 'previousMarketingEmployeeId'=>CustomerPackages::marketingOwner($task),
             'previousCompletion'=>array_intersect_key($task, array_flip(['completedBy','completedAt','followUpFromDepartment'])),
             'previousPublication'=>array_intersect_key($task['socialFlow'] ?? $task['followUp'] ?? [],
-                array_flip(['publishedBy','publisherId','publisherName','publishedAt','spentAmount','currency'])),
+                array_flip(['publishedBy','publisherId','publisherName','publishedAt','spentAmount','currency','previousPublications'])),
             'text'=>'أعاد فتح المهمة للتعديل وأسندها إلى '.$name.' — '.$department."\n".$reason,
         ];
         $patch = self::patch($actor, $source, $department, $employee, $name, $reason, $event);

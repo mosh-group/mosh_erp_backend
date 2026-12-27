@@ -137,11 +137,44 @@ final class CustomerPackages
             $package = self::find($id, $archived);
             $detail = self::project([$package], $actor, true)[0];
             if (!$archived) self::addRevisionActions($actor, $detail);
+            if (!$archived && !isset($detail['finishedAt']) && self::allDelivered($detail['targets'], $detail['counts'])
+                && self::canFinish($actor)) {
+                $detail['finishVersion'] = $package['_version'];
+            }
             if (!$archived && Cancellation::isGeneralManager($actor)) {
                 $detail['archivePreview'] = self::preview($package, self::taskTree($id));
             }
             return $detail;
         });
+    }
+
+    private static function canFinish(User $actor): bool
+    {
+        return self::permissions($actor)['view'] && ($actor->root() || $actor->role_id === 'role_admin'
+            || ManagerTaskDistribution::canDistribute($actor, SocialSubtaskFlow::MARKETING));
+    }
+
+    /** Move a completed agreement out of the current list without touching tasks or invoices. */
+    public static function finish(User $actor, string $id, array $input): array
+    {
+        abort_unless(self::canFinish($actor), 403);
+        $values = Validator::make($input, [
+            'requestId' => 'required|string', 'version' => 'required|integer|min:1',
+        ])->validate();
+        R19Store::commit($actor, 'customer-packages:finish:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
+            abort_unless(self::canFinish($actor), 403);
+            $package = self::find($id);
+            abort_if(isset($package['finishedAt']) || $package['_version'] !== (int) $values['version'],
+                409, 'تغيّرت الباقة. حدّث التفاصيل قبل الإنهاء.');
+            ['counts' => $counts] = self::progress([$id]);
+            abort_unless(self::allDelivered($package['targets'], $counts[$id]), 409, 'أكمل جميع بنود الباقة ومهامها قبل الإنهاء.');
+            $finish = ['finishedAt' => now()->toIso8601String(), 'finishedBy' => $actor->name];
+            R19Store::put(self::PREFIX.$id, $package + $finish, $package['_version']);
+            Audit::record($actor, 'marketing', 'customer-packages', $id, 'finish', null, $finish, $tx);
+            return ['id' => $id];
+        });
+
+        return self::show($actor, $id);
     }
 
     /** Only roots carry the package ID. Follow parent_id through shared teams and ordinary subtasks. */
@@ -455,13 +488,22 @@ final class CustomerPackages
         return true;
     }
 
+    private static function allDelivered(array $targets, array $counts): bool
+    {
+        if (array_sum($targets) < 1) return false;
+        foreach (self::TYPES as $type) {
+            if ($counts[$type]['created'] !== $targets[$type] || $counts[$type]['done'] !== $targets[$type]) return false;
+        }
+        return true;
+    }
+
     /** Use the same live approvals (including child work) for display and reopening. */
     private static function progress(array $ids, bool $details = false): array
     {
         $counts = array_fill_keys($ids, array_fill_keys(self::TYPES, ['created' => 0, 'done' => 0]));
         // Keep chat histories, attachments and billing data out of both projections.
         $fields = ['customerPackageId', 'packageItemType', 'employeeState', 'returnedForRevision', 'sharedDistributionRoot'];
-        if ($details) array_push($fields, 'title', 'department', 'assignee', 'assigneeId', 'taskNo', 'number');
+        if ($details) array_push($fields, 'title', 'customerId', 'department', 'assignee', 'assigneeId', 'taskNo', 'number');
         $columns = ['id', 'status', 'data->socialFlow->stage as socialStage',
             ...array_map(fn ($field) => "data->$field as $field", $fields)];
         $query = self::linkedTasks($ids);
@@ -507,7 +549,16 @@ final class CustomerPackages
 
         ['counts' => $counts, 'rows' => $rows, 'approved' => $approved, 'blocked' => $blocked] =
             self::progress(array_keys($items), $details);
-        foreach ($counts as $id => $values) $items[$id]['counts'] = $values;
+        foreach ($counts as $id => $values) {
+            $items[$id]['counts'] = $values;
+            // Surface incomplete work in the current list even if a deliverable was removed later.
+            if (isset($items[$id]['finishedAt']) && !self::allDelivered($items[$id]['targets'], $values)) {
+                unset($items[$id]['finishedAt'], $items[$id]['finishedBy']);
+            }
+        }
+        // The marketing manager can identify completed deliverables even after
+        // they leave Marketing. Opening a task still requires its own permission.
+        $canIdentifyCompleted = $details && $approved && self::canManageRevisions($viewer);
         if ($details) foreach ($rows as $row) {
             $id = $row->customerPackageId;
             $type = $row->packageItemType;
@@ -515,10 +566,11 @@ final class CustomerPackages
             $done = isset($approved[$row->id]);
             $task['department'] = $row->department;
             $canOpen = RecordAccess::readable($viewer, 'tasks', $task, 'details');
+            $showTitle = $canOpen || ($done && $canIdentifyCompleted && $task['customerId'] === $items[$id]['customerId']);
             $items[$id]['tasks'][] = [
                 'id' => (string) $row->id,
-                'taskNo' => (string) ($task['taskNo'] ?? $task['number'] ?? $row->id),
-                'title' => $canOpen ? $task['title'] : '',
+                'taskNo' => (string) (($task['taskNo'] ?? '') ?: (($task['number'] ?? '') ?: $row->id)),
+                'title' => $showTitle ? $task['title'] : '',
                 'department' => $task['department'],
                 'assignee' => $canOpen ? ($task['assignee'] ?? '') : '',
                 'status' => $row->status,
@@ -536,12 +588,9 @@ final class CustomerPackages
                     $items[$id]['billingStatus'] = $invoices[$id]['status'] === 'posted' ? 'invoiced' : 'draft';
                     continue;
                 }
-                if ($item['billingStatus'] !== 'pending' || isset($blocked[$id]) || array_sum($item['targets']) < 1) continue;
-                foreach (self::TYPES as $type) {
-                    $counts = $item['counts'][$type];
-                    if ($counts['created'] !== $item['targets'][$type] || $counts['done'] !== $counts['created']) continue 2;
+                if ($item['billingStatus'] === 'pending' && !isset($blocked[$id]) && self::allDelivered($item['targets'], $item['counts'])) {
+                    $items[$id]['billingStatus'] = 'ready';
                 }
-                $items[$id]['billingStatus'] = 'ready';
             }
         }
         return array_values($items);

@@ -248,7 +248,7 @@ class RecordAccess
         foreach ($documents as $index => &$document) {
             $roster = $document['executionRoster'] ?? null;
             unset($document['executionRoster'], $document['followUpEmployees'], $document['transferEmployees']);
-            unset($document['approvedInvoiceId']);
+            unset($document['approvedInvoiceId'], $document['pendingPublication']);
             if (($document['pricingStatus'] ?? '') === 'approved') $approved[] = $document['id'];
             unset($document['handoffAvailable'], $document['managerRoutingAvailable']);
             if (ManagerTaskRouting::available($u, $document)) $document['managerRoutingAvailable'] = true;

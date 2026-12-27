@@ -455,6 +455,8 @@ class BusinessRules
         }
         TaskPricing::observe($a, $old, $d);
         TaskExecutionClock::recordApprovedExecution($old, $d);
+        // Credit the actual delivery before returning the task to Marketing for confirmation.
+        PostPublication::observe($a, $old, $d);
     }
     // Distributing one deliverable does not turn it into another billable package.
     public static function legacyAccountingPackage(array $task): bool

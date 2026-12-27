@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,Role,Employee,Setting};
-use App\Support\{AccountAccess,Audit,PersonalReminders};
+use App\Support\{AccountAccess,Audit,ClientWaiting,PersonalReminders};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -137,7 +137,10 @@ class AccountController extends Controller
             if ($kind==='roles') abort_if($row->protected || $row->users()->exists(),409,'الدور محمي أو مستخدم.');
             else abort_if($row->root() || $id===$r->user()->id,403);
             Audit::record($r->user(),'security',$kind,$id,'delete',$row->document()); $row->delete();
-            if ($row instanceof User) PersonalReminders::forget($row);
+            if ($row instanceof User) {
+                PersonalReminders::forget($row);
+                ClientWaiting::forget($row);
+            }
         });
         return $this->ok(null);
     }

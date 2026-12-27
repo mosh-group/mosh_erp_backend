@@ -741,6 +741,7 @@ final class SocialSubtaskFlow
             abort_unless(in_array($input['command'], $actions, true), 403, 'هذا الإجراء غير متاح لك في هذه المرحلة.');
             if ($input['command'] === 'publish') {
                 $input = array_replace($input, CustomerPackages::recordPublication($actor, $task, $input, $tx));
+                PublishingPaymentCards::recordFunding($actor, $task, $input, $tx);
             }
             $patch = self::handoff($actor, $task, $input);
             $changes = [CommandContext::run(self::COMMAND, $id, fn () => Records::change($actor, [
@@ -1074,7 +1075,8 @@ final class SocialSubtaskFlow
         $patch = [
             'department' => $department, 'assigneeId' => $id, 'assignee' => $name,
             'assignmentMode' => $id === '' ? 'manager' : 'direct',
-            'employeeState' => $command === 'claim' ? 'received' : 'new',
+            // Claiming a shared confirmation selects its recipient without starting a new work phase.
+            'employeeState' => $command === 'claim' && empty($task['pendingPublication']) ? 'received' : 'new',
             'returnedForRevision' => false, 'reviewManager' => '', 'socialFlow' => $flow,
             'history' => [...($task['history'] ?? []), ['text' => $history]],
         ];

@@ -161,6 +161,10 @@ final class R19Notifications
         $opinionReturn = $assignment && !empty($task['returnedForRevision']) && TaskHandoff::isOpinion($previous ?? []);
         $handoff = $opinionReturn ? ['مهمة معادة للمتابعة · ', 'راجع رأي مدير القسم ثم اختر «استلام التعديل».']
             : ($assignment ? self::followUpHandoff($task) ?? self::productionHandoff($previous, $task) : null);
+        if ($assignment && ($task['socialFlow']['stage'] ?? $task['followUp']['stage'] ?? '') === 'published'
+            && $previous && ($previous['department'] ?? '') !== SocialSubtaskFlow::PUBLISHING) {
+            $handoff = ['عادت المهمة بعد النشر · ', 'راجع العمل الإضافي ثم حوّل المهمة أو أكّد الإنهاء.'];
+        }
         $urgent = $assignment && self::isUrgentTask($task);
         if ($urgent && !$handoff) {
             // Ordinary urgent assignments already have a notice in sourceRows.

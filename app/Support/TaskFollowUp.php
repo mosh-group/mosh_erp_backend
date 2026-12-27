@@ -458,13 +458,14 @@ final class TaskFollowUp
                 abort_unless(in_array($input['command'], self::actions($actor, $task), true), 403,
                     'هذا الإجراء غير متاح لك في المرحلة الحالية.');
                 $patch = self::transition($actor, $task, $input);
+                if ($input['command'] === 'publish') PublishingPaymentCards::recordFunding($actor, $task, $input, $tx);
                 $change = CommandContext::run(self::COMMAND, $id, fn () => Records::change($actor, [
                     'resource' => 'tasks', 'id' => $id, 'action' => 'update',
                     'version' => $row->version, 'data' => $patch,
                 ], $tx));
                 $changes = [$change];
                 BusinessRules::afterTransaction($actor, $changes, $tx);
-                return ['id' => $id, 'stage' => $patch['followUp']['stage']];
+                return ['id' => $id, 'stage' => $change['after']['followUp']['stage']];
             });
         $task = Task::findOrFail($id)->document();
         return $result + ['task' => RecordAccess::readable($actor, 'tasks', $task, 'details')

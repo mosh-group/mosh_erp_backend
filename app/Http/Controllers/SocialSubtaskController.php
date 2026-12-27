@@ -38,6 +38,9 @@ final class SocialSubtaskController extends Controller
                     ? ['regex:/[^\s\p{C}]/u'] : [])],
             'spentAmount' => ['required_if:command,publish', 'prohibited_unless:command,publish', 'string', CustomerPackages::AMOUNT_FORMAT],
             'currency' => 'prohibited_unless:command,publish|in:'.CustomerPackages::CURRENCIES,
+            'paymentCardId' => 'prohibited_unless:command,publish|required_with:paymentFeeBps|string|ulid',
+            'paymentFeeBps' => 'prohibited_unless:command,publish|required_with:paymentCardId|integer:strict|between:0,10000',
+            'paymentUsdRateMicros' => 'prohibited_unless:command,publish|integer:strict|between:1,9999999',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
         ], [

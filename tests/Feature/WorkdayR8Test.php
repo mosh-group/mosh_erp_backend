@@ -83,11 +83,85 @@ class WorkdayR8Test extends TestCase
         $this->assertSame('2026-09-29',$this->report()['date']);
     }
     public function test_reassigned_task_retains_only_my_historical_intervals(): void {
+        $task = Task::findOrFail('T-QA-E1');
+        $task->update(['data'=>['taskNo'=>'TASK/00469'] + $task->data]);
         $this->task(['employeeState'=>'received']);$this->task(['employeeState'=>'working']);$this->step(600);$this->task(['employeeState'=>'paused']);
-        $r=Task::find('T-QA-E1');$d=$r->data;$d['assigneeId']='QA-E2';$d['assignee']='QA-E2';
-        $d['workTiming']['sessions'][]=['workerId'=>'QA-E2','startAt'=>$this->clock,'endAt'=>$this->clock+300000];
-        $r->update(['data'=>$d,'employee_id'=>'QA-E2']);$this->step(300);$w=$this->report();
+        $d = $task->refresh()->data;
+        $d['assigneeId'] = $d['assignee'] = 'QA-E2';
+        // Some handoffs only retain the customer's reference on the task.
+        unset($d['customer']);
+        $d['customerId'] = 'QA-C';
+        $d['description'] = 'Private details';
+        $d['workChat'][] = ['text'=>'Private message'];
+        $d['attachments'] = [['name'=>'Private file']];
+        // The worker ID, not a matching display name, owns the later session.
+        $d['workTiming']['sessions'][] = ['workerId'=>'QA-E2','worker'=>'QA-E1',
+            'startAt'=>$this->clock,'endAt'=>$this->clock+300000];
+        $task->update(['data'=>$d,'employee_id'=>'QA-E2','customer_id'=>null]);
+        $this->step(300);
+        $this->getJson('/api/tasks/'.$task->id)->assertNotFound();
+        $w = $this->report();
         $this->assertSame(10,$this->minutes($w,'task'));$this->assertCount(1,$w['activities']);
+        $row = $w['activities'][0];
+        $this->assertSame($task->id, $row['taskId']);
+        $this->assertSame('Test Task', $row['taskTitle']);
+        $this->assertSame('TASK/00469', $row['taskNo']);
+        $this->assertSame('QA Client', $row['customer']);
+        $this->assertEmpty(array_intersect_key($row, array_flip([
+            'description','workChat','attachments','assignee','workTiming','customerId',
+        ])));
+        $this->assertStringNotContainsString('Private', json_encode($w, JSON_THROW_ON_ERROR));
+        $this->getJson('/api/tasks/'.$task->id)->assertNotFound();
+        $this->patchJson('/api/tasks/'.$task->id, ['_version'=>$task->version, 'employeeState'=>'working'])->assertForbidden();
+        $this->login('qa-e2');
+        $this->assertSame(5, $this->minutes($this->report(), 'task'));
+    }
+    public function test_renamed_task_uses_my_execution_snapshot_not_the_new_assignees_labels(): void {
+        $task = Task::findOrFail('T-QA-E2');
+        $mine = ['employeeId'=>'QA-E1', 'title'=>'غلاف المعرض', 'taskNo'=>'TASK/00468',
+            'customer'=>'العميل الأول', 'completedAt'=>$this->clock-30000];
+        $other = ['employeeId'=>'QA-E2', 'title'=>'Private title', 'taskNo'=>'Private number',
+            'customer'=>'Private client', 'completedAt'=>$this->clock];
+        $task->update(['data'=>[
+            'title'=>'Private renamed task', 'taskNo'=>'Private new number', 'customer'=>'Private new client',
+            'workTiming'=>['clockVersion'=>'server-r7', 'sessions'=>[[
+                'workerId'=>'QA-E1', 'startAt'=>$this->clock-180000, 'endAt'=>$this->clock-60000,
+            ]], 'approvedExecutions'=>[$mine,$other], 'confirmedExecution'=>$other],
+        ] + $task->data]);
+        $report = $this->report();
+        $this->assertSame(2, $this->minutes($report, 'task'));
+        $row = $report['activities'][0];
+        $this->assertSame($mine['title'], $row['taskTitle']);
+        $this->assertSame($mine['taskNo'], $row['taskNo']);
+        $this->assertSame($mine['customer'], $row['customer']);
+        $this->assertStringNotContainsString('Private', json_encode($report, JSON_THROW_ON_ERROR));
+    }
+    public function test_live_primary_and_shared_background_show_task_labels_for_my_clocks_only(): void {
+        $main = Task::findOrFail('T-QA-E1');
+        $main->update(['data'=>['taskNo'=>'TASK/00001'] + $main->data]);
+        $this->task(['employeeState'=>'received']);
+        $this->task(['employeeState'=>'working']);
+        $this->step(120);
+        $shared = Task::findOrFail('T-QA-E2');
+        $shared->update(['data'=>[
+            'title'=>'تصميم مشترك', 'taskNo'=>'TASK/00002', 'customer'=>'العميل الثاني',
+            'socialFlow'=>['stage'=>'production', 'pendingProductionIds'=>['QA-E1','QA-E2'],
+                'productionTimers'=>[
+                    'QA-E1'=>['state'=>'working','activeSlot'=>'back','activeStartedAt'=>$this->clock],
+                    'QA-E2'=>['state'=>'working','activeSlot'=>'focus','activeStartedAt'=>$this->clock-60000],
+                ]],
+        ] + $shared->data]);
+        $this->step(60);
+        $w = $this->report();
+        $this->assertSame(3, $this->minutes($w,'task'));
+        $this->assertSame(['TASK/00001'], array_column($w['activities'],'taskNo'));
+        $this->assertSame('QA Client', $w['activities'][0]['customer']);
+        $this->assertCount(1, $w['backgroundActivities']);
+        $row = $w['backgroundActivities'][0];
+        $this->assertSame('تصميم مشترك', $row['taskTitle']);
+        $this->assertSame('TASK/00002', $row['taskNo']);
+        $this->assertSame('العميل الثاني', $row['customer']);
+        $this->assertSame(60000, $row['endAt'] - $row['startAt']);
     }
     public function test_archiving_and_restoring_a_paused_task_keeps_its_workday_minutes(): void {
         $this->task(['employeeState'=>'received']);$this->task(['employeeState'=>'working']);$this->step(180);$this->task(['employeeState'=>'paused']);
@@ -116,7 +190,8 @@ class WorkdayR8Test extends TestCase
         // Only legacy records can have a delete event without a surviving task.
         $id = 'T-LEGACY-DELETED';
         Audit::record(null, 'design', 'tasks', $id, 'delete', [
-            'id'=>$id, 'title'=>'Legacy task', 'department'=>'التصميم', 'assigneeId'=>'QA-E1',
+            'id'=>$id, 'title'=>'Legacy task', 'department'=>'التصميم', 'assigneeId'=>'QA-E2',
+            'number'=>'LEGACY/001', 'customer'=>'Legacy client',
             'status'=>'in_progress', 'employeeState'=>'paused',
             'workTiming'=>['sessions'=>[[
                 'workerId'=>'QA-E1', 'startAt'=>$this->clock-180000, 'endAt'=>$this->clock,
@@ -126,6 +201,9 @@ class WorkdayR8Test extends TestCase
         $report = $this->report();
         $this->assertSame(3, $this->minutes($report,'task'));
         $this->assertSame([$id], array_column($report['activities'], 'taskId'));
+        $this->assertSame('Legacy task', $report['activities'][0]['taskTitle']);
+        $this->assertSame('LEGACY/001', $report['activities'][0]['taskNo']);
+        $this->assertSame('Legacy client', $report['activities'][0]['customer']);
         $this->assertNull(Task::find($id));
     }
     public function test_duplicate_transaction_does_not_repeat_break_or_marker(): void {
