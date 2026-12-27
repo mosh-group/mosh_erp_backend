@@ -142,17 +142,54 @@ final class WorkdayReport
         }
         if ($asOf >= $dayEnd) $projection['workSlots'] = [];
         $coverage = [];
-        if (!$issues && $trackingSince !== null && $trackingSince < $cutoff) {
-            $coverage[] = ['startAt' => max($trackingSince, $dayStart), 'endAt' => $cutoff];
+        $live = $asOf >= $dayStart && $asOf < $dayEnd;
+        $workdayWindows = [];
+        if (!$issues && $trackingSince !== null && $trackingSince <= $cutoff) {
+            $from = max($trackingSince, $dayStart);
+            $coverage[] = ['startAt' => $from, 'endAt' => $cutoff, 'open' => $live];
+            $workdayWindows = self::workdayWindows((string)$employee['id'], $presence, $audit, $from, $cutoff, $asOf, $live);
         }
         return [
             'version' => 'workday-r8', 'employeeId' => (string)$employee['id'], 'date' => $date,
-            'timeZone' => $zone, 'asOf' => $asOf, 'live' => $asOf >= $dayStart && $asOf < $dayEnd,
+            'timeZone' => $zone, 'asOf' => $asOf, 'live' => $live,
             'complete' => !$issues && $trackingSince !== null && $trackingSince <= $dayStart,
             'activityAvailable' => true, 'historyPartial' => $trackingSince === null || $trackingSince > $dayStart || (bool)$issues,
             'trackingSince' => $trackingSince, 'attendance' => array_values($attendance),
-            'coverage' => $coverage, 'issues' => $issues,
+            'coverage' => $coverage, 'workdayWindows' => $workdayWindows, 'issues' => $issues,
         ] + $projection;
+    }
+
+    /** Explicit workday starts and ends are a fallback for employees without
+     * punches. Breaks keep the same startedAt. Never bridge two shifts or
+     * treat a login, task assignment or scheduled shift as a start. */
+    private static function workdayWindows(string $eid, array $presence, array $audit, int $from,
+        int $cutoff, int $asOf, bool $live): array
+    {
+        $windows = [];
+        $add = static function (array $row, ?int $end, bool $open) use (&$windows, $eid, $from, $cutoff, $asOf, $live) {
+            if ((string)($row['employeeId'] ?? '') !== $eid || !in_array($row['mode'] ?? '', ['active', 'break'], true)) return;
+            $start = TaskExecutionClock::epoch($row['startedAt'] ?? null);
+            if ($start === null || $end === null || $start > $end || $end > $asOf
+                || $end - $start > TaskExecutionClock::MAX_SESSION_MS || $start > $cutoff) return;
+            $startAt = max($from, $start);
+            $endAt = min($cutoff, $end);
+            $open = $open && $live;
+            if ($startAt < $endAt || ($open && $startAt === $endAt)) {
+                $windows[] = compact('startAt', 'endAt', 'open');
+            }
+        };
+        foreach ($audit as $event) {
+            $after = $event['after'] ?? [];
+            if (($after['mode'] ?? '') === 'off' && (string)($after['employeeId'] ?? '') === $eid
+                && is_array($event['before'] ?? null)) {
+                $add($event['before'], TaskExecutionClock::epoch($after['endedAt'] ?? null), false);
+            }
+        }
+        $current = array_filter($presence, static fn ($row) => is_array($row)
+            && (string)($row['employeeId'] ?? '') === $eid && in_array($row['mode'] ?? '', ['active', 'break'], true));
+        if (count($current) > 1) return [];
+        if ($current) $add(reset($current), $asOf, true);
+        return $windows;
     }
 
     /** Replay the same raw sessions and role changes for both reports. Only a
