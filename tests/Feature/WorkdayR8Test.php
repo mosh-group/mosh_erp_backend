@@ -59,6 +59,61 @@ class WorkdayR8Test extends TestCase
         $this->assertSame(2,$this->minutes($w,'break'));$this->assertTrue($w['activities'][0]['open']);
         $this->step(180);$this->assertSame(5,$this->minutes($this->report(),'break'));
     }
+    public function test_workday_windows_use_server_start_and_end_without_manufacturing_attendance(): void {
+        $start = $this->clock;
+        $this->presence('active');
+        $this->step(60);
+        $this->presence('break');
+        $this->step(120);
+        $this->presence('active', true);
+        $this->step(180);
+        $w = $this->report();
+        $this->assertSame([['startAt'=>$start, 'endAt'=>$this->clock, 'open'=>true]], $w['workdayWindows']);
+        $this->assertTrue($w['coverage'][0]['open']);
+        $this->assertSame(2, $this->minutes($w, 'break'));
+        $this->assertSame(3, $this->minutes($w, 'no_work'));
+        $this->presence('off');
+        $first = ['startAt'=>$start, 'endAt'=>$this->clock, 'open'=>false];
+        $this->step(7200);
+        $this->assertSame([$first], $this->report()['workdayWindows']);
+        $secondStart = $this->clock;
+        $this->presence('active');
+        $this->step(300);
+        $this->login('qa-e1');
+        $w = $this->report();
+        $this->assertSame([$first, ['startAt'=>$secondStart, 'endAt'=>$this->clock, 'open'=>true]], $w['workdayWindows']);
+        $this->assertEmpty($w['attendance']);
+        $this->assertEmpty(Employee::find('QA-E1')->data['attendanceRecords'] ?? []);
+        $this->login('qa-e2');
+        $this->assertEmpty($this->report()['workdayWindows']);
+    }
+    public function test_workday_windows_respect_day_boundaries_and_reject_stale_or_untracked_starts(): void {
+        $this->step(14 * 3600);
+        $this->postJson('/api/auth/login',['username'=>'qa-e1','password'=>'Test-only-Secret123!'])->assertOk();
+        $start = $this->clock;
+        $this->presence('active');
+        $this->step(7200);
+        $midnight = $start + 3600000;
+        $old = $this->report('2026-09-29');
+        $this->assertSame([['startAt'=>$start, 'endAt'=>$midnight, 'open'=>false]], $old['workdayWindows']);
+        $this->assertFalse($old['coverage'][0]['open']);
+        $this->assertSame([['startAt'=>$midnight, 'endAt'=>$this->clock, 'open'=>true]], $this->report()['workdayWindows']);
+        $this->step(23 * 3600);
+        $this->postJson('/api/auth/login',['username'=>'qa-e1','password'=>'Test-only-Secret123!'])->assertOk();
+        $this->assertEmpty($this->report()['workdayWindows']);
+        $this->presence('off');
+        $this->assertEmpty($this->report()['workdayWindows']);
+        $this->presence('active');
+        $this->step(120);
+        Setting::where('id', WorkdayHistory::key('QA-E1'))->delete();
+        $this->assertEmpty($this->report()['workdayWindows']);
+    }
+    public function test_ambiguous_workday_starts_cannot_authorize_idle_time(): void {
+        $p = ['employeeId'=>'QA-E1', 'startedAt'=>$this->clock - 3600000, 'mode'=>'active'];
+        $w = WorkdayReport::assemble(['id'=>'QA-E1'], '2026-09-29', 'Asia/Damascus', $this->clock,
+            [], [], [$p, ['startedAt'=>$this->clock - 1800000] + $p], [], $this->clock - 86400000);
+        $this->assertEmpty($w['workdayWindows']);
+    }
     public function test_read_does_not_create_marker_or_change_records(): void {
         Setting::where('id',WorkdayHistory::key('QA-E1'))->delete();
         $before=[Task::find('T-QA-E1')->version,WorkPresence::count(),AuditEvent::count(),Setting::count()];

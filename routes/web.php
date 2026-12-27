@@ -10,6 +10,7 @@ use App\Http\Controllers\CustomerPackageController;
 use App\Http\Controllers\HandbookController;
 use App\Http\Controllers\PersonalReminderController;
 use App\Http\Controllers\ClientWaitingController;
+use App\Http\Controllers\ReceivedTaskOrderController;
 use App\Http\Controllers\DirectWorkReviewController;
 use App\Http\Controllers\DirectWorkChargeController;
 Route::prefix('api')->group(function () {
@@ -153,6 +154,8 @@ Route::prefix('api')->group(function () {
         Route::get('task-views/mine', [ResourceController::class, 'ownTasks']);
         Route::get('task-views/client-waiting', [ClientWaitingController::class, 'index']);
         Route::post('task-views/client-waiting', [ClientWaitingController::class, 'update']);
+        Route::get('task-views/received-order', [ReceivedTaskOrderController::class, 'index']);
+        Route::post('task-views/received-order', [ReceivedTaskOrderController::class, 'update']);
         Route::post('task-views/mine', [ResourceController::class, 'createOwnTask']);
         Route::get('task-views/completed', [ResourceController::class, 'completedOwnTasks']);
         Route::get('task-views/family/{id}', [ResourceController::class, 'taskFamily'])->where('id', '.*');
