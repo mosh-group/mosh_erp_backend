@@ -2,7 +2,7 @@
 
 namespace App\Support;
 
-use App\Models\{Setting, User};
+use App\Models\{Customer, Setting, Task, User};
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
@@ -111,7 +111,51 @@ final class PublishingPaymentCards
                 'reservedCents' => 0, 'availableCents' => $entry['balanceCents'],
             ];
         }
+        self::projectFundingCustomers($entries);
         return self::summary($card) + ['entries' => $entries];
+    }
+
+    /** Keep display fallbacks separate from the original customer fields used to preview corrections. */
+    private static function projectFundingCustomers(array &$entries): void
+    {
+        $pending = [];
+        foreach ($entries as $index => $entry) {
+            if (($entry['originalKind'] ?? $entry['kind']) !== 'funding' || blank($entry['taskId'] ?? null)) continue;
+            if (blank($entry['customerId']) || blank($entry['customer'])) $pending[$index] = $entry['taskId'];
+        }
+        if (!$pending) return;
+
+        $tasks = $names = $ids = [];
+        foreach (array_chunk(array_unique($pending), 500) as $chunk) {
+            $tasks += Task::whereIn('id', $chunk)->get(['id', 'customer_id',
+                'data->customerId as linkedId', 'data->customer as linkedName'])->keyBy('id')->all();
+        }
+        foreach ($pending as $index => $taskId) {
+            $task = $tasks[$taskId] ?? null;
+            $ids[$index] = (string) ($entries[$index]['customerId'] ?: ($task?->linkedId ?: $task?->customer_id));
+        }
+        foreach (array_chunk(array_unique(array_filter($ids, 'filled')), 500) as $chunk) {
+            $names += Customer::whereIn('id', $chunk)->get(['id', 'data->name as label'])->pluck('label', 'id')->all();
+        }
+
+        foreach ($pending as $index => $taskId) {
+            $task = $tasks[$taskId] ?? null;
+            $id = $ids[$index];
+            $recorded = trim((string) $entries[$index]['customer']);
+            $taskName = trim((string) $task?->linkedName);
+            $name = trim((string) ($names[$id] ?? ''));
+            // A reassigned task cannot override the customer on a historical payment.
+            if (filled($entries[$index]['customerId'])) {
+                if ($name === '' && $id === (string) ($task?->linkedId ?: $task?->customer_id)) $name = $taskName;
+                if ($name !== '') $entries[$index]['reportCustomer'] = $name;
+                continue;
+            }
+            $label = $taskName !== '' ? $taskName : $name;
+            if ($recorded === '' && $label !== '') $entries[$index]['reportCustomer'] = $label;
+            if ($id === '' || ($recorded !== '' && $recorded !== $label)) continue;
+            if ($taskName !== '' && $name !== '' && $taskName !== $name) continue;
+            $entries[$index]['reportCustomerId'] = $id;
+        }
     }
 
     public static function create(User $actor, array $input): array

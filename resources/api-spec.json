@@ -11,6 +11,8 @@
         "name",
         "legalName",
         "industry",
+        "industryBranches",
+        "customerPrivate",
         "contact",
         "jobTitle",
         "phone",
@@ -48,9 +50,10 @@
         "type": "company",
         "active": true,
         "currency": "USD",
+        "industryBranches": [],
         "secondaryContacts": []
       },
-      "behavior": "Normalized name is unique; optional emails must be valid; contact names are required for populated secondary-contact rows. Marketing profile writes require marketing permissions; finance master fields require accounting permission. Renames retain stable customer links. Marketing plans enforce draft/rejected → review → approved/rejected and manager-only decisions.",
+      "behavior": "The designated Sales manager may create a name-only customer with customerPrivate set to true. Subsequent privacy changes use the dedicated contact endpoint. Normalized name is unique; optional emails must be valid; contact names are required for populated secondary-contact rows. Marketing profile writes require marketing permissions; finance master fields require accounting permission. Renames retain stable customer links. Marketing plans enforce draft/rejected → review → approved/rejected and manager-only decisions.",
       "source": "02,19,24,34,40,41",
       "mode": "array",
       "delete": true

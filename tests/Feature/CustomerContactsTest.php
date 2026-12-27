@@ -1,0 +1,240 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\{AuditEvent, Customer, Employee, Setting, User};
+use App\Support\{CustomerContacts, MarketingSurveyLock};
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Tests\TestCase;
+
+final class CustomerContactsTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const API = '/api/customer-contacts';
+    private const CARD = self::API.'?customerId=client';
+    private const PROFILE = ['surveyName' => 'Survey', 'plans' => [], 'guide' => ['tone' => 'Friendly'],
+        'discoveryQuestions' => [['id' => 'q1', 'question' => 'How?', 'answer' => 'Like this']]];
+    private const ORIGINAL = ['name' => 'Customer', 'phone' => 'original-phone', 'industry' => 'original-industry',
+        'industryBranches' => ['1-4'], 'address' => 'original-address', 'taxNumber' => 'original-tax',
+        'secondaryContacts' => [['name' => 'original-name', 'phone' => 'original-mobile']],
+        'marketingProfile' => self::PROFILE];
+    private User $sales;
+    private User $marketing;
+    private User $manager;
+    private Customer $customer;
+
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->assertSame('sqlite', config('database.default'));
+        $this->assertSame(':memory:', config('database.connections.sqlite.database'));
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->seed();
+        $this->sales = $this->account('sales', 'المبيعات');
+        $this->marketing = $this->account('marketing', 'التسويق');
+        $this->manager = $this->account('manager', 'المبيعات', 'role_manager');
+        Setting::findOrFail('department-managers')->update(['value' => ['المبيعات' => 'manager']]);
+        $this->customer = Customer::create(['id' => 'client', 'version' => 1, 'data' => self::ORIGINAL]);
+        $this->login($this->sales);
+    }
+
+    private function account(string $id, string $department, string $role = 'role_employee'): User
+    {
+        Employee::create(['id' => $id, 'department' => $department, 'data' => [
+            'name' => $id, 'department' => $department, 'active' => true,
+        ]]);
+        return User::create([
+            'id' => $id, 'employee_id' => $id, 'username' => $id, 'name' => 'Test '.$id,
+            'password' => 'Fixture-123!', 'is_root' => $role === 'app_programmer',
+            'role_id' => $role, 'department' => $department, 'active' => true,
+            'must_change' => false, 'auth_version' => 1, 'version' => 1, 'data' => [],
+        ]);
+    }
+
+    private function login(User $user): void
+    {
+        $this->actingAs($user)->withSession(['auth_version' => 1, 'last_activity' => now()->timestamp]);
+    }
+
+    private function change(array $input, int $version = 1)
+    {
+        return $this->postJson(self::API, $input + ['customerId' => 'client', '_version' => $version]);
+    }
+
+    public function test_sales_and_marketing_share_only_the_contact_fields_and_internal_opinion_even_when_the_survey_is_locked(): void
+    {
+        MarketingSurveyLock::completeSubmission($this->customer);
+        $this->assertFalse($this->sales->customerPermission('edit'));
+        $this->getJson(self::API)->assertOk()->assertJsonPath('data.customers.0.name', 'Customer')
+            ->assertJsonMissingPath('data.customers.0.phone');
+        $revision = DB::table('app_locks')->where('id', 'business')->value('revision');
+        $this->change(['contact' => 'Contact', 'phone' => '12345', 'email' => 'contact@example.net',
+            'secondaryContacts' => [['name' => 'Deputy', 'whatsapp' => '65432']],
+            'salesOpinion' => 'Private sales opinion'])->assertOk()->assertJsonPath('data._version', 2);
+        $this->assertGreaterThan($revision, DB::table('app_locks')->where('id', 'business')->value('revision'));
+        $this->login($this->marketing);
+        $this->getJson(self::CARD)->assertOk()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertJsonPath('data.salesOpinion', 'Private sales opinion')->assertJsonPath('data.phone', '12345')
+            ->assertJsonPath('data.secondaryContacts.0.name', 'Deputy')
+            ->assertJsonMissingPath('data.marketingProfile')->assertJsonMissingPath('data.taxNumber');
+        $this->change(['phone' => 'stale'])->assertConflict();
+        $this->change(['salesOpinion' => 'Second opinion', 'email' => ''], 2)->assertOk()->assertJsonPath('data._version', 3);
+        $this->login($this->sales);
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.salesOpinion', 'Second opinion')
+            ->assertJsonPath('data.email', '')->assertJsonPath('data.contact', 'Contact');
+        $row = $this->customer->fresh();
+        $this->assertTrue(MarketingSurveyLock::locked($row));
+        $this->assertSame(self::PROFILE, $row->data['marketingProfile']);
+        $this->assertSame('original-address', $row->data['address']);
+        $this->assertArrayNotHasKey('salesOpinion', $row->data);
+        $this->assertStringNotContainsString('Second opinion', json_encode(Setting::all()));
+        $this->assertStringNotContainsString('Second opinion', json_encode(AuditEvent::all()));
+        $this->change(['salesOpinion' => 'Second opinion'], 3)->assertOk()->assertJsonPath('data._version', 3);
+        $this->change(['salesOpinion' => ''], 3)->assertOk()->assertJsonPath('data.salesOpinion', '');
+    }
+
+    public function test_narrow_route_rejects_unrelated_fields_inactive_people_and_other_departments(): void
+    {
+        foreach ([
+            ['marketingProfile' => []], ['name' => 'Rename'], ['industryBranches' => ['2-1']],
+            ['secondaryContacts' => [['name' => 'X', 'extra' => 'bad']]], ['email' => 'not-email'],
+            ['customerPrivate' => 'yes'], ['customerPrivate' => ''], ['secondaryContacts' => ''],
+            ['salesOpinion' => str_repeat('x', 5001)],
+        ] as $payload) {
+            $this->change($payload)->assertUnprocessable();
+        }
+        $this->patchJson('/api/customers/client', ['_version' => 1, 'address' => 'changed'])->assertForbidden();
+        $this->login($this->account('viewer', 'المحاسبة', 'role_manager'));
+        $this->getJson(self::CARD)->assertForbidden();
+        $this->change(['phone' => '555'])->assertForbidden();
+        $this->marketing->employee->update(['data' => ['department' => 'التسويق', 'active' => false]]);
+        $this->login($this->marketing->fresh());
+        $this->getJson(self::API)->assertForbidden();
+        $this->assertSame(1, $this->customer->fresh()->version);
+    }
+
+    public function test_only_the_designated_sales_manager_can_create_name_only_or_toggle_privacy_even_for_root(): void
+    {
+        $create = ['id' => 'private', 'name' => 'Private client', 'customerPrivate' => true,
+            'industry' => 'discard', 'industryBranches' => ['1-4'], 'phone' => 'discard'];
+        foreach ([$this->sales, $this->marketing, $this->account('other', 'المبيعات', 'role_manager'),
+            $this->account('root', 'الإدارة', 'app_programmer'), $this->account('admin', 'الإدارة', 'role_admin')] as $user) {
+            $this->login($user);
+            $this->change(['customerPrivate' => true])->assertForbidden();
+            $this->postJson('/api/customers', $create)->assertForbidden();
+        }
+        $this->login($this->manager);
+        $this->getJson('/api/bootstrap?section=sales')->assertOk()->assertJsonPath('data.user.canManageCustomerPrivacy', true)
+            ->assertJsonPath('data.user.canUseCustomerContacts', true);
+        $this->postJson('/api/customers', $create)->assertCreated()->assertJsonPath('data.customerPrivate', true)
+            ->assertJsonMissingPath('data.phone')->assertJsonMissingPath('data.industryBranches');
+        $customer = Customer::findOrFail('private');
+        $this->assertTrue(CustomerContacts::isPrivate($customer));
+        $this->assertArrayNotHasKey('industry', $customer->data);
+        $this->getJson(self::API.'?customerId=private')->assertOk()->assertJsonPath('data.phone', '')
+            ->assertJsonMissingPath('data.privateDetails.industry');
+        $created = DB::table('transactions')->where('actor_id', 'manager')->first();
+        $this->assertStringNotContainsString('discard', $created->changes);
+        $this->manager->update(['data' => ['globalOverrides' => ['editCustomers' => true]]]);
+        $this->login($this->manager->fresh());
+        $this->postJson('/api/transactions/'.$created->id.'/undo', [], ['Idempotency-Key' => 'private-undo'])
+            ->assertConflict();
+        $this->assertTrue(CustomerContacts::isPrivate($customer->fresh()));
+    }
+
+    public function test_hiding_moves_all_personal_data_out_of_bootstrap_and_restores_it_without_changing_marketing(): void
+    {
+        $original = self::ORIGINAL;
+        foreach (config('mosh.spec.resources.customers.fields') as $field) {
+            if (!in_array($field, ['active', 'archiveHistory', 'customerPrivate'], true)) {
+                $original[$field] ??= 'original-'.$field;
+            }
+        }
+        $this->customer->update(['data' => $original]);
+        $this->login($this->manager);
+        $this->change(['customerPrivate' => true, 'salesOpinion' => 'hidden-opinion'])->assertOk()
+            ->assertJsonPath('data.customerPrivate', true)->assertJsonPath('data.privateDetails.address', 'original-address')
+            ->assertJsonPath('data.privateDetails.industryBranches.0', '1-4');
+        $this->login($this->marketing);
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.name', 'Customer')
+            ->assertJsonPath('data.canEdit', false)->assertJsonPath('data.canEditOpinion', false)
+            ->assertJsonPath('data.canViewPrivate', false)->assertJsonMissingPath('data.phone')
+            ->assertJsonMissingPath('data.privateDetails')->assertJsonMissingPath('data.salesOpinion');
+        $this->getJson(self::API)->assertOk()->assertJsonPath('data.customers.0.customerPrivate', true);
+        $bootstrap = $this->getJson('/api/bootstrap?section=marketing')->assertOk()
+            ->assertJsonPath('data.user.canManageCustomerPrivacy', false)->getContent();
+        foreach ([$bootstrap, json_encode($this->customer->fresh()->data), json_encode(Setting::all()), json_encode(AuditEvent::all())] as $text) {
+            $this->assertStringNotContainsString('original-', $text);
+            $this->assertStringNotContainsString('hidden-opinion', $text);
+        }
+        $this->change(['customerPrivate' => false], 2)->assertForbidden();
+        $this->change(['phone' => 'unauthorized'], 2)->assertForbidden();
+        $public = $this->customer->fresh()->data;
+        $this->assertSame(self::PROFILE, $public['marketingProfile']);
+        $this->assertSame([], array_diff_key($public, array_flip(['name', 'customerPrivate', 'marketingProfile', 'updatedBy', 'updatedAt'])));
+        foreach (['admin' => 'role_admin', 'root' => 'app_programmer'] as $id => $role) {
+            $this->login($this->account($id, 'الإدارة', $role));
+            $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.canViewPrivate', true)
+                ->assertJsonPath('data.canEdit', false)->assertJsonPath('data.canEditOpinion', false)
+                ->assertJsonPath('data.phone', 'original-phone')->assertJsonPath('data.salesOpinion', 'hidden-opinion');
+            $this->change(['customerPrivate' => false], 2)->assertForbidden();
+            $this->change(['phone' => 'unauthorized'], 2)->assertForbidden();
+        }
+        $this->manager->update(['role_id' => 'role_admin']);
+        $this->login($this->manager->fresh());
+        $this->change(['phone' => 'private-update'], 2)->assertOk()->assertJsonPath('data.phone', 'private-update');
+        $this->assertArrayNotHasKey('phone', $this->customer->fresh()->data);
+        $this->change(['customerPrivate' => false], 2)->assertConflict();
+        $this->change(['customerPrivate' => false], 3)->assertOk()->assertJsonPath('data.customerPrivate', false);
+        $this->login($this->sales);
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.phone', 'private-update')
+            ->assertJsonPath('data.secondaryContacts.0.name', 'original-name')->assertJsonPath('data.salesOpinion', 'hidden-opinion');
+        $data = $this->customer->fresh()->data;
+        foreach ($original as $key => $value) if ($key !== 'phone') $this->assertSame($value, $data[$key]);
+    }
+
+    public function test_private_master_card_cannot_be_overwritten_or_deleted_and_marketing_can_still_save_work(): void
+    {
+        $this->login($this->manager);
+        $this->change(['customerPrivate' => true])->assertOk();
+        $this->login($this->account('root', 'الإدارة', 'app_programmer'));
+        foreach (['phone' => 'fake', 'address' => 'fake', 'industryBranches' => ['2-1'], 'customerPrivate' => false] as $key => $value) {
+            $this->patchJson('/api/customers/client', ['_version' => 2, $key => $value])->assertForbidden();
+        }
+        $this->deleteJson('/api/customers/client', ['_version' => 2])->assertConflict();
+        $this->login($this->account('marketingManager', 'التسويق', 'role_manager'));
+        $profile = self::PROFILE;
+        $profile['surveyName'] = 'Revised';
+        $this->patchJson('/api/customers/client', ['_version' => 2, 'marketingProfile' => $profile])->assertOk();
+        $this->login($this->manager);
+        $this->change(['customerPrivate' => false], 3)->assertOk();
+        $this->assertSame('Revised', $this->customer->fresh()->data['marketingProfile']['surveyName']);
+        $this->assertSame('original-phone', $this->customer->fresh()->data['phone']);
+    }
+
+    public function test_old_receipts_and_audit_events_do_not_reveal_contact_data_once_hidden(): void
+    {
+        $this->sales->update(['data' => ['moduleOverrides' => ['sales' => ['list' => true]],
+            'globalOverrides' => ['editCustomers' => true, 'viewArchive' => true]]]);
+        $this->login($this->sales->fresh());
+        $key = ['Idempotency-Key' => 'before-privacy-changed'];
+        $input = ['_version' => 1, 'phone' => 'previously-open'];
+        $path = '/api/customers/client';
+        $this->patchJson($path, $input, $key)->assertOk()->assertJsonPath('data.phone', 'previously-open');
+        $audit = AuditEvent::where('resource', 'customers')->firstOrFail();
+        $this->login($this->manager);
+        $this->change(['customerPrivate' => true], 2)->assertOk();
+        $this->login($this->sales->fresh());
+        $receipt = $this->patchJson($path, $input, $key)->assertOk()->getContent();
+        $history = $this->getJson('/api/audit-events/'.$audit->id)->assertOk()->getContent();
+        foreach ([$receipt, $history] as $text) {
+            $this->assertStringNotContainsString('original-', $text);
+            $this->assertStringNotContainsString('previously-open', $text);
+        }
+    }
+}

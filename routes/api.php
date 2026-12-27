@@ -2,7 +2,14 @@
 
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\ZktecoBridgeController;
+use App\Http\Controllers\MarketingSurveyController;
 
+
+// Stateless capability links. The secret is accepted only in a JSON request body.
+Route::post('public/marketing-survey', [MarketingSurveyController::class, 'preview'])
+    ->middleware('throttle:30,1,public-marketing-read');
+Route::post('public/marketing-survey/submit', [MarketingSurveyController::class, 'submit'])
+    ->middleware('throttle:12,1,public-marketing-submit');
 
 Route::get('auth/session', [\App\Http\Controllers\AuthController::class, 'sessionStatus'])
     ->middleware([\App\Http\Middleware\DiscardRememberCookie::class, \Illuminate\Cookie\Middleware\EncryptCookies::class, \App\Http\Middleware\ReadOnlySession::class]);

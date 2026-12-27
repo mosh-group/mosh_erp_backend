@@ -297,7 +297,11 @@ class User extends LaravelUser implements Authenticatable
     public function document(): array
     {
         $data = $this->data ?? [];
-        unset($data['globalOverrides']['personalTaskCreate']);
+        unset($data['globalOverrides']['personalTaskCreate'], $data['canUseCustomerContacts'], $data['canManageCustomerPrivacy']);
+        if (request()->user()?->id === $this->id) {
+            $data['canUseCustomerContacts'] = \App\Support\CustomerContacts::allowed($this);
+            $data['canManageCustomerPrivacy'] = \App\Support\CustomerContacts::canManagePrivacy($this);
+        }
         return array_merge($data, ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
@@ -327,6 +331,7 @@ class User extends LaravelUser implements Authenticatable
             'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
             'canReceiveSocialTasks'=>SocialSubtaskFlow::canReceiveSocialTasks($this),
             'marketingTasksOnly'=>$this->marketingTasksOnly(),
+            'canTrackMarketingCustomers'=>$this->canTrackMarketingCustomers(),
             'marketingEmployeePermissions'=>$this->marketingEmployeePermissions(),
             'canExecuteMarketingAssignment'=>SocialSubtaskFlow::canExecuteMarketingAssignment($this),
             'canCreateSocialSubtask'=>SocialSubtaskFlow::canCreate($this),
