@@ -7,7 +7,10 @@ use App\Http\Controllers\PublishingPaymentCardController;
 use App\Http\Controllers\PackagePromotionCardController;
 use App\Http\Controllers\CompanyFollowupController;
 use App\Http\Controllers\CustomerPackageController;
+use App\Http\Controllers\CustomerContactController;
 use App\Http\Controllers\HandbookController;
+use App\Http\Controllers\MarketingSurveyController;
+use App\Http\Controllers\MarketingSurveyLockController;
 use App\Http\Controllers\PersonalReminderController;
 use App\Http\Controllers\ClientWaitingController;
 use App\Http\Controllers\ReceivedTaskOrderController;
@@ -123,6 +126,8 @@ Route::prefix('api')->group(function () {
         });
         Route::get('handbook', [HandbookController::class, 'show']);
         Route::put('handbook', [HandbookController::class, 'update'])->middleware('throttle:30,1,handbook');
+        Route::get('customer-contacts', [CustomerContactController::class, 'show']);
+        Route::post('customer-contacts', [CustomerContactController::class, 'save'])->middleware('throttle:40,1,customer-contacts');
         Route::get('customer-packages', [CustomerPackageController::class, 'index']);
         Route::get('customer-packages/{id}', [CustomerPackageController::class, 'show'])->whereUlid('id');
         Route::post('customer-packages', [CustomerPackageController::class, 'store']);
@@ -130,6 +135,23 @@ Route::prefix('api')->group(function () {
         Route::post('customer-packages/{id}/invoice-draft', [CustomerPackageController::class, 'invoiceDraft'])->whereUlid('id');
         Route::post('customer-packages/{id}/finish', [CustomerPackageController::class, 'finish'])->whereUlid('id');
         Route::post('customer-packages/{id}/archive', [CustomerPackageController::class, 'archive'])->whereUlid('id');
+        Route::prefix('marketing')->controller(MarketingSurveyController::class)->group(function () {
+            Route::post('surveys', 'issue')->middleware('throttle:20,1,marketing-surveys');
+            Route::get('surveys/status', 'status');
+            Route::get('surveys/history', 'history');
+            Route::post('surveys/restore', 'restore')->middleware('throttle:15,1,marketing-restore');
+            Route::post('surveys/revoke', 'revoke');
+            Route::get('templates', 'templates');
+            Route::post('templates', 'saveTemplate')->middleware('throttle:20,1,marketing-templates');
+            Route::delete('templates/{id}', 'deleteTemplate')->whereUlid('id');
+        });
+        Route::get('marketing/surveys/assigned', [\App\Http\Controllers\AssignedMarketingSurveyController::class, 'index']);
+        Route::post('marketing/surveys/draft', [\App\Http\Controllers\AssignedMarketingSurveyController::class, 'save']);
+        Route::prefix('marketing/surveys')->controller(MarketingSurveyLockController::class)->group(function () {
+            Route::get('lock', 'status');
+            Route::post('lock', 'change');
+            Route::get('requests', 'requests');
+        });
         Route::get('marketing/task-tracking', \App\Http\Controllers\MarketingTaskTrackingController::class);
         Route::get('platform/programs', [PlatformProgramController::class, 'index']);
         Route::get('platform/programs/task-options', [PlatformProgramController::class, 'taskOptions']);

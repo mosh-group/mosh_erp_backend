@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
-use App\Models\{AuditEvent,Quotation,User};
-use App\Support\{RecordAccess,Records,FinanceRules,StockRules,JournalRules,Audit,TaskReadQuery};
+use App\Models\{AuditEvent,Customer,Quotation,User};
+use App\Support\{CustomerContacts,RecordAccess,Records,FinanceRules,StockRules,JournalRules,Audit,TaskReadQuery};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Mail};
 use Illuminate\Support\Str;
@@ -120,14 +120,33 @@ class ReportController extends Controller
         }
         return $this->result($r,$report==='trial-balance'?array_values($totals):$rows,['opening'=>$opening,'closing'=>$balance,'debit'=>array_sum(array_column($totals,'debit')),'credit'=>array_sum(array_column($totals,'credit')),'currency'=>$r->input('currency')]);
     }
+    /** Apply today's customer visibility to old snapshots as well as the current card. */
+    private function hideCustomerHistory(Request $r, string $id): bool
+    {
+        $key = 'mosh.hidden_customer_history';
+        if (!$r->attributes->has($key)) {
+            $ids = CustomerContacts::canViewPrivate($r->user()) ? []
+                : Customer::where('data->customerPrivate', true)->pluck('id')->all();
+            $r->attributes->set($key, array_fill_keys($ids, true));
+        }
+        return isset($r->attributes->get($key)[$id]);
+    }
+
     private function auditRow(Request $r,AuditEvent $e): ?array {
         if ($e->module==='security') return null;
         $spec=config('mosh.spec.resources.'.$e->resource);if (!$spec) return $r->user()->root()?['id'=>$e->id,'app'=>$e->module,'changeType'=>$e->action,'at'=>$e->created_at->toIso8601String(),'user'=>$e->actor_name,'changedAreas'=>[$e->resource],'message'=>$e->message]:null;
         $d=$e->after_data??$e->before_data??[];if (!RecordAccess::readable($r->user(),$e->resource,$d)) return null;
         $before=RecordAccess::document($r->user(),$e->resource,$e->before_data??[]);$after=RecordAccess::document($r->user(),$e->resource,$e->after_data??[]);
+        $message = $e->message;
+        if ($e->resource === 'customers' && $this->hideCustomerHistory($r, (string)$e->record_id)) {
+            $identity = array_flip(['id', 'name', '_version']);
+            $before = array_intersect_key($before, $identity);
+            $after = array_intersect_key($after, $identity);
+            $message = '';
+        }
         $changes=[];foreach (array_unique(array_merge(array_keys($before),array_keys($after))) as $key) if (($before[$key]??null)!==($after[$key]??null)) $changes[]=['field'=>$key,'before'=>$before[$key]??null,'after'=>$after[$key]??null];
         return ['id'=>$e->id,'app'=>$e->module,'resource'=>$e->resource,'resourceId'=>$e->record_id,'changeType'=>$e->action,'changedAreas'=>[$spec['statePath']],
-            'at'=>$e->created_at->toIso8601String(),'time'=>$e->created_at->toIso8601String(),'user'=>$e->actor_name,'userId'=>$e->actor_id,'message'=>$e->message,'changes'=>$changes,'before'=>$before,'after'=>$after];
+            'at'=>$e->created_at->toIso8601String(),'time'=>$e->created_at->toIso8601String(),'user'=>$e->actor_name,'userId'=>$e->actor_id,'message'=>$message,'changes'=>$changes,'before'=>$before,'after'=>$after];
     }
     public function audit(Request $r) {
         abort_unless($r->user()->globalPermission('viewArchive'),403);$query=AuditEvent::where('module','!=','security');

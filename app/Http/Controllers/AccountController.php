@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,Role,Employee,Setting};
-use App\Support\{AccountAccess,Audit,ClientWaiting,PersonalReminders,ReceivedTaskOrder};
+use App\Support\{AccountAccess,Audit,ClientWaiting,MarketingTemplates,PersonalReminders,ReceivedTaskOrder};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -105,7 +105,10 @@ class AccountController extends Controller
                     'data'=>array_merge($row->data??[],['taskScope'=>$v['taskScope']??'inherit','landing'=>$v['landing']??'dashboard']),
                     'version'=>$row->version+1];
                 if (!empty($v['password'])) { $attrs['password']=$v['password']; $attrs['auth_version']=$row->auth_version+1; }
-                if ($row->exists && $row->employee_id !== $attrs['employee_id']) ReceivedTaskOrder::forget($row);
+                if ($row->exists && $row->employee_id !== $attrs['employee_id']) {
+                    ReceivedTaskOrder::forget($row);
+                    MarketingTemplates::forget($row);
+                }
                 $row->fill($attrs)->save();
                 // The old document may have loaded a different employee or role before reassignment.
                 $row->setRelation('employee', $employee)->setRelation('role', $role);
@@ -140,6 +143,7 @@ class AccountController extends Controller
             Audit::record($r->user(),'security',$kind,$id,'delete',$row->document()); $row->delete();
             if ($row instanceof User) {
                 PersonalReminders::forget($row);
+                MarketingTemplates::forget($row);
                 ClientWaiting::forget($row);
                 ReceivedTaskOrder::forget($row);
             }

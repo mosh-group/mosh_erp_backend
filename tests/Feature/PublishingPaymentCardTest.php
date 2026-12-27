@@ -3,7 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Setting, Task, User};
-use App\Support\Audit;
+use App\Support\{Audit, PublishingPaymentCards};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -310,6 +310,51 @@ final class PublishingPaymentCardTest extends TestCase
         $this->postJson($url.'/entries', ['version' => $opened['version'], 'kind' => 'deposit',
             'amountCents' => 752, 'requestId' => 'late-deposit'])->assertOk()
             ->assertJsonCount(5, 'data.entries')->assertJsonPath('data.balanceCents', 10000);
+    }
+
+    public function test_statement_resolves_task_customers_without_rewriting_funding_or_disclosing_task_data(): void
+    {
+        $this->signIn('publisher');
+        Customer::create(['id' => 'A', 'data' => ['name' => 'العميل الأول', 'phone' => 'private-phone']]);
+        Customer::create(['id' => 'B', 'data' => ['name' => 'العميل الثاني']]);
+        $legacy = $this->publication('tx-history', 'legacy', '2025-01-01T10:00:00+03:00', '10.00');
+        Task::create(['id' => 'legacy', 'department' => 'التسويق', 'status' => 'completed', 'version' => 2,
+            'customer_id' => 'A', 'data' => $legacy + ['notes' => 'private-notes']]);
+        $token = $this->getJson(self::API.'/history?currency=USD&feeBps=520')->assertOk()->json('data.token');
+        $card = $this->postJson(self::API, $this->historicalCard($token))->assertCreated()
+            ->assertJsonPath('data.entries.0.imported', true)->assertJsonPath('data.entries.0.customerId', '')
+            ->assertJsonPath('data.entries.0.reportCustomerId', 'A')
+            ->assertJsonPath('data.entries.0.reportCustomer', 'العميل الأول')->json('data');
+        $path = self::API.'/'.$card['id'];
+        $version = $this->postJson($path.'/opening', ['openingCents' => 10000, 'version' => $card['version'],
+            'requestId' => 'report-opening'])->assertOk()->json('data.version');
+        $this->postJson($path.'/corrections', ['action' => 'edit', 'entryId' => $card['entries'][0]['id'],
+            'requestId' => 'report-correction', 'version' => $version, 'amountCents' => 500,
+            'reason' => 'تصحيح قيمة التمويل'])->assertOk();
+
+        Task::create(['id' => 'ordinary', 'department' => 'النشر', 'status' => 'in_progress', 'version' => 1,
+            'data' => ['customerId' => 'B', 'customer' => 'العميل الثاني', 'workChat' => ['private-chat']]]);
+        foreach ([[], ['customer' => 'عميل سابق'], ['customerId' => 'A']] as $i => $snapshot) {
+            PublishingPaymentCards::recordFunding(User::findOrFail('U-publisher'), ['id' => 'ordinary'] + $snapshot,
+                ['paymentCardId' => $card['id'], 'paymentFeeBps' => 520, 'currency' => 'USD', 'spentAmount' => '1.00'],
+                'tx-report-'.$i);
+        }
+        $stored = fn () => Setting::where('id', 'like', '_mosh_private_publishing_payment_%')
+            ->orderBy('id')->get(['id', 'value', 'version'])->toArray();
+        $before = $stored();
+        $this->signIn('accounts');
+        $data = $this->getJson($path)->assertOk()->assertJsonPath('data.balanceCents', 9159)
+            ->assertJsonPath('data.reservedCents', 0)->assertJsonPath('data.allocations', [])
+            ->assertDontSee('private-phone')->assertDontSee('private-notes')->assertDontSee('private-chat')->json('data.entries');
+        $this->assertSame(['A', '', '', '', '', '', ''], array_column($data, 'customerId'));
+        $this->assertSame(['', 'عميل سابق', '', '', '', '', ''], array_column($data, 'customer'));
+        $this->assertSame([2 => 'B', 3 => 'A', 4 => 'A', 5 => 'A'], array_filter(
+            array_map(fn ($entry) => $entry['reportCustomerId'] ?? null, $data)));
+        $this->assertSame([0 => 'العميل الأول', 2 => 'العميل الثاني', 3 => 'العميل الأول', 4 => 'العميل الأول', 5 => 'العميل الأول'],
+            array_filter(array_map(fn ($entry) => $entry['reportCustomer'] ?? null, $data)));
+        $this->assertSame($before, $stored());
+        $this->signIn('other');
+        $this->getJson($path)->assertForbidden();
     }
 
     public function test_history_preview_must_still_match_and_accounting_can_only_read_the_report(): void

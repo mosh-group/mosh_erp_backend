@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
-use App\Models\{User,Setting};
-use App\Support\{Records,BusinessRules,RecordAccess,WorkBreak};
+use App\Models\{Customer,User,Setting};
+use App\Support\{CustomerContacts,Records,BusinessRules,RecordAccess,WorkBreak};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
 use Illuminate\Support\Str;
@@ -25,6 +25,17 @@ class TransactionController extends Controller
             if ($old) {
                 abort_unless($old->request_hash===$hash,409,'مفتاح الطلب مستخدم لعملية مختلفة.');
                 $response=json_decode($old->response,true);
+                // An idempotency receipt can predate a sales manager hiding this account.
+                // Never replay its old contact fields to an ordinary employee.
+                foreach ($response['changes'] as $i => $item) {
+                    if ($item['resource'] !== 'customers' || empty($item['data'])) continue;
+                    $current = Customer::find($item['id']);
+                    if (!$current || !RecordAccess::readable($r->user(), 'customers', $current->document())) {
+                        $response['changes'][$i]['data'] = null;
+                    } elseif (CustomerContacts::isPrivate($current) && !CustomerContacts::canViewPrivate($r->user())) {
+                        $response['changes'][$i]['data'] = RecordAccess::document($r->user(), 'customers', $current->document());
+                    }
+                }
                 foreach (json_decode($old->changes,true) as $change) {
                     $receipt=self::followUpReceipt($r->user(),$change);
                     if ($receipt && !collect($response['changes'])->contains(fn ($item)=>$item['resource']==='tasks' && (string)$item['id']===(string)$receipt['id'])) {

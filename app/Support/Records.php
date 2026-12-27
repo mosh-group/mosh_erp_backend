@@ -54,6 +54,7 @@ class Records
         $input=$op['data']??[];
         if ($resource==='tasks') unset($input['participatingDepartments'],$input['creatorId'],$input['purchaseExecutiveReview'],$input['reviewExecutive'],$input['canReviewPurchaseTask'],$input['legacySocialStage'],$input['pendingManagerDistribution']);
         $allowed=array_merge($spec['fields'],['id','_version','createdAt','createdBy','updatedAt','updatedBy']);
+        if ($resource === 'customers') $input = CustomerContacts::masterInput($actor, $old, $input);
         if ($resource === 'tasks') {
             // Full-form clients may echo projections. The server owns the route and recipients.
             unset($input['approvedInvoiceId'], $input['pendingPublication']);
@@ -99,6 +100,12 @@ class Records
         if ($resource === 'services') \App\Services\R34\TaskServices::normalizeCatalogPricing($new);
         if (!$old && $resource === 'hr-requests' && ProfilePhotoChange::isRequest($new) && blank($new['reason'] ?? null)) {
             $new['reason'] = 'تغيير صورة الحساب الشخصي';
+        }
+        if ($resource === 'customers' && array_key_exists('industryBranches', $new)) {
+            Validator::make($new, [
+                'industryBranches' => 'array|list|max:25',
+                'industryBranches.*' => ['string','distinct:strict','regex:/^[1-9][0-9]{0,2}-[1-9][0-9]{0,2}$/D'],
+            ])->validate();
         }
         $rules=[]; foreach ($spec['required'] as $field) { if($resource==='employees'&&$field==='department'&&($new['employmentStatus']??'')==='draft') continue; $rules[$field]='required'; }
         foreach (['name','nameAr','nameEn','title','customer','employeeName','department','label','reference'] as $field) if (isset($new[$field])) $rules[$field]=($rules[$field]??'nullable').'|string|max:500';

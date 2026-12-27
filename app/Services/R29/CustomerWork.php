@@ -17,11 +17,23 @@ final class CustomerWork
         if(!empty($t->data['customerId']))return Customer::find((string)$t->data['customerId']);
         $list=Customer::where('data->name',$t->data['customer']??'')->get();return $list->count()===1?$list->first():null;
     }
-    public static function canReadTaskFile(User $a,Task $t): bool { $c=self::taskCustomer($t);return self::isOpen($t->data)&&$c&&self::canTrack($a)&&self::canReadCustomer($a,$c->document()); }
+    public static function canReadTaskFile(User $a,Task $t): bool { $c=self::taskCustomer($t);return self::trackable($t->data)&&$c&&self::canTrack($a)&&self::canReadCustomer($a,$c->document()); }
     public static function isOpen(array $t): bool { return !in_array($t['status']??'', ['cancelled','archived_invoiced','archived_no_invoice','invoiced','no_invoice','archived'],true)&&empty($t['deletedAt']); }
+    /** Tracking covers current work across departments, not a publication archive.
+     * A handoff after publishing parks its receipt in pendingPublication. A new
+     * assignment on a reopened package keeps the old receipt in history only. */
+    private static function trackable(array $task): bool
+    {
+        if (!self::isOpen($task) || ($task['status'] ?? '') === 'published') return false;
+        foreach (['socialFlow', 'followUp', 'pendingPublication'] as $field) {
+            $flow = $task[$field] ?? [];
+            if (($flow['stage'] ?? '') === 'published' || !empty($flow['publishedAt'])) return false;
+        }
+        return true;
+    }
     public static function tasks(User $a,string $id): array {
         $c=self::customer($a,$id);$out=[];
-        foreach(Task::orderBy('created_at')->get()as$t){if(!self::isOpen($t->data))continue;$cid=(string)($t->customer_id?:($t->data['customerId']??''));
+        foreach(Task::orderBy('created_at')->get()as$t){if(!self::trackable($t->data))continue;$cid=(string)($t->customer_id?:($t->data['customerId']??''));
             if($cid!==$id&&($cid!==''||(string)(self::taskCustomer($t)?->id??'')!==$id))continue;$out[]=$t->document();}
         usort($out,fn($a,$b)=>(int)\App\Support\R19TaskPriority::urgent($b)<=>(int)\App\Support\R19TaskPriority::urgent($a));
         return ['customer'=>['id'=>$id,'name'=>$c->data['name']],'tasks'=>$out,'readOnly'=>true];
