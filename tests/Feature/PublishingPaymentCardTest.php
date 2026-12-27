@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{Employee, Setting, Task, User};
+use App\Models\{Customer, Employee, Setting, Task, User};
 use App\Support\Audit;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
@@ -64,6 +64,195 @@ final class PublishingPaymentCardTest extends TestCase
     {
         return ['feeBps' => 520, 'historyToken' => $token, 'requestId' => 'import-history']
             + array_diff_key(self::CARD, ['openingCents' => true]);
+    }
+
+    private function cardForPublisher(int $opening = 0): string
+    {
+        foreach (['A' => 'العميل الأول', 'B' => 'العميل الثاني'] as $id => $name) {
+            Customer::create(['id' => $id, 'data' => ['name' => $name, 'phone' => 'private']]);
+        }
+        $this->signIn('publisher');
+        $id = $this->postJson(self::API, ['openingCents' => $opening] + self::CARD)->assertCreated()
+            ->assertJsonPath('data.availableCents', $opening)->assertJsonPath('data.reservedCents', 0)
+            ->assertJsonPath('data.allocations', [])->json('data.id');
+        return self::API.'/'.$id;
+    }
+
+    private function transfer(string $customer, int $amount, int $allocation, int $version = 1): array
+    {
+        return ['kind' => 'deposit', 'amountCents' => $amount, 'allocationCents' => $allocation,
+            'customerId' => $customer, 'version' => $version, 'requestId' => 'transfer-'.$version];
+    }
+
+    public function test_publishing_employee_can_allocate_only_part_of_a_deposit_and_charge_fees_to_company(): void
+    {
+        $card = $this->cardForPublisher();
+        Customer::create(['id' => 'inactive', 'data' => ['name' => 'Inactive', 'active' => false]]);
+        Customer::create(['id' => 'deleted', 'data' => ['name' => 'Deleted', 'deletedAt' => now()->toIso8601String()]]);
+        $customers = $this->getJson(self::API.'/customers')->assertOk()->json('data.customers');
+        $this->assertEqualsCanonicalizing([['id' => 'A', 'name' => 'العميل الأول'],
+            ['id' => 'B', 'name' => 'العميل الثاني']], $customers);
+        $transfer = $this->transfer('A', 300000, 235000);
+        foreach ([['customerId' => 'inactive'], ['customerId' => 'deleted'], ['customerId' => 'missing'],
+            ['customerId' => ''], ['allocationCents' => 300001], ['allocationCents' => -1], ['allocationCents' => 2.5]] as $patch) {
+            $this->postJson($card.'/entries', $patch + $transfer)->assertUnprocessable();
+        }
+        $this->postJson($card.'/entries', $transfer)->assertOk()->assertJsonPath('data.balanceCents', 300000)
+            ->assertJsonPath('data.availableCents', 65000)->assertJsonPath('data.reservedCents', 235000)
+            ->assertJsonPath('data.entries.0.allocationDeltaCents', 235000);
+        $this->postJson($card.'/entries', $transfer)->assertOk()->assertJsonCount(2, 'data.entries');
+        foreach ([self::API, self::API.'/options'] as $list) {
+            $this->getJson($list)->assertOk()->assertJsonPath('data.cards.0.allocations.0.customerId', 'A')
+                ->assertJsonPath('data.cards.0.allocations.0.amountCents', 235000)
+                ->assertJsonPath('data.cards.0.availableCents', 65000);
+        }
+        $funding = ['kind' => 'funding', 'amountCents' => 235000, 'customerId' => 'A', 'note' => 'تمويل',
+            'requestId' => 'manual-funding', 'version' => 2];
+        $this->postJson($card.'/entries', $funding)->assertOk()->assertJsonPath('data.balanceCents', 52780)
+            ->assertJsonPath('data.availableCents', 52780)->assertJsonPath('data.reservedCents', 0)
+            ->assertJsonPath('data.entries.0.customerId', 'A')->assertJsonPath('data.entries.0.feeCents', 12220)
+            ->assertJsonPath('data.entries.0.allocationDeltaCents', -235000);
+        $this->signIn('accounts');
+        $this->getJson($card)->assertOk()->assertJsonPath('data.entries.1.customer', 'العميل الأول')
+            ->assertJsonPath('data.entries.1.availableCents', 65000)->assertJsonPath('data.entries.1.reservedCents', 235000);
+    }
+
+    public function test_reserved_cash_needs_explicit_confirmation_for_each_new_shortfall_and_rights_survive(): void
+    {
+        $card = $this->cardForPublisher(10000);
+        $this->postJson($card.'/entries', $this->transfer('A', 7000, 7000))->assertOk();
+        $this->postJson($card.'/entries', $this->transfer('B', 3000, 3000, 2))->assertOk()
+            ->assertJsonPath('data.balanceCents', 20000)->assertJsonPath('data.availableCents', 10000);
+        $expense = ['kind' => 'expense', 'amountCents' => 15000, 'note' => 'اشتراك',
+            'version' => 3, 'requestId' => 'expense-one'];
+        $this->postJson($card.'/entries', $expense)->assertConflict();
+        $this->postJson($card.'/entries', ['confirmReserved' => 'true'] + $expense)->assertUnprocessable();
+        $this->postJson($card.'/entries', ['confirmReserved' => true, 'version' => 2] + $expense)->assertConflict();
+        $this->postJson($card.'/entries', ['confirmReserved' => true, 'amountCents' => 20000] + $expense)->assertConflict();
+        $this->getJson($card)->assertOk()->assertJsonCount(3, 'data.entries')->assertJsonPath('data.balanceCents', 20000);
+        $posted = $this->postJson($card.'/entries', ['confirmReserved' => true] + $expense)->assertOk()
+            ->assertJsonPath('data.balanceCents', 4220)->assertJsonPath('data.availableCents', -5780)
+            ->assertJsonPath('data.reservedCents', 10000)->assertJsonPath('data.entries.0.shortfallCents', 5780)
+            ->json('data');
+        $this->assertEqualsCanonicalizing([['customerId' => 'B', 'customer' => 'العميل الثاني', 'amountCents' => 3000],
+            ['customerId' => 'A', 'customer' => 'العميل الأول', 'amountCents' => 2780]], $posted['entries'][0]['affectedCustomers']);
+        $next = ['requestId' => 'expense-two', 'version' => 4, 'amountCents' => 1000] + $expense;
+        $this->postJson($card.'/entries', $next)->assertConflict();
+        $this->postJson($card.'/entries', ['confirmReserved' => true] + $next)->assertOk()
+            ->assertJsonPath('data.availableCents', -6832)->assertJsonPath('data.entries.0.shortfallCents', 1052)
+            ->assertJsonCount(1, 'data.entries.0.affectedCustomers')
+            ->assertJsonPath('data.entries.0.affectedCustomers.0.customerId', 'A');
+        $this->postJson($card.'/entries', ['kind' => 'deposit', 'amountCents' => 7000,
+            'requestId' => 'replenish', 'version' => 5])->assertOk()
+            ->assertJsonPath('data.availableCents', 168)->assertJsonPath('data.reservedCents', 10000)
+            ->assertJsonPath('data.allocations.0.amountCents', 7000)->assertJsonPath('data.allocations.1.amountCents', 3000);
+    }
+
+    public function test_edit_and_refund_restore_the_right_customer_without_reversing_the_same_charge_twice(): void
+    {
+        $card = $this->cardForPublisher(10000);
+        $this->postJson($card.'/entries', $this->transfer('A', 5000, 5000))->assertOk();
+        $this->postJson($card.'/entries', $this->transfer('B', 6000, 6000, 2))->assertOk();
+        $original = $this->postJson($card.'/entries', [
+            'kind' => 'funding', 'amountCents' => 4500, 'customerId' => 'A', 'note' => 'إعلان',
+            'version' => 3, 'requestId' => 'original-funding',
+        ])->assertOk()->assertJsonPath('data.balanceCents', 16266)->json('data.entries.0');
+        $change = ['action' => 'edit', 'entryId' => $original['id'], 'version' => 4, 'requestId' => 'edit-funding',
+            'amountCents' => 2500, 'note' => 'تمويل مصحح', 'customerId' => 'B', 'reason' => 'خطأ باسم العميل والمبلغ'];
+        $path = $card.'/corrections';
+        foreach (['accounts', 'other'] as $actor) {
+            $this->signIn($actor);
+            $this->getJson(self::API.'/customers')->assertForbidden();
+            $this->postJson($path, $change)->assertForbidden();
+        }
+        $this->signIn('publisher');
+        $this->postJson($path, ['reason' => ' '] + $change)->assertUnprocessable();
+        $this->postJson($path, ['version' => 3] + $change)->assertConflict();
+        $this->postJson($path, ['customerId' => 'missing'] + $change)->assertUnprocessable();
+        $this->postJson($path, ['amountCents' => 21000, 'confirmReserved' => true] + $change)->assertConflict();
+        $this->getJson($card)->assertOk()->assertJsonCount(4, 'data.entries')->assertJsonPath('data.balanceCents', 16266)
+            ->assertJsonPath('data.reservedCents', 6500);
+        $saved = $this->postJson($path, $change)->assertOk()->assertJsonCount(6, 'data.entries')
+            ->assertJsonPath('data.balanceCents', 18370)->assertJsonPath('data.reservedCents', 8500)
+            ->assertJsonPath('data.availableCents', 9870)->assertJsonPath('data.entries.0.customerId', 'B')
+            ->assertJsonPath('data.entries.0.replacesId', $original['id'])->assertJsonPath('data.entries.0.feeCents', 130)
+            ->assertJsonPath('data.entries.1.reversesId', $original['id'])->assertJsonPath('data.entries.1.kind', 'reversal')
+            ->assertJsonPath('data.entries.1.reason', $change['reason'])->assertJsonPath('data.entries.1.allocationDeltaCents', 4500)
+            ->assertJsonPath('data.entries.2.id', $original['id'])->assertJsonPath('data.entries.2.balanceCents', 16266)
+            ->json('data');
+        $this->assertEquals(['A' => 5000, 'B' => 3500], array_column($saved['allocations'], 'amountCents', 'customerId'));
+        $this->postJson($path, $change)->assertOk()->assertJsonCount(6, 'data.entries');
+        $this->postJson($path, ['amountCents' => 2200] + $change)->assertConflict();
+        $refund = ['version' => $saved['version'], 'requestId' => 'refund-corrected', 'action' => 'refund',
+            'entryId' => $saved['entries'][0]['id'], 'keepFee' => true, 'reason' => 'أعاد البنك المبلغ دون العمولة'];
+        $this->postJson($path, ['entryId' => $original['id']] + $refund)->assertConflict();
+        $returned = $this->postJson($path, $refund)->assertOk()->assertJsonCount(7, 'data.entries')
+            ->assertJsonPath('data.balanceCents', 20870)->assertJsonPath('data.reservedCents', 11000)
+            ->assertJsonPath('data.availableCents', 9870)->assertJsonPath('data.entries.0.feeCents', 0)
+            ->assertJsonPath('data.entries.0.allocationDeltaCents', 2500)->json('data');
+        $this->postJson($path, ['requestId' => 'duplicate-refund', 'version' => $returned['version']] + $refund)->assertConflict();
+    }
+
+    public function test_editing_an_expense_checks_only_the_new_deficit_and_void_reverses_the_fee_too(): void
+    {
+        $card = $this->cardForPublisher(10000);
+        $this->postJson($card.'/entries', $this->transfer('A', 10000, 10000))->assertOk();
+        $id = $this->postJson($card.'/entries', ['requestId' => 'service-fee', 'version' => 2, 'kind' => 'expense',
+            'amountCents' => 5000, 'note' => 'اشتراك'])->assertOk()->json('data.entries.0.id');
+        $edit = ['action' => 'edit', 'entryId' => $id, 'version' => 3, 'requestId' => 'edit-service-fee',
+            'amountCents' => 15000, 'note' => 'اشتراك سنوي', 'reason' => 'خطأ بالمبلغ'];
+        $this->postJson($card.'/corrections', $edit)->assertConflict();
+        $this->getJson($card)->assertOk()->assertJsonCount(3, 'data.entries')->assertJsonPath('data.balanceCents', 14740);
+        $changed = $this->postJson($card.'/corrections', ['confirmReserved' => true] + $edit)->assertOk()
+            ->assertJsonPath('data.availableCents', -5780)->assertJsonPath('data.entries.0.shortfallCents', 5780)
+            ->assertJsonPath('data.entries.0.note', $edit['note'])->json('data');
+        $void = ['action' => 'void', 'entryId' => $changed['entries'][0]['id'], 'version' => $changed['version'],
+            'requestId' => 'void-service-fee', 'reason' => 'لم تكتمل العملية'];
+        $this->postJson($card.'/corrections', $void)->assertOk()->assertJsonPath('data.balanceCents', 20000)
+            ->assertJsonPath('data.availableCents', 10000)->assertJsonPath('data.entries.0.feeCents', 780)
+            ->assertJsonPath('data.entries.0.originalKind', 'expense');
+    }
+
+    public function test_deposit_edit_respects_spent_funds_card_ownership_and_final_coverage(): void
+    {
+        $card = $this->cardForPublisher();
+        $deposited = $this->postJson($card.'/entries', $this->transfer('A', 10000, 9000))->assertOk()->json('data');
+        $other = self::API.'/'.$this->postJson(self::API, ['requestId' => 'other-card', 'last4' => '9370'] + self::CARD)
+            ->assertCreated()->json('data.id');
+        $void = ['action' => 'void', 'entryId' => $deposited['entries'][0]['id'], 'reason' => 'خطأ بالإيداع',
+            'requestId' => 'invalid-void', 'version' => 1];
+        $this->postJson($other.'/corrections', $void)->assertNotFound();
+        $this->postJson($card.'/corrections', ['entryId' => $deposited['entries'][1]['id'], 'version' => 2] + $void)
+            ->assertUnprocessable();
+        $this->postJson($card.'/entries', ['requestId' => 'spend-some', 'version' => 2, 'kind' => 'funding',
+            'customerId' => 'A', 'amountCents' => 2000, 'note' => 'تمويل'])->assertOk()
+            ->assertJsonPath('data.balanceCents', 7896)->assertJsonPath('data.reservedCents', 7000);
+        $change = ['action' => 'edit', 'version' => 3, 'requestId' => 'correct-deposit', 'amountCents' => 10000,
+            'allocationCents' => 10000, 'customerId' => 'A'] + $void;
+        $this->postJson($card.'/corrections', ['allocationCents' => 1999] + $change)->assertConflict();
+        $this->postJson($card.'/corrections', $change)->assertConflict();
+        $this->getJson($card)->assertOk()->assertJsonCount(3, 'data.entries')->assertJsonPath('data.balanceCents', 7896)
+            ->assertJsonPath('data.reservedCents', 7000);
+        $this->postJson($card.'/corrections', ['confirmReserved' => true] + $change)->assertOk()
+            ->assertJsonCount(5, 'data.entries')->assertJsonPath('data.balanceCents', 7896)
+            ->assertJsonPath('data.reservedCents', 8000)->assertJsonPath('data.availableCents', -104)
+            ->assertJsonPath('data.entries.0.shortfallCents', 104);
+        $this->getJson($other)->assertOk()->assertJsonCount(1, 'data.entries')->assertJsonPath('data.reservedCents', 0);
+    }
+
+    public function test_editing_funding_only_applies_the_increase_to_later_customer_deposits(): void
+    {
+        $card = $this->cardForPublisher(10000);
+        $entry = $this->postJson($card.'/entries', ['requestId' => 'first-campaign', 'version' => 1, 'kind' => 'funding',
+            'customerId' => 'A', 'amountCents' => 1000, 'note' => 'تمويل'])->assertOk()->json('data.entries.0.id');
+        $deposit = $this->postJson($card.'/entries', $this->transfer('A', 1000, 1000, 2))->assertOk()->json('data.entries.0.id');
+        $version = $this->postJson($card.'/corrections', [
+            'action' => 'edit', 'entryId' => $entry, 'version' => 3, 'requestId' => 'increase-campaign',
+            'customerId' => 'A', 'amountCents' => 1100, 'note' => 'تمويل', 'reason' => 'تصحيح المبلغ',
+        ])->assertOk()->assertJsonPath('data.reservedCents', 900)->assertJsonPath('data.entries.0.allocationDeltaCents', -100)
+            ->json('data.version');
+        $this->postJson($card.'/corrections', ['action' => 'void', 'entryId' => $deposit, 'version' => $version,
+            'requestId' => 'void-used-reserve', 'reason' => 'خطأ بالإيداع'])->assertConflict();
     }
 
     public function test_old_funding_is_imported_once_and_balances_wait_for_a_single_opening(): void
@@ -217,13 +406,47 @@ final class PublishingPaymentCardTest extends TestCase
             ->json('data');
         $this->getJson(self::API.'/history?currency=USD&feeBps=520')->assertOk()->assertJsonPath('data.count', 0);
         $path = self::API.'/'.$card['id'];
+        $edit = ['action' => 'edit', 'entryId' => $card['entries'][1]['id'], 'amountCents' => 5000,
+            'requestId' => 'correct-imported', 'reason' => 'تصحيح تمويل قديم', 'note' => 'قيمة التمويل الفعلية'];
+        $this->assertNull($card['availableCents']);
+        $this->postJson($path.'/corrections', ['version' => $card['version']] + $edit)->assertConflict();
         $opened = $this->postJson($path.'/opening', ['openingCents' => 100000, 'version' => $card['version'],
             'requestId' => 'open-dinar'])->assertOk()->assertJsonPath('data.balanceCents', 24466)
             ->assertJsonPath('data.entries.1.balanceCents', 25518)->json('data');
-        $this->postJson($path.'/exchange', ['version' => $opened['version'], 'usdRateMicros' => 710000,
+        $rateVersion = $this->postJson($path.'/exchange', ['version' => $opened['version'], 'usdRateMicros' => 710000,
             'requestId' => 'update-rate'])->assertOk()->assertJsonPath('data.balanceCents', 24466)
             ->assertJsonPath('data.usdRateMicros', 710000)->assertJsonPath('data.entries.1.usdRateMicros', 708000)
-            ->assertJsonPath('data.entries.1.balanceCents', 25518);
+            ->assertJsonPath('data.entries.1.balanceCents', 25518)->json('data.version');
+        $version = $this->postJson($path.'/fee', ['version' => $rateVersion, 'feeBps' => 0,
+            'requestId' => 'update-fee'])->assertOk()->json('data.version');
+        $this->postJson($path.'/corrections', ['version' => $version] + $edit)->assertOk()
+            ->assertJsonCount(5, 'data.entries')->assertJsonPath('data.balanceCents', 61707)
+            ->assertJsonPath('data.entries.0.sourceCents', 5000)->assertJsonPath('data.entries.0.taskId', 'D1')
+            ->assertJsonPath('data.entries.0.amountCents', 35400)->assertJsonPath('data.entries.0.feeCents', 1841)
+            ->assertJsonPath('data.entries.0.usdRateMicros', 708000)->assertJsonPath('data.entries.0.feeBps', 520)
+            ->assertJsonPath('data.entries.2.balanceCents', 24466)->assertJsonPath('data.entries.3.balanceCents', 25518);
+    }
+
+    public function test_manual_usd_funding_charges_only_converted_principal_against_a_dinar_allocation(): void
+    {
+        $this->signIn('publisher');
+        Customer::create(['id' => 'A', 'data' => ['name' => 'العميل الأول']]);
+        $id = $this->postJson(self::API, ['currency' => 'JOD', 'usdRateMicros' => 708000] + self::CARD)
+            ->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        $this->postJson($url.'/entries', $this->transfer('A', 100000, 100000))->assertOk();
+        $pay = ['kind' => 'funding', 'amountCents' => 10000, 'customerId' => 'A', 'sourceCurrency' => 'USD',
+            'note' => 'تمويل بالدولار', 'version' => 2, 'requestId' => 'dinar-funding'];
+        $this->postJson($url.'/entries', ['usdRateMicros' => 709000] + $pay)->assertConflict();
+        $entry = $this->postJson($url.'/entries', ['usdRateMicros' => 708000] + $pay)->assertOk()
+            ->assertJsonPath('data.balanceCents', 35518)->assertJsonPath('data.reservedCents', 29200)
+            ->assertJsonPath('data.availableCents', 6318)->assertJsonPath('data.entries.0.sourceCents', 10000)
+            ->assertJsonPath('data.entries.0.allocationDeltaCents', -70800)->json('data.entries.0.id');
+        $this->postJson($url.'/corrections', [
+            'action' => 'edit', 'entryId' => $entry, 'version' => 3, 'requestId' => 'dinar-correction',
+            'customerId' => 'A', 'amountCents' => 5000, 'note' => 'تمويل', 'reason' => 'تصحيح المبلغ',
+        ])->assertOk()->assertJsonPath('data.reservedCents', 64600)->assertJsonPath('data.balanceCents', 72759)
+            ->assertJsonPath('data.entries.0.sourceCents', 5000)->assertJsonPath('data.entries.0.amountCents', 35400);
     }
 
     public function test_card_controls_and_history_are_private(): void

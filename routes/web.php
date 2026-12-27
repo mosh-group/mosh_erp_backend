@@ -38,10 +38,12 @@ Route::prefix('api')->group(function () {
         Route::prefix('publishing-payment-cards')->controller(PublishingPaymentCardController::class)->group(function () {
             Route::get('/', 'index');
             Route::get('options', 'options');
+            Route::get('customers', 'customers');
             Route::get('history', 'history');
             Route::get('{cardId}', 'show')->whereUlid('cardId');
             Route::post('/', 'store');
             Route::post('{cardId}/entries', 'addEntry')->whereUlid('cardId');
+            Route::post('{cardId}/corrections', 'correct')->whereUlid('cardId');
             Route::post('{cardId}/fee', 'changeFee')->whereUlid('cardId');
             Route::post('{cardId}/opening', 'opening')->whereUlid('cardId');
             Route::post('{cardId}/exchange', 'exchange')->whereUlid('cardId');

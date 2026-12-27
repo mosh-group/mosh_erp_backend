@@ -41,6 +41,8 @@ final class SocialSubtaskController extends Controller
             'paymentCardId' => 'prohibited_unless:command,publish|required_with:paymentFeeBps|string|ulid',
             'paymentFeeBps' => 'prohibited_unless:command,publish|required_with:paymentCardId|integer:strict|between:0,10000',
             'paymentUsdRateMicros' => 'prohibited_unless:command,publish|integer:strict|between:1,9999999',
+            'paymentCardVersion' => 'prohibited_unless:command,publish|integer:strict|min:1',
+            'paymentConfirmReserved' => 'prohibited_unless:command,publish|boolean:strict',
             'version' => 'required|integer|min:1',
             'requestId' => 'required|string|min:8|max:128',
         ], [
