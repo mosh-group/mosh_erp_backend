@@ -120,8 +120,7 @@ final class R19Notifications
             && ((!empty($task['socialFlow']['senderId'])
                 && in_array($task['socialFlow']['stage'] ?? '', ['production_assignment', 'distribution'], true))
                 || ($task['followUp']['stage'] ?? '') === 'published');
-        // Taking the task personally keeps the same assignee, but resolves
-        // the opinion request. Its notification must leave the inbox too.
+        // The feedback request is resolved even when the manager takes the work personally.
         if ($previous && $task && TaskHandoff::isOpinion($previous) && !TaskHandoff::isOpinion($task)) {
             $queueChanged = true;
         }
@@ -217,10 +216,9 @@ final class R19Notifications
             'returned' => !empty($flow['publishingRevision']) && ($flow['productionDepartment'] ?? '') === SocialSubtaskFlow::PUBLISHING
                 ? ['إرجاع من النشر: ', 'سبب الإرجاع: '.$flow['note']]
                 : ['مهمة معادة للمتابعة: ', 'راجع سبب الإرجاع وأكمل المطلوب أو حوّل المهمة إلى القسم المناسب.'],
-            'review' => ['مطلوب مراجعتك: ', 'راجع العمل واعتمده أو اطلب تعديلاً من المنفّذ.'],
-            'changes' => ['مطلوب تعديل: ', 'راجع ملاحظات التعديل ثم أعد إرسال العمل للمراجعة.'],
+            'changes' => ['مطلوب تعديل: ', 'راجع ملاحظات التعديل ثم أعد تسليم العمل.'],
             'final' => ['مطلوب الاعتماد النهائي والتسليم: ', 'تمت الموافقة على العمل. اعتمده وسلّمه إلى المرسل.'],
-            'delivered' => ['تم تسليم العمل إليك: ', 'اعتمد مدير القسم العمل وأعاده إليك للمتابعة.'],
+            'delivered' => ['تم تسليم العمل إليك: ', 'وصلك العمل من القسم المنفّذ. يمكنك متابعته أو طلب تعديل.'],
             'routed' => !empty($flow['repeat']) ? ['مهمة معادة للمتابعة: ', 'عادت المهمة إليك. راجع آخر الملاحظات.'] : null,
             default => null,
         };
@@ -246,21 +244,20 @@ final class R19Notifications
             return ['مهمة جديدة للتنفيذ: ', 'المرسل: '.$flow['handoffFrom']['name'].' — '.$flow['handoffFrom']['department'].'. راجع تفاصيل المهمة وملاحظاتها.'];
         }
         if ($stage === 'production' && !empty($flow['revisionNote'])) {
-            return ['مطلوب تعديل: ', 'راجع ملاحظات التعديل في المهمة ثم أعد العمل للمراجعة.'];
+            return ['مطلوب تعديل: ', 'راجع ملاحظات التعديل ثم أعد تسليم العمل.'];
         }
         if ($stage === 'production' && !empty($flow['producerId']) && $flow['producerId'] === self::assignee($task)) {
-            return ['مهمة جديدة للتنفيذ: ', 'بعد التنفيذ أرسل العمل لموظف التسويق الذي طلبه أو لمدير قسمك للمراجعة.'];
+            return ['مهمة جديدة للتنفيذ: ', 'بعد التنفيذ سلّم العمل لموظف التسويق الذي طلبه أو اطلب رأي مدير قسمك.'];
         }
         return match ($stage) {
             'production_assignment' => ['مهمة بانتظار التوزيع: ', 'اختر موظفاً من قسمك لتنفيذ طلب التسويق.'],
-            'production_review' => ['مهمة بانتظار مراجعة القسم: ', 'راجع العمل وأرسله لموظف التسويق الذي طلبه أو أعده للمنفّذ للتعديل.'],
-            'requester_review' => ['مهمة بانتظار موافقتك: ', CustomerPackages::includesTask($task)
-                ? 'راجع العمل ووافق عليه أو اطلب تعديلاً أو حوّله لقسم آخر.'
-                : 'راجع العمل وأرسله لمدير القسم المنفّذ للاعتماد النهائي أو اطلب تعديلاً من المنفّذ.'],
+            'production_review' => ['مطلوب إبداء رأيك: ', 'راجع العمل وأرسله لموظف التسويق الذي طلبه أو أعده للمنفّذ للتعديل.'],
             'production_approval' => ['مهمة بانتظار التسليم النهائي: ', 'وافق موظف التسويق على العمل. اعتمده وسلّمه للتسويق أو أعده للمنفّذ للتعديل.'],
             'key_account' => ($previous['socialFlow']['stage'] ?? '') === 'production_approval'
                 ? ['تم التسليم للتسويق: ', 'سلّمك مدير القسم المنفّذ العمل. يمكنك إرساله للنشر مباشرة أو طلب رأي مديرك.']
-                : null,
+                : (in_array($previous['socialFlow']['stage'] ?? '', ['production','production_review'], true)
+                    && !empty($flow['deliveredProduction'])
+                    ? ['تم التسليم للتسويق: ', 'وصلك العمل من القسم المنفّذ. يمكنك متابعته أو طلب تعديل.'] : null),
             default => null,
         };
     }

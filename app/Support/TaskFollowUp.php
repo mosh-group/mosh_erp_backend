@@ -32,7 +32,7 @@ final class TaskFollowUp
     }
 
     /** Direct creation also records a sender (for pre-assignment returns), but
-     * only a request sent through a department queue requires two decisions. */
+     * only a request sent through a department queue requires delivery to the requester. */
     public static function requiresReview(array $task): bool
     {
         $flow = $task['followUp'] ?? [];
@@ -59,7 +59,7 @@ final class TaskFollowUp
     }
 
     /** A manager forwarding a queued request is the contact for questions.
-     * Once someone accepts the work, the original requester reviews the result. */
+     * The finished work still goes to the original requester. */
     private static function forward(User $actor, array $task, string $destination): array
     {
         $old = $task['followUp'] ?? [];
@@ -208,7 +208,7 @@ final class TaskFollowUp
                 && $next !== $old['followUp']['senderId']
                 && ($previous === $next || $state === 'new')
                 && $state !== 'finished' && ($state !== 'submitted' || ($old['employeeState'] ?? '') === 'submitted'),
-                409, 'أرسل العمل إلى طالب المهمة للمراجعة أولاً، ثم يعتمده مدير القسم للتسليم.');
+                409, 'سلّم العمل إلى طالب المهمة أولاً.');
             // Keep the requirement across a different assignment mode or executor.
             $task['followUp']['viaDistribution'] = $old['followUp']['viaDistribution'] = true;
         }
@@ -217,13 +217,13 @@ final class TaskFollowUp
             abort_unless(self::eligible($task), 409, 'أكمل مسار المراجعة أولاً.');
             abort_if($incomplete && $takeover, 409, 'أكمل المعلومات وحوّل المهمة للتنفيذ أولاً.');
             $fields = ['department', 'assigneeId', 'assignmentMode', 'parentTaskId', 'keyAccountFlow'];
-            if ($stage !== 'changes' && !$incomplete) $fields[] = 'employeeState';
+            if (in_array($stage, ['review', 'final'], true)) $fields[] = 'employeeState';
             foreach ($fields as $field) {
                 abort_if(($task[$field] ?? null) !== ($old[$field] ?? null), 409,
                     'أكمل المراجعة من إجراءات المتابعة الخاصة بهذه المهمة.');
             }
             abort_if(($stage === 'changes' || $incomplete) && in_array($task['employeeState'] ?? '', ['submitted', 'finished'], true),
-                409, $incomplete ? 'أكمل المعلومات وحوّل المهمة للتنفيذ أولاً.' : 'أعد إرسال التعديل إلى المرسل للمراجعة أولاً.');
+                409, $incomplete ? 'أكمل المعلومات وحوّل المهمة للتنفيذ أولاً.' : 'سلّم التعديل إلى طالب المهمة أولاً.');
         }
         if (!ManagerTaskDistribution::ordinary($task) || $takeover) {
             unset($task['followUp']);
@@ -396,8 +396,6 @@ final class TaskFollowUp
             return ['publish', 'publish_return'];
         }
         if ($employee === $flow['senderId'] && $task['department'] === $flow['senderDepartment']) {
-            if ($stage === 'review') return self::destinations($task)
-                ? ['request_changes', 'supplement', 'approve_review'] : ['request_changes', 'approve_review'];
             if (in_array($stage, ['returned', 'delivered'], true)
                 && in_array($state, ['new', 'received', 'working', 'paused'], true)) {
                 $actions = [];
@@ -616,11 +614,11 @@ final class TaskFollowUp
                 break;
             case 'request_review':
                 unset($flow['needsExecution']);
-                $flow['stage'] = 'review';
+                $flow['stage'] = 'delivered';
                 $flow['workerId'] = (string) $actor->employee_id;
                 $flow['workerName'] = $actor->employee->data['name'] ?? $actor->name;
                 $flow['submittedAt'] = now()->toIso8601String();
-                $text = 'أُرسل العمل للمراجعة';
+                $text = 'سُلّم العمل لطالب التنفيذ';
                 break;
             case 'request_changes':
                 $department = $flow['productionDepartment'];
@@ -628,18 +626,12 @@ final class TaskFollowUp
                 $flow['stage'] = 'changes';
                 $text = 'طُلب تعديل العمل من المنفّذ';
                 break;
-            case 'approve_review':
-                $department = $flow['productionDepartment'];
-                $target = DepartmentManagers::workEffective()[$department] ?? '';
-                $flow['stage'] = 'final';
-                $text = 'تمت الموافقة وأُرسل العمل لمدير القسم للاعتماد النهائي والتسليم';
-                break;
-            case 'deliver':
+            case 'deliver': // Only requests already in the old final queue.
                 $flow['stage'] = 'delivered';
                 $text = 'اعتمد مدير القسم العمل وسلّمه للمرسل';
                 break;
         }
-        $manager = $command === 'approve_review' || (in_array($command, ['reroute','supplement'], true) && $target === '');
+        $manager = in_array($command, ['reroute','supplement'], true) && $target === '';
         $assignment = self::assignment($task, $department, $target, $manager);
         if ($revision && !$assignment) {
             $target = '';
@@ -651,7 +643,7 @@ final class TaskFollowUp
             $text = 'طُلب تعديل بعد التسليم وأُرسل لمدير القسم لإعادة التوزيع لتعذّر إسناده للمنفّذ السابق';
         }
         abort_unless($assignment, 409, match ($command) {
-            'request_review' => 'حساب طالب المهمة غير متاح للمراجعة. راجع الإدارة لتحديث صلاحياته أو تفعيله.',
+            'request_review' => 'حساب طالب المهمة غير متاح للاستلام. راجع الإدارة لتحديث صلاحياته أو تفعيله.',
             'publish' => 'حساب موظف التسويق الذي أرسل المهمة غير متاح. راجع الإدارة قبل تسجيل النشر.',
             default => 'لا يوجد حساب متاح للمستلم بصلاحيات متابعة هذه المهمة.',
         });
@@ -662,13 +654,14 @@ final class TaskFollowUp
         if ($note === '' && in_array($command, ['return_sender', 'request_changes'], true)) {
             $note = mb_substr($comment, 0, 2000);
         }
-        if (!empty($flow['pendingReviews']) && in_array($command, ['deliver','return_sender'], true)
+        $delivered = in_array($command, ['request_review', 'deliver'], true);
+        if (!empty($flow['pendingReviews']) && ($delivered || $command === 'return_sender')
             && $recipient === $flow['pendingReviews'][array_key_last($flow['pendingReviews'])]['senderId']) {
             $pending = $flow['pendingReviews'];
             $flow = array_pop($pending);
             if ($pending) $flow['pendingReviews'] = $pending;
-            $text .= ' واستؤنفت مراجعة عمل قسم '.$flow['productionDepartment'];
-        } elseif ($command === 'deliver') {
+            $text .= ' وعادت متابعة عمل قسم '.$flow['productionDepartment'];
+        } elseif ($delivered) {
             $flow['deliveredChatCount'] = count($patch['workChat'] ?? $chat);
         }
         $flow['actorName'] = $actor->name;

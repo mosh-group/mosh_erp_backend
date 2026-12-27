@@ -14,6 +14,8 @@ final class DirectWorkSettingsTest extends TestCase
     private const API = '/api/direct-work-settings';
     private const ENABLE = ['requestId'=>'enable-design','department'=>'التصميم','expectedEnabled'=>false,'enabled'=>true];
     private const DISABLE = ['requestId'=>'disable-design','department'=>'التصميم','expectedEnabled'=>true,'enabled'=>false];
+    private const ALLOW_WORKER = ['requestId'=>'allow-worker','employeeId'=>'worker','department'=>'التصميم',
+        'expectedEnabled'=>false,'expectedPolicy'=>'default','policy'=>'allow'];
     private const START = ['_version'=>1,'directWork'=>true,'mode'=>'active'];
 
     protected function beforeRefreshingDatabase(): void
@@ -95,6 +97,76 @@ final class DirectWorkSettingsTest extends TestCase
         $this->patchJson('/api/work-presence/id:worker',self::START)->assertOk();
         $this->signIn('worker');
         $this->assertPolicy(true);
+    }
+
+    public function test_individual_access_overrides_department_without_enabling_other_employees_or_losing_previous_sessions(): void
+    {
+        foreach (['worker', 'manager', 'root2'] as $name) {
+            $this->signIn($name);
+            $this->postJson(self::API, self::ALLOW_WORKER)->assertForbidden();
+        }
+        $this->signIn('mosh_admin');
+        $list = $this->getJson(self::API)->assertOk()->json('data.employees');
+        $record = collect($list)->firstWhere('id', 'worker');
+        $this->assertSame(['id'=>'worker','name'=>'worker','employeeNo'=>'','department'=>'التصميم','policy'=>'default'], $record);
+        $this->postJson(self::API, self::ALLOW_WORKER)->assertOk()->assertJsonFragment(['id'=>'worker','policy'=>'allow']);
+        $this->postJson(self::API, self::ALLOW_WORKER)->assertOk();
+        $this->postJson(self::API, ['requestId'=>'invalid-stale-worker'] + self::ALLOW_WORKER)->assertConflict();
+        $audit = AuditEvent::where('resource','direct-work-settings')->sole();
+        $this->assertSame('worker', $audit->record_id);
+        $this->assertSame('default', $audit->before_data['policy']);
+        $this->assertSame('allow', $audit->after_data['policy']);
+        $this->signIn('manager');
+        $this->assertPolicy(false);
+        $this->signIn('worker');
+        $this->assertPolicy(true);
+        $this->postJson('/api/work-presence', ['id'=>'id:worker','mode'=>'active'])->assertCreated();
+        $started = $this->patchJson('/api/work-presence/id:worker', self::START)->assertOk()->json('data.directWorkAt');
+        $this->travel(5)->minutes();
+        $this->signIn('mosh_admin');
+        $this->postJson(self::API, self::ENABLE)->assertOk()->assertJsonFragment(['id'=>'worker','policy'=>'allow']);
+        $deny = ['requestId'=>'deny-worker','expectedEnabled'=>true,'expectedPolicy'=>'allow','policy'=>'deny'] + self::ALLOW_WORKER;
+        $this->postJson(self::API, $deny)->assertOk()->assertJsonFragment(['id'=>'worker','policy'=>'deny']);
+        $this->postJson(self::API, self::DISABLE)->assertOk();
+        $this->postJson(self::API, ['requestId'=>'reenable-department'] + self::ENABLE)->assertOk();
+        $this->signIn('manager');
+        $this->assertPolicy(true);
+        $this->signIn('worker');
+        $this->assertPolicy(false);
+        $this->patchJson('/api/work-presence/id:worker', ['_version'=>2, 'directWork'=>false,
+            'directWorkDetails'=>['description'=>'side task','assignedBy'=>'lead','billable'=>false]])->assertOk();
+        $this->getJson('/api/workday')->assertOk()->assertJsonPath('data.workday.activities.0.endAt',$started + 300000);
+        $this->patchJson('/api/work-presence/id:worker', ['_version'=>3] + self::START)->assertUnprocessable();
+        $this->signIn('mosh_admin');
+        $this->postJson(self::API, ['requestId'=>'inherit-worker','policy'=>'default','expectedPolicy'=>'deny'] + $deny)
+            ->assertOk()->assertJsonFragment(['id'=>'worker','policy'=>'default']);
+        $this->signIn('worker');
+        $this->assertPolicy(true);
+        $this->patchJson('/api/work-presence/id:worker', ['_version'=>3] + self::START)->assertOk();
+    }
+
+    public function test_employee_permissions_validate_policy_and_follow_the_current_employment_department(): void
+    {
+        $this->signIn('mosh_admin');
+        foreach ([['employeeId'=>''],['employeeId'=>[]],['enabled'=>true],['expectedPolicy'=>null],['policy'=>'surprise']] as $bad) {
+            $this->postJson(self::API,$bad + self::ALLOW_WORKER)->assertUnprocessable();
+        }
+        $this->postJson(self::API,['employeeId'=>'other'] + self::ALLOW_WORKER)->assertConflict();
+        $this->postJson(self::API,['employeeId'=>'unknown'] + self::ALLOW_WORKER)->assertConflict();
+        $this->postJson(self::API,['expectedEnabled'=>true] + self::ALLOW_WORKER)->assertConflict();
+        $this->assertFalse(Setting::whereKey('_direct_work_settings')->exists());
+        $this->postJson(self::API,self::ALLOW_WORKER)->assertOk();
+        $worker = Employee::findOrFail('worker');
+        $worker->update(['department'=>'المونتاج','data'=>['department'=>'المونتاج'] + $worker->data]);
+        $this->getJson(self::API)->assertOk()
+            ->assertJsonFragment(['id'=>'worker','department'=>'المونتاج','policy'=>'default']);
+        $this->postJson(self::API,['requestId'=>'worker-transferred'] + self::ALLOW_WORKER)->assertConflict();
+        $this->signIn('worker');
+        $this->assertPolicy(false);
+        $this->signIn('mosh_admin');
+        $worker->update(['data'=>['active'=>false] + $worker->data]);
+        $this->getJson(self::API)->assertOk()->assertJsonMissing(['id'=>'worker']);
+        $this->postJson(self::API,['department'=>'المونتاج','requestId'=>'inactive-worker'] + self::ALLOW_WORKER)->assertConflict();
     }
 
     public function test_department_gate_uses_employee_record_and_disabling_preserves_active_sessions_history_and_review(): void

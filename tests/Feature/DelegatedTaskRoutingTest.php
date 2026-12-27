@@ -177,13 +177,12 @@ final class DelegatedTaskRoutingTest extends TestCase
         $command('SELF', 'assign', ['employeeIds'=>['temp']]);
         $command('SELF', 'send_requester');
         $this->loginAs('sender');
-        $command('SELF', 'accept');
-        $this->loginAs('temp');
-        $command('SELF', 'finalize');
-        $this->assertSame('sender', Task::findOrFail('SELF')->employee_id);
+        $accepted = Task::findOrFail('SELF');
+        $this->assertSame('key_account', $accepted->data['socialFlow']['stage']);
+        $this->assertSame('sender', $accepted->employee_id);
         $this->loginAs('lead');
         $this->getJson('/api/work-delegations?department='.urlencode(self::DESIGN))->assertOk()
-            ->assertJsonFragment(['selfApproval'=>true]);
+            ->assertJsonMissing(['selfApproval'=>true])->assertJsonFragment(['action'=>'توزيع المهمة']);
         $this->loginAs('temp');
         $command('TEAM', 'assign', ['employeeIds'=>['worker','temp']]);
         $this->getJson('/api/r34/social-subtasks/TEAM')->assertOk()->assertJsonPath('data.actions', ['deliver','start_share']);

@@ -19,11 +19,15 @@ final class DirectWorkSettingsController extends Controller
     {
         $actor = $request->user();
         abort_unless(DirectWork::canConfigure($actor), 403);
+        $employee = $request->hasAny(['employeeId', 'policy', 'expectedPolicy']);
         $input = $request->validate([
             'requestId'=>'required|string|min:8|max:128',
             'department'=>['required', 'string', Rule::in(WorkDelegations::departments())],
-            'enabled'=>'required|boolean:strict',
+            'enabled'=>$employee ? 'missing' : 'required|boolean:strict',
             'expectedEnabled'=>'required|boolean:strict',
+            'employeeId'=>$employee ? 'required|string|max:190' : 'missing',
+            'policy'=>$employee ? ['required', 'string', Rule::in(DirectWork::POLICIES)] : 'missing',
+            'expectedPolicy'=>$employee ? ['required', 'string', Rule::in(DirectWork::POLICIES)] : 'missing',
         ]);
         DirectWork::configure($actor, $input);
         // A delayed retry must see the current policy, even after a later change.

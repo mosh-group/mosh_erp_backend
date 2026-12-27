@@ -54,7 +54,7 @@ final class DelegatedTaskLog
             $action = match (true) {
                 $stage === 'approval' && $next === 'publishing' => 'اعتماد المهمة للنشر',
                 $stage === 'production_approval' && $next === 'key_account' => 'الاعتماد النهائي والتسليم',
-                $stage === 'production_review' && $next === 'requester_review' => 'اعتماد العمل للمراجعة',
+                $stage === 'production_review' && $next === 'key_account' => 'تسليم العمل للتسويق بعد إبداء الرأي',
                 in_array($stage, ['distribution','production_assignment','production_review'], true)
                     && in_array($next, ['key_account','production'], true) && !$changeDept => 'توزيع المهمة',
                 in_array($stage, ['production_assignment','production_review','production_approval','approval','distribution'], true)
@@ -62,8 +62,7 @@ final class DelegatedTaskLog
                 default => null,
             };
             $approval = ($stage === 'approval' && $next === 'publishing')
-                || ($stage === 'production_approval' && $next === 'key_account')
-                || ($stage === 'production_review' && $next === 'requester_review');
+                || ($stage === 'production_approval' && $next === 'key_account');
             $worker = $stage === 'approval' ? ($social['keyAccountId'] ?? '') : ($social['producerId'] ?? '');
         } elseif (CommandContext::permits(TaskFollowUp::COMMAND, $id)) {
             $finished = $was === 'delivered' && $now === 'completed';

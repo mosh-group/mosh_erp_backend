@@ -373,26 +373,16 @@ final class TaskReadQuery
             fn (array $task) => empty($task['pendingManagerDistribution'])));
     }
 
-    /**
-     * Review moves the actual assignment to another person. Show only the handoff
-     * summary to the previous worker and production board, never the other
-     * department's editable document, chat, files or review notes.
-     */
+    /** Only legacy manager deliveries still need a waiting summary. */
     public function followUpWaiting(User $user): array
     {
         $employee = (string) $user->employee_id;
         if (!$user->active || $user->must_change || $employee === '' || !$user->employee) return [];
-        $managed = array_filter(array_keys(DepartmentManagers::workEffective(), $employee, true),
-            fn (string $department) => ManagerTaskDistribution::canDistribute($user, $department));
         $rows = $this->undeleted()->where('status', 'in_progress')
-            ->whereIn('data->followUp->stage', ['review', 'final'])
+            ->where('data->followUp->stage', 'final')
+            ->where('data->followUp->workerId', $employee)
             ->whereRaw("COALESCE(".$this->scalar('archivedAt').", '') IN ('', '0')")
-            ->where(function (Builder $audience) use ($employee, $managed) {
-                $audience->where('data->followUp->workerId', $employee);
-                if ($managed) $audience->orWhere(fn (Builder $board) => $board
-                    ->where('data->followUp->stage', 'review')
-                    ->whereIn('data->followUp->productionDepartment', $managed));
-            })->orderByDesc('updated_at')->orderBy('id')->toBase()->get([
+            ->orderByDesc('updated_at')->orderBy('id')->toBase()->get([
                 'id', 'employee_id', 'data->title as title',
                 'data->customer as customer', 'data->taskNo as taskNo', 'data->number as number',
                 'data->followUp->stage as stage', 'data->followUp->workerId as workerId',
@@ -404,20 +394,14 @@ final class TaskReadQuery
         foreach ($rows as $row) {
             $department = $row->productionDepartment;
             $worker = $row->workerId;
-            if (!$department || !$worker || !$row->employee_id || $employee === $row->employee_id
-                || !in_array($row->stage, ['review', 'final'], true)) continue;
-            $personal = $employee === $worker;
-            if ($personal) {
-                if (!BusinessRules::taskEmployeeEligible($user->employee, $department)
-                    || RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'none') continue;
-            } elseif ($row->stage !== 'review' || !in_array($department, $managed, true)) {
-                continue;
-            }
+            if (!$department || $worker !== $employee || !$row->employee_id || $employee === $row->employee_id
+                || !BusinessRules::taskEmployeeEligible($user->employee, $department)
+                || RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'none') continue;
             $waiting[] = [
                 'id' => (string) $row->id, 'title' => $row->title ?? '', 'customer' => $row->customer ?? '',
                 'taskNo' => $row->taskNo ?? $row->number ?? '', 'department' => $department,
                 'assigneeId' => $worker, 'assignee' => $row->workerName ?? '',
-                'followUpWaiting' => true, 'departmentOnly' => !$personal,
+                'followUpWaiting' => true, 'departmentOnly' => false,
                 'followUp' => Arr::only((array) $row, ['stage', 'workerId', 'workerName', 'productionDepartment', 'senderName', 'at']),
             ];
         }
