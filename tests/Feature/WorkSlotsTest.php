@@ -182,6 +182,41 @@ final class WorkSlotsTest extends TestCase
         $this->assertSame('active', WorkPresence::findOrFail('id:worker')->data['mode']);
     }
 
+    public function test_start_answers_survive_reordering_and_breaks_and_bill_once_at_completion(): void
+    {
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();
+        $this->commit([$this->presence(['A','@direct'], ['directWork'=>true, 'directWorkTitle'=>'Comments',
+            'directWorkAssignedBy'=>' Lead ', 'directWorkBillable'=>true])])->assertOk();
+        $this->travel(1)->minute();
+        $order = ['@direct','A'];
+        $this->commit([$this->presence($order)])->assertOk();
+        $this->travel(1)->minute();
+        $this->commit([$this->breakCommand($order)])->assertOk();
+        $this->travel(3)->minutes();
+        $held = WorkPresence::findOrFail('id:worker')->data;
+        $this->assertSame('Lead', $held['directWorkAssignedBy']);
+        $this->assertTrue($held['directWorkBillable']);
+        $this->commit([$this->presence(null, ['mode'=>'off', 'directWorkBillable'=>false,
+            'directWorkDetails'=>['description'=>'Replied']])])->assertUnprocessable();
+        $this->commit([$this->breakCommand()])->assertOk();
+        $this->assertSame($order, $this->day()['workSlots']);
+        $this->travel(1)->minute();
+        $reviews = Setting::whereBetween('id', [DirectWorkBilling::PREFIX.'0', DirectWorkBilling::PREFIX.'g']);
+        $this->assertFalse($reviews->exists());
+        $finish = $this->presence(['A'], ['directWork'=>false, 'directWorkDetails'=>['description'=>' Replied ']]);
+        foreach ([1, 2] as $attempt) $this->commit([$finish], 'finish-direct-once')->assertOk();
+        $review = $reviews->sole()->value;
+        $this->assertSame('Lead', $review['assignedBy']);
+        $this->assertSame('Replied', $review['description']);
+        $this->assertSame(180000, $review['durationMs']);
+        $event = AuditEvent::where('resource','work-presence')->whereNotNull('after_data->directWorkDetails')->sole();
+        $this->assertSame(['description'=>'Replied', 'assignedBy'=>'Lead', 'billable'=>true], $event->after_data['directWorkDetails']);
+        $closed = WorkPresence::findOrFail('id:worker')->data;
+        foreach (['directWorkAssignedBy','directWorkBillable','directWorkTitle','directWorkDetails'] as $key) {
+            $this->assertArrayNotHasKey($key, $closed);
+        }
+    }
+
     public function test_background_side_task_survives_break_without_early_billing_or_charging_break_time(): void
     {
         $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();

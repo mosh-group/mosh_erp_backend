@@ -925,6 +925,8 @@
         "directWorkAt",
         "directWorkDetails",
         "directWorkTitle",
+        "directWorkAssignedBy",
+        "directWorkBillable",
         "workOrder",
         "updatedAt",
         "employeeId"
@@ -937,7 +939,7 @@
         "noWork": false,
         "id": "id:EMP-1"
       },
-      "behavior": "Own writes only. Server owns times. Optional workOrder lists up to three active task IDs in focus-first order, including @direct for a side task. It is validated and recorded in history. New parallel starts of directWork require employee permission, active day, directWorkTitle (160 chars) and workOrder. Older exclusive starts remain supported. End with directWorkDetails containing description (1000 chars), assignedBy (160) and billable (boolean). Closing details remain audit-only.",
+      "behavior": "Own writes only. Server owns times. Optional workOrder lists up to three active task IDs in focus-first order, including @direct for a side task. It is validated and recorded in history. Parallel starts of directWork require employee permission, active day, directWorkTitle (160 chars) and workOrder. Supply directWorkAssignedBy (160 chars) and directWorkBillable (boolean) together at start. These fields and the title are private, immutable through breaks and cleared on completion. End with directWorkDetails containing description (1000 chars). Legacy starts without the pair, including exclusive starts, must include assignedBy (160) and billable (boolean) in directWorkDetails at completion. Only completion records the full note in the audit and submits requested billing for review.",
       "source": "09,15,35,36",
       "mode": "map",
       "delete": false
