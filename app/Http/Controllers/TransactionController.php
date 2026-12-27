@@ -1,7 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 use App\Models\{User,Setting};
-use App\Support\{Records,BusinessRules,RecordAccess};
+use App\Support\{Records,BusinessRules,RecordAccess,WorkBreak};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\{DB,Validator};
 use Illuminate\Support\Str;
@@ -35,7 +35,14 @@ class TransactionController extends Controller
             }
             if ($undoOf) abort_if(DB::table('transactions')->where('undo_of',$undoOf)->exists(),409,'تم التراجع عن هذه العملية.');
             $tx=(string)Str::ulid(); $changes=[];
-            foreach ($ops as $op) $changes[]=Records::change($r->user(),$op,$tx);
+            foreach ($ops as $op) {
+                if ($op['resource'] === 'work-presence' && isset($op['data']['breakCommand'])) {
+                    abort_unless(count($ops) === 1, 422, 'يجب تنفيذ تغيير الاستراحة بمفرده.');
+                    $changes = WorkBreak::change($r->user(), $op, $tx);
+                } else {
+                    $changes[] = Records::change($r->user(), $op, $tx);
+                }
+            }
             BusinessRules::afterTransaction($r->user(),$changes,$tx);
             // Reload after derived totals, journals and workflow effects are committed.
             $public=[];

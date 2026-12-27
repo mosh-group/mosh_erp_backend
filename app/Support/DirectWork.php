@@ -114,14 +114,22 @@ final class DirectWork
         });
     }
 
+    /** Only the break command can persist breakSlots. It is never an input field. */
+    public static function held(?array $presence): bool
+    {
+        return ($presence['mode'] ?? '') === 'break' && is_array($presence['breakSlots'] ?? null)
+            && in_array(WorkSlots::DIRECT, $presence['breakSlots'], true);
+    }
+
     public static function apply(User $actor, ?array $old, array &$presence, int $now): void
     {
         $worker = (string) $presence['employeeId'];
         $started = !empty($old['directWork']);
+        $held = self::held($old);
         $running = !empty($presence['directWork']);
         $details = array_key_exists('directWorkDetails', $presence);
         $startAt = $old['directWorkAt'] ?? 0;
-        if ($started) {
+        if ($started || $held) {
             BusinessRules::need(($presence['directWorkTitle'] ?? null) === ($old['directWorkTitle'] ?? null),
                 'لا يمكن تعديل وصف المهمة الجانبية الجارية.');
         } elseif (array_key_exists('directWorkTitle', $presence)) {
@@ -130,7 +138,24 @@ final class DirectWork
         BusinessRules::need(!array_key_exists('directWorkAt', $presence) || $presence['directWorkAt'] === $startAt,
             'يُسجّل وقت المهمة الجانبية تلقائياً.');
         BusinessRules::need(!isset($old['employeeId']) || (string) $old['employeeId'] === $worker, 'لا يمكن تغيير صاحب سجل العمل.');
-        if (!$started && !$running) {
+        if (self::held($presence)) {
+            // Freeze this interval once. Do not bill it or ask for a closing
+            // note until the employee actually finishes the side assignment.
+            abort_unless(RecordAccess::own($actor, $presence), 403);
+            BusinessRules::need($started && !$running && !$details && $startAt > 0 && $startAt <= $now,
+                'تعذّر إيقاف المهمة الجانبية مؤقتاً. حدّث اللوحة.');
+            $presence['directWorkFirstAt'] = $old['directWorkFirstAt'] ?? $startAt;
+            $presence['directWorkElapsedMs'] = ($old['directWorkElapsedMs'] ?? 0) + ($now - $startAt);
+            $presence['directWorkAt'] = 0;
+            return;
+        }
+        if ($held) {
+            $resume = $running && is_array($presence['workOrder'] ?? null)
+                && in_array(WorkSlots::DIRECT, $presence['workOrder'], true);
+            BusinessRules::need($resume || (!$running && $presence['mode'] === 'off'),
+                'أنهِ الاستراحة لاستئناف المهمة الجانبية أو سجّل تفاصيلها عند إنهاء الدوام.');
+        }
+        if (!$started && !$held && !$running) {
             BusinessRules::need(!$details, 'لا توجد مهمة جانبية قيد التنفيذ.');
             if (($old['mode'] ?? 'off') === 'off' && $presence['mode'] !== 'off') {
                 BusinessRules::need(!WorkPresence::where('employee_id', $worker)->where('data->directWork', true)->exists(),
@@ -145,15 +170,15 @@ final class DirectWork
             BusinessRules::need($presence['mode'] === 'active' && empty($presence['noWork']) && !$details,
                 'أنهِ المهمة الجانبية وسجّل تفاصيلها قبل تغيير حالة العمل.');
             if (!$started) {
-                // Re-read the employee's actual department under the work-presence lock.
-                BusinessRules::need(self::enabled($actor->load('employee')), 'لا يمكنك بدء مهمة جانبية جديدة لأنّ الميزة غير مفعّلة لحسابك حالياً.');
+                // Losing permission to start new work must not strand a held assignment.
+                BusinessRules::need($held || self::enabled($actor->load('employee')), 'لا يمكنك بدء مهمة جانبية جديدة لأنّ الميزة غير مفعّلة لحسابك حالياً.');
                 BusinessRules::need(in_array($old['mode'] ?? '', ['active','break'], true),
                     'ابدأ يوم العمل قبل تسجيل مهمة جانبية.');
                 // Never start a second clock under an alternate presence id.
                 BusinessRules::need(!WorkPresence::where('employee_id', $worker)->where('id', '!=', $presence['id'])
                     ->whereIn('data->mode', ['active','break'])->exists(), 'لديك سجل عمل آخر نشط. حدّث الصفحة.');
                 $parallel = array_key_exists('workOrder', $presence);
-                if ($parallel || array_key_exists('directWorkTitle', $presence)) {
+                if (!$held && ($parallel || array_key_exists('directWorkTitle', $presence))) {
                     Validator::make($presence, [
                         'directWorkTitle' => ['required','string','max:160','regex:/[^\s\p{C}]/u'],
                     ], ['directWorkTitle.*'=>'اكتب وصفاً للمهمة الجانبية بما لا يتجاوز 160 حرفاً.'])->validate();
@@ -185,6 +210,6 @@ final class DirectWork
         ])->validate();
         $presence['directWorkDetails'] = $note;
         $presence['directWorkAt'] = 0;
-        unset($presence['directWorkTitle']);
+        unset($presence['directWorkTitle'], $presence['directWorkFirstAt'], $presence['directWorkElapsedMs']);
     }
 }

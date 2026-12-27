@@ -20,7 +20,7 @@ final class DirectWorkCharges
         $total = $rows->count();
         $lastPage = max(1, (int) ceil($total / 25));
         $page = max(1, min($lastPage, $page));
-        $fields = ['id','description','employeeName','department','startedAt','endedAt','customer','assignedBy','reviewer'];
+        $fields = ['id','description','employeeName','department','startedAt','endedAt','durationMs','customer','assignedBy','reviewer'];
         if ($stage !== 'pricing') array_push($fields, 'amount', 'currency');
         if ($stage === 'received') array_push($fields, 'receivedAt', 'receivedBy');
         $items = $rows->orderBy('updated_at', $stage === 'received' ? 'desc' : 'asc')->orderBy('id')

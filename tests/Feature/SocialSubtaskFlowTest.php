@@ -1687,6 +1687,41 @@ final class SocialSubtaskFlowTest extends TestCase
             min($end, $entry['endAt']) - max($start, $entry['startAt']), $entry['open']], $report['activities']);
     }
 
+    public function test_break_pauses_and_resumes_only_the_callers_share_with_their_board(): void
+    {
+        $this->assignTeamForTiming();
+        $this->signIn('DESIGNER');
+        $this->command('start_share')->assertOk();
+        $this->signIn('SECOND');
+        Task::create(['id'=>'SLOT-T', 'employee_id'=>'E-SECOND', 'department'=>'التصميم', 'status'=>'in_progress',
+            'version'=>1, 'data'=>['title'=>'Task', 'department'=>'التصميم', 'status'=>'in_progress',
+                'assigneeId'=>'E-SECOND', 'assignee'=>'SECOND', 'employeeState'=>'received']]);
+        $this->updateTaskOutsideTeam('SLOT-T', ['employeeState'=>'working', 'workTiming'=>['_slot'=>'focus']]);
+        $order = ['SLOT-T', self::ID];
+        $this->command('start_share', ['slot'=>'back', 'workOrder'=>$order])->assertOk();
+        $this->travel(1)->minute();
+        $this->getJson('/api/workday')->assertOk()->assertJsonPath('data.workday.workSlots', $order);
+        $dispatch = function (int $version, array $data): void {
+            $this->postJson('/api/transactions', ['operations'=>[[
+                'resource'=>'work-presence', 'id'=>'id:E-SECOND', 'action'=>'update', 'version'=>$version, 'data'=>$data,
+            ]]], ['Idempotency-Key'=>(string) Str::uuid()])->assertOk();
+        };
+        $dispatch(1, ['breakCommand'=>'pause', 'breakSlots'=>$order]);
+        $this->travel(2)->minutes();
+        $this->getJson('/api/workday')->assertOk()->assertJsonPath('data.workday.workSlots', []);
+        $timers = $this->task()->data['socialFlow']['productionTimers'];
+        $this->assertSame('paused', $timers['E-SECOND']['state']);
+        $this->assertSame('working', $timers['E-DESIGNER']['state']);
+        $dispatch(2, ['breakCommand'=>'resume']);
+        $this->travel(1)->minute();
+        $day = $this->getJson('/api/workday')->assertOk()->json('data.workday');
+        $this->assertSame($order, $day['workSlots']);
+        $this->assertSame(['task','break','task'], array_column($day['activities'], 'kind'));
+        $this->assertSame([self::ID, self::ID], array_column($day['backgroundActivities'], 'taskId'));
+        $this->assertSame([60000,60000], array_map(fn ($r) => $r['endAt'] - $r['startAt'], $day['backgroundActivities']));
+        $this->assertSame([[self::ID, 240000, true]], $this->shareIntervals('DESIGNER'));
+    }
+
     public function test_team_share_order_and_delivery_only_affect_the_participant_clock(): void
     {
         $this->assignTeamForTiming();

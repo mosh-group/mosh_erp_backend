@@ -18,18 +18,25 @@ final class DirectWorkBilling
     {
         if (($details['billable'] ?? null) !== true) return;
         abort_unless(RecordAccess::own($actor, $old) && RecordAccess::own($actor, $after), 403);
-        $startedAt = (int) ($old['directWorkAt'] ?? 0);
-        $endedAt = (int) ($after['updatedAt'] ?? 0);
-        abort_unless(!empty($old['directWork']) && empty($after['directWork'])
+        // Keep the real calendar bounds and the original activity identity.
+        // Only time actually worked contributes to the duration shown for review.
+        $held = DirectWork::held($old);
+        $segmentAt = (int) ($old['directWorkAt'] ?? 0);
+        $startedAt = (int) ($old['directWorkFirstAt'] ?? $segmentAt);
+        $endedAt = (int) ($held ? ($old['breakAt'] ?? 0) : ($after['updatedAt'] ?? 0));
+        $durationMs = (int) ($old['directWorkElapsedMs'] ?? 0) + ($held ? 0 : $endedAt - $segmentAt);
+        abort_unless(($held || !empty($old['directWork'])) && empty($after['directWork'])
             && !empty($old['id']) && $old['id'] === ($after['id'] ?? null)
-            && $startedAt > 0 && $endedAt >= $startedAt, 409, 'تغيّر توقيت المهمة الجانبية. حدّث الصفحة.');
+            && $startedAt > 0 && $durationMs >= 0 && $durationMs <= $endedAt - $startedAt
+            && ($held || ($segmentAt >= $startedAt && $segmentAt <= $endedAt)),
+            409, 'تغيّر توقيت المهمة الجانبية. حدّث الصفحة.');
 
         // Snapshot the employee's actual department, never one supplied in the close request.
         $employee = $actor->employee;
         $department = DirectWork::department($actor);
         $activityId = 'direct:'.$old['id'].':'.$startedAt;
         $id = hash('sha256', $activityId);
-        $review = compact('id', 'activityId', 'department', 'startedAt', 'endedAt') + [
+        $review = compact('id', 'activityId', 'department', 'startedAt', 'endedAt', 'durationMs') + [
             'status' => 'pending', 'employeeId' => (string) $employee->id,
             'employeeName' => $employee->data['name'] ?? $actor->name,
             'description' => $details['description'], 'assignedBy' => $details['assignedBy'],
@@ -60,7 +67,7 @@ final class DirectWorkBilling
     {
         $reviews = self::pending($actor)?->orderBy('created_at')->orderBy('id')->get(['value'])
             ->map(fn (Setting $row) => array_intersect_key($row->value, array_flip([
-                'id', 'employeeName', 'department', 'startedAt', 'endedAt', 'description', 'assignedBy',
+                'id', 'employeeName', 'department', 'startedAt', 'endedAt', 'durationMs', 'description', 'assignedBy',
             ])))->all() ?? [];
         return ['reviews' => $reviews, 'count' => count($reviews)];
     }

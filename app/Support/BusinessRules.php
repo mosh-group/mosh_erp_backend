@@ -8,7 +8,7 @@ use Illuminate\Support\Str;
 
 class BusinessRules
 {
-    public static function validate(User $actor,string $resource,?array $old,array &$d): void {
+    public static function validate(User $actor,string $resource,?array $old,array &$d,?int $transitionAt=null): void {
         foreach (['startDate','endDate','hireDate','birthDate','date','dueDate','lastWorkDay','openingDate'] as $key) if (!empty($d[$key])) Validator::make($d,[$key=>'date_format:Y-m-d'])->validate();
         if (!empty($d['startDate'])&&!empty($d['endDate'])) self::need($d['endDate']>=$d['startDate'],'تاريخ النهاية يسبق البداية.');
         if (in_array($resource,['customers','services','salespeople','sales-teams','employees','suppliers','wisdom'],true)) {
@@ -18,7 +18,7 @@ class BusinessRules
         }
         if (in_array($resource,['customers','suppliers'],true)) Validator::make($d,['paymentDays'=>'nullable|numeric|between:0,3650','secondaryContacts.*.name'=>'required|string|max:200','secondaryContacts.*.email'=>'nullable|email:rfc'])->validate();
         switch ($resource) {
-            case 'tasks': self::task($actor,$old,$d); break;
+            case 'tasks': self::task($actor,$old,$d,$transitionAt); break;
             case 'employees': self::employee($actor,$old,$d); break;
             case 'hr-requests': self::hrRequest($actor,$old,$d); break;
             case 'hr-approvals': self::legacyApproval($actor,$old,$d); break;
@@ -40,7 +40,7 @@ class BusinessRules
             case 'work-presence':
                 Validator::make($d,['mode'=>'required|in:active,break,off','noWork'=>'sometimes|boolean','directWork'=>'sometimes|boolean'])->validate();
                 if ($d['mode']!=='active') $d['noWork']=false;
-                $now=now()->getTimestampMs();
+                $now=$transitionAt ?? now()->getTimestampMs();
                 DirectWork::apply($actor, $old, $d, $now);
                 foreach (['startedAt','breakAt','endedAt','noWorkAt'] as $key) $d[$key]=$old[$key]??0;
                 if (!empty($d['noWork'])&&empty($old['noWork'])) $d['noWorkAt']=$now;
@@ -275,7 +275,7 @@ class BusinessRules
         $task['customer'] = $customer->data['name'];
     }
 
-    private static function task(User $a,?array $old,array &$d): void {
+    private static function task(User $a,?array $old,array &$d,?int $transitionAt): void {
         \App\Services\R34\TaskPolicy::apply($a,$old,$d);
         R19TaskPriority::apply($a,$old,$d);
         $statuses=['new','in_progress','completed','awaiting_invoice','invoiced','cancelled','archived_invoiced','archived_no_invoice','shared_container'];
@@ -359,7 +359,7 @@ class BusinessRules
                 self::need(in_array($state,['new'=>['received','working'],'received'=>['working'],'working'=>['paused','submitted'],'paused'=>['working','submitted']][$prior]??[],true),'انتقال حالة الموظف غير صالح.');
             }
         }
-        TaskExecutionClock::apply($a,$old,$d);
+        TaskExecutionClock::apply($a,$old,$d,$transitionAt);
         TaskQueueTransfer::observeApprovalIntent($a, $old, $d);
         $running=!empty($d['workTiming']['activeStartedAt']);
         $finishedOwnPublication = false;

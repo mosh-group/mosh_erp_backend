@@ -145,14 +145,14 @@ final class TaskExecutionClock
         else unset($task['socialFlow']['productionTimers']);
     }
 
-    public static function apply(User $actor,?array $old,array &$d): void
+    public static function apply(User $actor,?array $old,array &$d,?int $transitionAt=null): void
     {
         $before=is_array($old['workTiming']??null)?$old['workTiming']:[];
         $candidate=is_array($d['workTiming']??null)?$d['workTiming']:[];
         $command=$candidate['_command']??null;
         BusinessRules::need($command===null||$command==='repair_missing','أمر توقيت غير صالح.');
         $repair=$command==='repair_missing';
-        $ms=now()->getTimestampMs();
+        $ms=$transitionAt ?? now()->getTimestampMs();
         $prior=$old['employeeState']??'new';$state=$d['employeeState']??'new';
         $wasRunning=$prior==='working'&&($old['status']??'in_progress')==='in_progress';
         $assigned=(string)($old['assigneeId']??'')!==(string)($d['assigneeId']??'');

@@ -721,6 +721,16 @@ final class SocialSubtaskFlow
         return $data;
     }
 
+    /** Reuse the worker's own share command inside the board's atomic break. */
+    public static function breakShare(User $actor, array $task, bool $pause, string $slot): ?array
+    {
+        $command = $pause ? 'pause_share' : 'resume_share';
+        if (!in_array($command, self::actions($actor, $task), true)) return null;
+        $input = ['command'=>$command];
+        if (!$pause) $input['slot'] = $slot;
+        return self::handoff($actor, $task, $input);
+    }
+
     public static function perform(User $actor, string $id, array $input): array
     {
         $result = R19Store::commit($actor, self::COMMAND.':'.$id, $input, function (string $tx) use ($actor, $id, $input) {
