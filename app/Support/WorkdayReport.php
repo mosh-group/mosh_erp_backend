@@ -80,14 +80,47 @@ final class WorkdayReport
     {
         [$dayStart, $dayEnd] = self::bounds($date, $zone);
         $cutoff = min($dayEnd, $asOf);
+        $projection = self::project($employee, $tasks, $presence, $audit, $asOf, [$dayStart, $dayEnd]);
+        $issues = $projection['issues'];
+        // The original clocks can span midnight. A role change may produce a
+        // whole slice outside the selected day even if the clock overlaps it.
+        foreach (['activities', 'backgroundActivities'] as $field) {
+            $projection[$field] = array_values(array_filter($projection[$field],
+                static fn ($row) => $row['startAt'] < $dayEnd && ($row['endAt'] > $dayStart
+                    || ($row['open'] && $row['endAt'] === $dayStart))));
+        }
+        if ($asOf >= $dayEnd) $projection['workSlots'] = [];
+        $coverage = [];
+        if (!$issues && $trackingSince !== null && $trackingSince < $cutoff) {
+            $coverage[] = ['startAt' => max($trackingSince, $dayStart), 'endAt' => $cutoff];
+        }
+        return [
+            'version' => 'workday-r8', 'employeeId' => (string)$employee['id'], 'date' => $date,
+            'timeZone' => $zone, 'asOf' => $asOf, 'live' => $asOf >= $dayStart && $asOf < $dayEnd,
+            'complete' => !$issues && $trackingSince !== null && $trackingSince <= $dayStart,
+            'activityAvailable' => true, 'historyPartial' => $trackingSince === null || $trackingSince > $dayStart || (bool)$issues,
+            'trackingSince' => $trackingSince, 'attendance' => array_values($attendance),
+            'coverage' => $coverage, 'issues' => $issues,
+        ] + $projection;
+    }
+
+    /** Replay the same raw sessions and role changes for both reports. Only a
+     * daily time ledger excludes clocks past its 24-hour accounting limit.
+     * Reviewing a forgotten clock never books or repairs its elapsed time. */
+    public static function project(array $employee, array $tasks, array $presence, array $audit,
+        int $asOf, ?array $day = null): array
+    {
+        $daily = $day !== null;
+        [$dayStart, $dayEnd] = $day ?? [0, PHP_INT_MAX];
+        $cutoff = min($dayEnd, $asOf);
         $activities = []; $issues = []; $seen = [];
-        $add = function (array $r) use (&$activities, &$issues, &$seen, $dayStart, $dayEnd, $cutoff, $asOf): void {
+        $add = function (array $r) use (&$activities, &$issues, &$seen, $dayStart, $dayEnd, $cutoff, $asOf, $daily): void {
             $a = TaskExecutionClock::epoch($r['startAt'] ?? null);
             $b = TaskExecutionClock::epoch($r['endAt'] ?? null);
             $open = ($r['open'] ?? false) === true;
             if ($open) $b = $asOf;
             if ($a === null || $b === null || $b < $a || $a > $asOf || $b > $asOf + 2000
-                || $b - $a > TaskExecutionClock::MAX_SESSION_MS) {
+                || ($daily && $b - $a > TaskExecutionClock::MAX_SESSION_MS)) {
                 $issues[] = 'توجد جلسة بتوقيت ناقص أو متعارض أو تجاوزت ٢٤ ساعة؛ لم نخمن مدتها.';
                 return;
             }
@@ -178,26 +211,7 @@ final class WorkdayReport
         if ($currentCount > 1) $issues[] = 'يوجد أكثر من سجل حالة نشطة لهذا الموظف؛ يلزم مراجعته.';
         $issues = array_values(array_unique($issues));
         $projection = WorkSlots::project($activities, $orders, $asOf);
-        // The original clocks can span midnight. A role change may produce a
-        // whole slice outside the selected day even if the clock overlaps it.
-        foreach (['activities', 'backgroundActivities'] as $field) {
-            $projection[$field] = array_values(array_filter($projection[$field],
-                static fn ($row) => $row['startAt'] < $dayEnd && ($row['endAt'] > $dayStart
-                    || ($row['open'] && $row['endAt'] === $dayStart))));
-        }
-        if ($asOf >= $dayEnd) $projection['workSlots'] = [];
-        $coverage = [];
-        if (!$issues && $trackingSince !== null && $trackingSince < $cutoff) {
-            $coverage[] = ['startAt' => max($trackingSince, $dayStart), 'endAt' => $cutoff];
-        }
-        return [
-            'version' => 'workday-r8', 'employeeId' => (string)$employee['id'], 'date' => $date,
-            'timeZone' => $zone, 'asOf' => $asOf, 'live' => $asOf >= $dayStart && $asOf < $dayEnd,
-            'complete' => !$issues && $trackingSince !== null && $trackingSince <= $dayStart,
-            'activityAvailable' => true, 'historyPartial' => $trackingSince === null || $trackingSince > $dayStart || (bool)$issues,
-            'trackingSince' => $trackingSince, 'attendance' => array_values($attendance),
-            'coverage' => $coverage, 'issues' => $issues,
-        ] + $projection;
+        return $projection + ['issues' => $issues];
     }
 
     public static function bounds(string $date, string $zone): array

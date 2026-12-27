@@ -209,7 +209,13 @@ final class SocialSubtaskFlow
     public static function canExecuteMarketingAssignment(User $user): bool
     {
         if (!self::canReceiveSocialTasks($user)) return false;
-        if ($user->allowsWork('marketing', 'status')) return true;
+        return $user->allowsWork('marketing', 'status')
+            || ($user->marketingEmployeePermissions() === null && self::formerMarketingPreset($user));
+    }
+
+    /** Recognize the exact historical preset. A custom denial stays a denial. */
+    public static function formerMarketingPreset(User $user): bool
+    {
         $overrides = $user->data['moduleOverrides'] ?? [];
         $marketing = $overrides['marketing'] ?? [];
         $former = $overrides['social'] ?? [];

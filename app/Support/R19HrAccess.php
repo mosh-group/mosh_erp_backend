@@ -46,11 +46,11 @@ final class R19HrAccess
         $raw = $employee->data['directManager'] ?? '';
         $raw = is_string($raw) ? trim($raw) : '';
         if ($raw !== '') {
-            $candidate = Employee::find($raw);
-            if (!$candidate) {
-                $matches = Employee::where('data->name', $raw)->get();
-                if ($matches->count() === 1) $candidate = $matches->first();
-            }
+            $candidate = Setting::memoizedRead('@direct-manager:'.$raw, function () use ($raw) {
+                if ($byId = Employee::find($raw)) return $byId;
+                $matches = Employee::where('data->name', $raw)->limit(2)->get();
+                return $matches->count() === 1 ? $matches->first() : null;
+            });
             $department = $employee->data['department'] ?? '';
             $coverage = DepartmentManagers::coverage();
             if ($candidate && (string)$candidate->id === ($coverage['primary'][$department] ?? null) && isset($coverage['acting'][$department])) {
@@ -60,7 +60,8 @@ final class R19HrAccess
             return $candidate && self::activeEmployee($candidate) && (string)$candidate->id !== (string)$employee->id ? (string)$candidate->id : '';
         }
         $id = DepartmentManagers::effective()[$employee->data['department'] ?? ''] ?? '';
-        $candidate = is_scalar($id) && (string)$id !== '' ? Employee::find((string)$id) : null;
+        $candidate = is_scalar($id) && (string)$id !== ''
+            ? Setting::memoizedRead('@department-manager:'.$id, fn () => Employee::find((string)$id)) : null;
         return $candidate && self::activeEmployee($candidate) && (string)$candidate->id !== (string)$employee->id ? (string)$candidate->id : '';
     }
 

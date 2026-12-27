@@ -27,6 +27,10 @@ class RecordAccess
         // All active accounts need the staff directory for assignments/managers.
         // document() still removes private HR fields from other employees.
         if ($resource==='employees') return true;
+        // A personal logistics receipt does not require access to the dispatch workspace.
+        if ($resource === 'support-requests' && ($d['type'] ?? '') === 'logistics'
+            && in_array($action, ['list', 'details'], true)
+            && ($d['createdById'] ?? null) === ($u->employee_id ?: $u->id)) return true;
         // Self-service and a manager's assigned approval are available from their own workspaces.
         if ($resource === 'hr-requests' && in_array($action, ['list', 'details'], true)) {
             if (($d['type'] ?? null) === 'sick_leave' && !empty($d['data']['medicalReportKey'])) {
@@ -132,7 +136,7 @@ class RecordAccess
             && empty($task['deletedAt']) && empty($task['archivedAt']) && !PersonalTask::matches($task)
             && empty($task['keyAccountFlow']) && empty($task['sharedDistributionRoot'])
             && empty($task['sharedTeamContainer']) && ($task['sharedNodeType'] ?? '') !== 'team'
-            && $user->marketingTasksOnly();
+            && $user->usesAssignedMarketingAccess();
     }
 
     private static function usesAssignedExecution(User $user, array $task): bool
@@ -451,7 +455,16 @@ class RecordAccess
         if ($resource==='announcements' && $action==='edit' && !array_diff($changed,['readBy','readAtBy'])) { abort_unless(self::readable($u,$resource,$d),403); return; }
         if ($resource==='employment-contracts' && $action==='edit' && !array_diff($changed,['signatures','status'])) { abort_unless(self::own($u,$d)||$u->allows('hr','approve'),403); return; }
         if ($resource==='executive-reports' && $action==='create') { abort_unless($u->manages($d['department']??'')||$u->allows('admin','create'),403); return; }
-        if ($resource==='support-requests' && $action==='create') { abort_unless(($new['sourceDepartment']??'')===$u->department||$u->allows($module,'create'),403); return; }
+        if ($resource==='support-requests' && $action==='create') {
+            if ($module === 'logistics') {
+                $source = StockRules::logisticsSource($u);
+                abort_unless(($source !== '' && ($new['sourceDepartment'] ?? '') === $source) || $u->allows($module,'create'),
+                    403, 'تعذّر تحديد قسم مقدّم الطلب اللوجستي. راجع قسم الموظف في حسابك.');
+            } else {
+                abort_unless(($new['sourceDepartment']??'')===$u->department||$u->allows($module,'create'),403);
+            }
+            return;
+        }
         abort_unless($u->allows($module,$action),403,'لا تملك صلاحية تنفيذ هذا الإجراء.');
     }
 }

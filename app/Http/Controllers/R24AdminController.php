@@ -2,8 +2,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\{AdminDecision,Employee,Task,WorkPresence,SupportRequest,User,Setting};
-use App\Support\{AdminTaskTakeover,Audit,R19Store,R19HrWorkflow,R19HrAccess,RecordAccess,TaskExecutionClock};
+use App\Support\{AdminTaskTakeover,Audit,LongPrimaryWork,R19Store,R19HrWorkflow,R19HrAccess,RecordAccess,TaskExecutionClock,WorkdayReport};
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\{DB,Hash,Validator};
 use Illuminate\Support\Str;
 
@@ -13,6 +14,7 @@ final class R24AdminController extends Controller
 {
     private const ALERT_PREFIX = '_r24_admin_alert_';
     private const DECISION_TITLE_MAX = 200;
+    private const REPORT_TYPE = 'required|in:employees,tasks,long-primary,attendance,purchases,disciplinary';
 
     private static function canView(User $u): bool
     { return $u->active && ($u->root() || $u->administration() || $u->allows('admin','view')); }
@@ -418,9 +420,57 @@ final class R24AdminController extends Controller
             return ['id'=>(string)$u->id];
         });return $this->ok(['configured'=>true]);
     }
+    private static function longPrimaryRows(User $user, string $department, string $employeeId, string $from, string $to): array
+    {
+        // The worker who ran the clock can differ from the current assignee.
+        $allDepartments = self::canAllReports($user);
+        if (!$allDepartments && $department === '') return [];
+        $people = [];
+        $employees = Employee::query();
+        if ($employeeId !== '') $employees->whereKey($employeeId);
+        foreach ($employees->cursor() as $employee) {
+            $data = $employee->data;
+            $dept = (string) ($data['department'] ?? $employee->department);
+            if ($department !== '' && $dept !== $department) continue;
+            $people[$employee->id] = [(string) ($data['name'] ?? $employee->id), $dept];
+        }
+        if (!$people) return [];
+
+        $zone = (string) config('app.timezone', 'Asia/Damascus');
+        $since = $from === '' ? null : WorkdayReport::bounds($from, $zone)[0];
+        $until = $to === '' ? null : WorkdayReport::bounds($to, $zone)[1];
+        $periods = LongPrimaryWork::periods(array_keys($people), now()->getTimestampMs(), $since, $until);
+        usort($periods, fn($a, $b) => $b['startAt'] <=> $a['startAt']);
+        $taskIds = array_unique(array_filter(array_column($periods, 'taskId'), 'strlen'));
+        $numbers = [];
+        // Transfers can move tasks outside the reader's scope. Only retain
+        // visible task numbers, not the complete records or attachments.
+        foreach (Task::whereKey(array_values($taskIds))->cursor() as $record) {
+            $task = $record->document();
+            if (!$allDepartments && ($task['department'] ?? '') !== $department) continue;
+            if (!RecordAccess::readable($user, 'tasks', $task)) continue;
+            $numbers[$record->id] = (string) (($task['taskNo'] ?? '') ?: (($task['number'] ?? '') ?: $record->id));
+        }
+        $rows = [];
+        foreach ($periods as $period) {
+            $id = $period['taskId'];
+            $number = $id === '' ? 'جانبية' : ($numbers[$id] ?? '—');
+            $title = $id === '' || isset($numbers[$id]) ? $period['title'] : 'تفاصيل المهمة محجوبة';
+            $elapsed = $period['endAt'] - $period['startAt'];
+            $seconds = intdiv($elapsed, 1000);
+            $duration = sprintf('%02d:%02d:%02d', intdiv($seconds, 3600), intdiv($seconds, 60) % 60, $seconds % 60);
+            // Keep a just-crossed threshold distinguishable from exactly eight hours.
+            if ($elapsed < LongPrimaryWork::LIMIT_MS + 1000) $duration .= sprintf('.%03d', $elapsed % 1000);
+            $rows[] = [...$people[$period['employeeId']], $number, $title,
+                Carbon::createFromTimestampMs($period['startAt'], $zone)->format('Y-m-d H:i:s'),
+                $duration, $period['open'] ? 'مستمرة' : 'انتهت'];
+        }
+        return $rows;
+    }
+
     public function report(Request $r){
         $u=$r->user();abort_unless(self::canReadReport($u),403);
-        $v=$r->validate(['type'=>'required|in:employees,tasks,attendance,purchases,disciplinary',
+        $v=$r->validate(['type'=>self::REPORT_TYPE,
             'department'=>'nullable|string|max:120','employeeId'=>'nullable|string|max:190',
             'from'=>'nullable|date_format:Y-m-d','to'=>'nullable|date_format:Y-m-d']);
         $dep=(string)($v['department']??'');
@@ -441,6 +491,9 @@ final class R24AdminController extends Controller
                 if($dep&&($d['department']??'')!==$dep || !empty($v['employeeId']) && ($d['assigneeId']??'')!==$v['employeeId'] || $from&&$day<$from || $to&&$day>$to)continue;
                 $rows[]=[(string)($d['title']??''),(string)($d['department']??''),(string)($d['assignee']??''),(string)($d['employeeState']??''),$day,
                     (int)floor((int)($d['workTiming']['totalMs']??0)/60000)];}
+        }elseif($type==='long-primary'){
+            $columns=['الموظف','القسم','رقم المهمة','المهمة','بداية الفترة','المدة المتواصلة','حالة الفترة'];
+            $rows=self::longPrimaryRows($u,$dep,(string)($v['employeeId']??''),$from,$to);
         }elseif($type==='purchases'){
             $columns=['رقم الطلب','العنوان','القسم','الحالة','تاريخ الإنشاء'];
             foreach(SupportRequest::all() as $p){$d=$p->data??[];if(($d['type']??'')!=='purchase')continue;
@@ -464,7 +517,7 @@ final class R24AdminController extends Controller
     public function presets(Request $r){abort_unless(self::canReadReport($r->user()),403);return $this->ok(R19Store::get(self::reportKey($r->user()))??['items'=>[],'_version'=>0]);}
     public function presetSave(Request $r){$u=$r->user();abort_unless(self::canReadReport($u),403);
         $v=$r->validate(['id'=>'nullable|string|max:100','name'=>'required|string|min:2|max:150','filters'=>'required|array',
-            'filters.type'=>'required|in:employees,tasks,attendance,purchases,disciplinary','filters.department'=>'nullable|string|max:120',
+            'filters.type'=>self::REPORT_TYPE,'filters.department'=>'nullable|string|max:120',
             'filters.employeeId'=>'nullable|string|max:190','filters.from'=>'nullable|date_format:Y-m-d','filters.to'=>'nullable|date_format:Y-m-d',
             'requestId'=>'required|string|min:8|max:128']);
         if(!self::canAllReports($u))abort_if(!empty($v['filters']['department'])&&$v['filters']['department']!==$u->department,403);

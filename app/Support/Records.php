@@ -119,6 +119,9 @@ class Records
             if (array_key_exists('assigneeId', $input) && blank($input['assigneeId']) && !array_key_exists('assignee', $input)) $new['assignee'] = '';
         }
         self::identity($resource,$new,$old);
+        if ($resource === 'support-requests' && ($new['type'] ?? '') === 'logistics') {
+            StockRules::normalizeLogistics($actor, $old, $new);
+        }
         RecordAccess::write($actor,$resource,$action==='create'?'create':'edit',$old,$new);
         BusinessRules::validate($actor,$resource,$old,$new);
         // The note belongs to one closing event only. Avoid copying it into

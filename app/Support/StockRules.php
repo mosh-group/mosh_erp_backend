@@ -104,6 +104,31 @@ class StockRules
         $d['qty']=$q; $d['at']=now()->toIso8601String(); $d['by']=$u->name; $d['byId']=$u->employee_id?:$u->id;
         $d['employeeName']=Employee::find($d['employeeId']??'')?->data['name']??'';
     }
+    public static function logisticsSource(User $user): string
+    {
+        return (string) (($user->employee?->data['department'] ?? '') ?: $user->department);
+    }
+
+    /** Only the beneficiary is a form choice. Keep the original sender on edits,
+     * including changes made by dispatchers and older clients. */
+    public static function normalizeLogistics(User $user, ?array $old, array &$data): void
+    {
+        $source = $old === null ? self::logisticsSource($user) : ($old['sourceDepartment'] ?? '');
+        $submitted = $data['sourceDepartment'] ?? '';
+        $previous = $old['operation18']['beneficiaryDepartment'] ?? null;
+        // The former form sent the beneficiary in sourceDepartment.
+        $beneficiary = $data['operation18']['beneficiaryDepartment']
+            ?? ($submitted !== $source && $submitted !== '' ? $submitted : ($previous ?? $source));
+        if ($beneficiary !== $previous && !($old && $beneficiary === $source)) {
+            self::need(is_string($beneficiary) && in_array($beneficiary, BusinessRules::departments(), true),
+                'اختر قسماً مستفيداً من قائمة الأقسام.');
+        }
+        $data['operation18']['beneficiaryDepartment'] = $beneficiary;
+        $data['sourceDepartment'] = $source;
+        $data['destinationDepartment'] = 'اللوجستيات';
+        if ($old !== null) $data['createdById'] = $old['createdById'] ?? '';
+    }
+
     private static function request(User $u,?array $old,array &$d): void {
         Validator::make($d,['type'=>'required|in:purchase,logistics','quantity'=>'nullable|numeric|gt:0'])->validate();
         $m=$d['operation18']??[]; $b=$old['operation18']??[]; $phase=$m['phase']??'new'; $prev=$b['phase']??'new';

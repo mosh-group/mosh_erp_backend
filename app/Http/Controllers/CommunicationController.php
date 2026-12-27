@@ -47,9 +47,9 @@ class CommunicationController extends Controller
   self::guard($r->user());$q=$this->query($r->user())->whereNull('p.read_at')->where('p.is_sender',false)->where('p.box','!=','trash');
   $user=$r->user();
   if(!$r->boolean('background'))$this->markOnline($user);
-  // Keep normal polling lightweight. Hidden Marketing sections need the actual assignment to check access.
+  // Restricted Marketing reads (including former presets) need the assignment to check access.
   $checkAssignment=SocialSubtaskFlow::canReceiveSocialTasks($user)
-   && (!$user->allows('marketing','view') || !$user->allows('marketing','details'));
+   && ($user->usesAssignedMarketingAccess() || !$user->allows('marketing','view') || !$user->allows('marketing','details'));
   $tasks=$user->employee_id ? Setting::readOnlySnapshot(function () use ($user,$checkAssignment) {
    $coverage=DepartmentManagers::workCoverage();
    $manager=in_array((string)$user->employee_id,$coverage['effective'],true);

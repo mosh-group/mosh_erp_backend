@@ -432,7 +432,7 @@ final class TaskReadQuery
             $department = (string) ($execution['department'] ?? '');
             if (!PersonalTask::ownedBy($user, $task)
                 && RecordAccess::taskDepartmentAccess($user, $department, 'details') === 'none'
-                && !($department === SocialSubtaskFlow::MARKETING && $user->marketingTasksOnly()
+                && !($department === SocialSubtaskFlow::MARKETING && $user->usesAssignedMarketingAccess()
                     && ((($task['socialFlow']['stage'] ?? '') === 'completed'
                             && ($task['socialFlow']['keyAccountId'] ?? '') === $employeeId)
                         || (($task['followUp']['stage'] ?? '') === 'completed'

@@ -469,7 +469,7 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->assertSame('author', $task->fresh()->employee_id);
     }
 
-    public function test_older_approval_survives_reassignment_and_a_tasks_only_submitter_can_confirm(): void
+    public function test_older_approval_survives_reassignment_and_a_former_preset_submitter_can_confirm(): void
     {
         $task = $this->distributedPublishingTask();
         $legacy = $task->data;
@@ -495,7 +495,8 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->followUp($report)->assertOk();
         $this->assertSame('colleague', $task->fresh()->data['followUp']['publisherId']);
         $this->signIn('author');
-        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.marketingTasksOnly', true);
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.marketingTasksOnly', false)
+            ->assertJsonPath('data.marketingEmployeePermissions.view', true);
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.followUpActions', ['confirm_published']);
         $this->getJson('/api/task-views/completed')->assertOk()->assertJsonCount(0, 'data');
         $this->followUp(['command' => 'confirm_published', 'version' => 5])->assertOk();
