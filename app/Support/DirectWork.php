@@ -2,7 +2,7 @@
 
 namespace App\Support;
 
-use App\Models\{Setting, User, WorkPresence};
+use App\Models\{Employee, Setting, User, WorkPresence};
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
@@ -10,20 +10,36 @@ use Illuminate\Support\Str;
 final class DirectWork
 {
     private const SETTINGS = '_direct_work_settings';
+    public const POLICIES = ['default', 'allow', 'deny'];
 
     public static function department(User $actor): string
     {
-        $employee = $actor->employee;
+        return self::employeeDepartment($actor->employee);
+    }
+
+    private static function employeeDepartment(?Employee $employee): string
+    {
         $department = (string) ($employee?->department ?: ($employee?->data['department'] ?? ''));
         return $department === 'الخدمات الإدارية' ? 'اللوجستيات' : $department;
     }
 
+    private static function eligible(?Employee $employee): bool
+    {
+        return DepartmentManagers::eligibleEmployee($employee) && empty($employee->data['deletedAt']);
+    }
+
     public static function enabled(User $actor): bool
     {
-        if (!DepartmentManagers::eligibleEmployee($actor->employee) || !empty($actor->employee->data['deletedAt'])) return false;
+        if (!self::eligible($actor->employee)) return false;
         $department = self::department($actor);
-        return in_array($department, WorkDelegations::departments(), true)
-            && (Setting::valueOf(self::SETTINGS)['enabled'][$department] ?? false) === true;
+        if (!in_array($department, WorkDelegations::departments(), true)) return false;
+        $setting = Setting::valueOf(self::SETTINGS);
+        // An exception only applies while the employee belongs to the department that granted it.
+        return match ($setting['overrides'][$department][$actor->employee->id] ?? 'default') {
+            'allow' => true,
+            'default' => ($setting['enabled'][$department] ?? false) === true,
+            default => false,
+        };
     }
 
     public static function canConfigure(User $actor): bool
@@ -34,11 +50,25 @@ final class DirectWork
     public static function listing(User $actor): array
     {
         abort_unless(self::canConfigure($actor), 403);
-        $enabled = Setting::valueOf(self::SETTINGS)['enabled'] ?? [];
+        $setting = Setting::valueOf(self::SETTINGS);
+        $departments = WorkDelegations::departments();
+        $employees = [];
+        foreach (Employee::select(['id', 'data', 'department'])->orderBy('id')->cursor() as $employee) {
+            $department = self::employeeDepartment($employee);
+            if (!self::eligible($employee) || !in_array($department, $departments, true)) continue;
+            $employees[] = [
+                'id' => (string) $employee->id,
+                'name' => (string) ($employee->data['name'] ?? ''),
+                'employeeNo' => (string) ($employee->data['employeeNo'] ?? ''),
+                'department' => $department,
+                'policy' => $setting['overrides'][$department][$employee->id] ?? 'default',
+            ];
+        }
         return [
             'departments' => array_map(static fn ($department) => [
-                'department'=>$department, 'enabled'=>($enabled[$department] ?? false) === true,
-            ], WorkDelegations::departments()),
+                'department'=>$department, 'enabled'=>($setting['enabled'][$department] ?? false) === true,
+            ], $departments),
+            'employees' => $employees,
             'directWorkEnabled'=>self::enabled($actor),
         ];
     }
@@ -53,10 +83,29 @@ final class DirectWork
             $flags = $setting['enabled'] ?? [];
             $current = ($flags[$department] ?? false) === true;
             abort_unless($current === $input['expectedEnabled'], 409, 'تغيّر إعداد المهام الجانبية. حدّث الصفحة ثم حاول مجدداً.');
+            if (isset($input['employeeId'])) {
+                $employeeId = $input['employeeId'];
+                $employee = Employee::find($employeeId);
+                abort_unless(self::eligible($employee) && (string) $employee->id === $employeeId
+                    && self::employeeDepartment($employee) === $department, 409, 'تغيّر الموظف أو قسمه. حدّث القائمة.');
+                $old = $setting['overrides'][$department][$employeeId] ?? 'default';
+                abort_unless($old === $input['expectedPolicy'], 409, 'تغيّرت صلاحية الموظف. حدّث القائمة.');
+                $policy = $input['policy'];
+                if ($old !== $policy) {
+                    if ($policy === 'default') unset($setting['overrides'][$department][$employeeId]);
+                    else $setting['overrides'][$department][$employeeId] = $policy;
+                    R19Store::put(self::SETTINGS, $setting, $setting['_version'] ?? 0);
+                    Audit::record($actor, 'tasks', 'direct-work-settings', $employeeId, 'configure-employee',
+                        ['department'=>$department, 'policy'=>$old], compact('department','policy'), $tx,
+                        'تعديل صلاحية بدء المهام الجانبية للموظف');
+                }
+                return compact('department','employeeId','policy');
+            }
             $enabled = $input['enabled'];
             if ($current !== $enabled) {
                 $flags[$department] = $enabled;
-                R19Store::put(self::SETTINGS, ['enabled'=>$flags], $setting['_version'] ?? 0);
+                $setting['enabled'] = $flags;
+                R19Store::put(self::SETTINGS, $setting, $setting['_version'] ?? 0);
                 Audit::record($actor, 'tasks', 'direct-work-settings', $department, 'configure',
                     ['enabled'=>$current], ['enabled'=>$enabled], $tx,
                     ($enabled ? 'تفعيل المهام الجانبية لقسم ' : 'إيقاف بدء المهام الجانبية لقسم ').$department);
@@ -72,6 +121,12 @@ final class DirectWork
         $running = !empty($presence['directWork']);
         $details = array_key_exists('directWorkDetails', $presence);
         $startAt = $old['directWorkAt'] ?? 0;
+        if ($started) {
+            BusinessRules::need(($presence['directWorkTitle'] ?? null) === ($old['directWorkTitle'] ?? null),
+                'لا يمكن تعديل وصف المهمة الجانبية الجارية.');
+        } elseif (array_key_exists('directWorkTitle', $presence)) {
+            BusinessRules::need($running, 'اكتب وصف المهمة الجانبية عند بدئها فقط.');
+        }
         BusinessRules::need(!array_key_exists('directWorkAt', $presence) || $presence['directWorkAt'] === $startAt,
             'يُسجّل وقت المهمة الجانبية تلقائياً.');
         BusinessRules::need(!isset($old['employeeId']) || (string) $old['employeeId'] === $worker, 'لا يمكن تغيير صاحب سجل العمل.');
@@ -91,13 +146,20 @@ final class DirectWork
                 'أنهِ المهمة الجانبية وسجّل تفاصيلها قبل تغيير حالة العمل.');
             if (!$started) {
                 // Re-read the employee's actual department under the work-presence lock.
-                BusinessRules::need(self::enabled($actor->load('employee')), 'لا يمكنك بدء مهمة جانبية جديدة لأنّ الميزة متوقفة في قسمك حالياً.');
+                BusinessRules::need(self::enabled($actor->load('employee')), 'لا يمكنك بدء مهمة جانبية جديدة لأنّ الميزة غير مفعّلة لحسابك حالياً.');
                 BusinessRules::need(in_array($old['mode'] ?? '', ['active','break'], true),
                     'ابدأ يوم العمل قبل تسجيل مهمة جانبية.');
                 // Never start a second clock under an alternate presence id.
                 BusinessRules::need(!WorkPresence::where('employee_id', $worker)->where('id', '!=', $presence['id'])
                     ->whereIn('data->mode', ['active','break'])->exists(), 'لديك سجل عمل آخر نشط. حدّث الصفحة.');
-                TaskExecutionClock::ensureAvailable($worker);
+                $parallel = array_key_exists('workOrder', $presence);
+                if ($parallel || array_key_exists('directWorkTitle', $presence)) {
+                    Validator::make($presence, [
+                        'directWorkTitle' => ['required','string','max:160','regex:/[^\s\p{C}]/u'],
+                    ], ['directWorkTitle.*'=>'اكتب وصفاً للمهمة الجانبية بما لا يتجاوز 160 حرفاً.'])->validate();
+                    $presence['directWorkTitle'] = Str::trim($presence['directWorkTitle']);
+                }
+                WorkSlots::checkStart($worker, null, $parallel);
             }
             $presence['directWorkAt'] = $started ? $startAt : $now;
             return;
@@ -123,5 +185,6 @@ final class DirectWork
         ])->validate();
         $presence['directWorkDetails'] = $note;
         $presence['directWorkAt'] = 0;
+        unset($presence['directWorkTitle']);
     }
 }

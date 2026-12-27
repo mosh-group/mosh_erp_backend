@@ -1,0 +1,228 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\{AuditEvent, Employee, Setting, Task, User, WorkPresence};
+use App\Support\DirectWorkBilling;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
+use Illuminate\Testing\TestResponse;
+use Tests\TestCase;
+
+final class WorkSlotsTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->assertSame('sqlite', config('database.default'));
+        $this->assertSame(':memory:', config('database.connections.sqlite.database'));
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->seed();
+        $this->travelTo(now()->setTime(10, 0));
+        Setting::create(['id'=>'_direct_work_settings', 'version'=>1, 'value'=>['enabled'=>['التصميم'=>true]]]);
+        Employee::create(['id'=>'worker', 'department'=>'التصميم',
+            'data'=>['name'=>'worker', 'department'=>'التصميم', 'active'=>true]]);
+        $worker = User::create(['id'=>'u-worker', 'name'=>'worker', 'username'=>'worker', 'employee_id'=>'worker',
+            'role_id'=>'role_employee', 'department'=>'التصميم', 'active'=>true, 'is_root'=>false,
+            'must_change'=>false, 'auth_version'=>1, 'password'=>'test-only-password',
+            'data'=>['taskScope'=>'mine', 'moduleOverrides'=>[User::departmentApp('التصميم')=>[
+                'view'=>true, 'details'=>true, 'status'=>true, 'edit'=>false, 'list'=>false,
+            ]]]]);
+        foreach (['A','B','C','D'] as $id) {
+            Task::create(['id'=>$id, 'department'=>'التصميم', 'status'=>'in_progress', 'employee_id'=>'worker',
+                'version'=>1, 'data'=>['title'=>'Task '.$id, 'department'=>'التصميم', 'status'=>'in_progress',
+                    'assigneeId'=>'worker', 'assignee'=>'worker', 'employeeState'=>'received', 'workChat'=>[]]]);
+        }
+        $this->actingAs($worker)->withSession(['auth_version'=>1, 'last_activity'=>now()->getTimestamp()]);
+    }
+
+    private function task(string $id, ?string $slot): array
+    {
+        $patch = $slot === null ? ['employeeState'=>'paused'] : ['employeeState'=>'working', 'workTiming'=>['_slot'=>$slot]];
+        return ['resource'=>'tasks', 'id'=>$id, 'action'=>'update', 'version'=>Task::findOrFail($id)->version, 'data'=>$patch];
+    }
+
+    private function presence(?array $order, array $patch = []): array
+    {
+        $presence = WorkPresence::find('id:worker');
+        if ($order !== null) $patch['workOrder'] = $order;
+        return ['resource'=>'work-presence', 'id'=>'id:worker', 'action'=>$presence ? 'update' : 'create',
+            'data'=>$patch + ['mode'=>'active', 'noWork'=>false]] + ($presence ? ['version'=>$presence->version] : []);
+    }
+
+    private function commit(array $ops, ?string $key = null): TestResponse
+    {
+        return $this->postJson('/api/transactions', ['operations'=>$ops], ['Idempotency-Key'=>$key ?? (string) Str::uuid()]);
+    }
+
+    private function day(): array
+    {
+        return $this->getJson('/api/workday')->assertOk()->json('data.workday');
+    }
+
+    private static function elapsed(array $rows): int
+    {
+        return array_sum(array_column($rows, 'endAt')) - array_sum(array_column($rows, 'startAt'));
+    }
+
+    public function test_start_pause_reorder_and_automatic_promotion_keep_one_primary_clock(): void
+    {
+        $this->assertSame([], $this->day()['workSlots']);
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();
+        $this->assertSame(['A'], $this->day()['workSlots']);
+        $this->travel(1)->minute();
+        $this->commit([$this->task('B', 'back'), $this->presence(['A','B'])])->assertOk();
+        $this->travel(1)->minute();
+        $this->commit([$this->task('C', 'back'), $this->presence(['A','B','C'])])->assertOk();
+        $this->commit([$this->task('D', 'focus')])->assertUnprocessable();
+        $this->assertSame('received', Task::findOrFail('D')->data['employeeState']);
+        $this->travel(1)->minute();
+        $ops = [$this->presence(['B','A','C'])];
+        foreach ([1, 2] as $_) $this->commit($ops, 'reorder-once')->assertOk();
+        $day = $this->day();
+        $this->assertSame(['B','A','C'], $day['workSlots']);
+        $this->assertSame(['A','B'], array_column($day['activities'], 'taskId'));
+        $this->assertTrue($day['activities'][1]['open']);
+        $this->assertArrayNotHasKey('workOrder', WorkPresence::findOrFail('id:worker')->data);
+        $this->travel(1)->minute();
+        $this->commit([$this->task('B', null)])->assertOk();
+        $this->assertSame(['A','C'], $this->day()['workSlots']);
+        $this->travel(1)->minute();
+        $this->commit([$this->task('A', null)])->assertOk();
+        $this->assertSame(['C'], $this->day()['workSlots']);
+        $this->travel(1)->minute();
+        $this->commit([$this->task('C', null)])->assertOk();
+        $day = $this->day();
+        $this->assertSame([], $day['workSlots']);
+        $this->assertSame(['A','B','A','C'], array_column($day['activities'], 'taskId'));
+        $this->assertSame(['B','C','A'], array_column($day['backgroundActivities'], 'taskId'));
+        $this->assertSame(360000, self::elapsed($day['activities']));
+        $this->assertSame(360000, self::elapsed($day['backgroundActivities']));
+        foreach (['A'=>5, 'B'=>3, 'C'=>4] as $id => $elapsed) {
+            $clock = Task::findOrFail($id)->data['workTiming'];
+            $this->assertSame($elapsed * 60000, $clock['totalMs']);
+            $this->assertCount(1, $clock['sessions']);
+        }
+    }
+
+    public function test_stale_order_rolls_back_start_and_rejects_duplicate_unknown_or_foreign_ids(): void
+    {
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();
+        $this->commit([$this->task('B', 'back'), $this->presence(['A'])])->assertConflict();
+        $this->assertSame('received', Task::findOrFail('B')->data['employeeState']);
+        $this->commit([$this->presence(['A','A'])])->assertUnprocessable();
+        $this->commit([$this->presence(['@direct'])])->assertConflict();
+        $this->commit([$this->presence(['foreign'])])->assertConflict();
+        $this->commit([$this->presence([])])->assertConflict();
+        $this->assertSame(['A'], $this->day()['workSlots']);
+    }
+
+    public function test_direct_is_one_of_three_and_closing_records_one_note_across_role_changes(): void
+    {
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();
+        $this->travel(1)->minute();
+        $order = ['A','@direct'];
+        $this->commit([$this->presence($order, ['directWork'=>true])])->assertUnprocessable();
+        $this->commit([$this->presence($order, ['directWork'=>true,'directWorkTitle'=>' Reply to comments '])])->assertOk();
+        $this->assertSame($order, $this->day()['workSlots']);
+        $this->travel(1)->minute();
+        $this->commit([$this->task('B', 'back'), $this->presence(['@direct','A','B'])])->assertOk();
+        $this->commit([$this->task('C', 'back')])->assertUnprocessable();
+        $this->assertSame(['@direct','A','B'], $this->day()['workSlots']);
+        $this->commit([$this->presence(null, ['directWorkTitle'=>'Forged'])])->assertUnprocessable();
+        $this->travel(1)->minute();
+        $this->commit([$this->presence(null, ['directWork'=>false])])->assertUnprocessable();
+        $this->commit([$this->presence(null, ['directWork'=>false, 'directWorkDetails'=>[
+            'description'=>'Replied to comments', 'assignedBy'=>'Lead', 'billable'=>true,
+        ]])])->assertOk();
+        $day = $this->day();
+        $this->assertSame(['A','B'], $day['workSlots']);
+        $this->assertSame(180000, self::elapsed($day['activities']));
+        $front = collect($day['activities'])->firstWhere('kind', 'direct');
+        $back = collect($day['backgroundActivities'])->firstWhere('kind', 'direct');
+        $this->assertSame($front['id'], $back['id']);
+        $this->assertSame('Reply to comments', $front['directWorkTitle']);
+        $this->assertSame('Replied to comments', $back['description']);
+        $this->assertSame(120000, self::elapsed([$front, $back]));
+        $review = Setting::findOrFail(DirectWorkBilling::PREFIX.hash('sha256', $front['id']))->value;
+        $this->assertSame(120000, $review['endedAt'] - $review['startedAt']);
+        $this->assertSame(1, AuditEvent::where('resource','work-presence')->whereNotNull('after_data->directWorkDetails')->count());
+    }
+
+    public function test_sole_direct_work_is_primary_until_another_slot_takes_focus(): void
+    {
+        $this->commit([$this->presence(null)])->assertOk();
+        $this->commit([$this->presence(['@direct'], ['directWork'=>true, 'directWorkTitle'=>'Comments'])])->assertOk();
+        $this->travel(1)->minute();
+        $day = $this->day();
+        $this->assertSame(['@direct'], $day['workSlots']);
+        $this->assertSame(['direct'], array_column($day['activities'], 'kind'));
+        $this->assertSame(60000, self::elapsed($day['activities']));
+        $this->assertSame([], $day['backgroundActivities']);
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A','@direct'])])->assertOk();
+        $this->travel(1)->minute();
+        $this->commit([$this->task('A', null)])->assertOk();
+        $day = $this->day();
+        $this->assertSame(['@direct'], $day['workSlots']);
+        $this->assertSame(['direct','task','direct'], array_column($day['activities'], 'kind'));
+        $this->assertSame(120000, self::elapsed($day['activities']));
+        $this->assertSame(60000, self::elapsed($day['backgroundActivities']));
+    }
+
+    public function test_reorder_before_midnight_applies_to_both_days_without_stray_segments(): void
+    {
+        $this->travelTo(now()->setTime(23, 57));
+        $this->withSession(['last_activity'=>now()->getTimestamp()]);
+        $date = now()->toDateString();
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();
+        $this->travel(1)->minute();
+        $this->commit([$this->task('B', 'back'), $this->presence(['A','B'])])->assertOk();
+        $this->travel(1)->minute();
+        $this->commit([$this->presence(['B','A'])])->assertOk();
+        $this->travel(2)->minutes();
+        $day = $this->day();
+        $this->assertSame(['B','A'], $day['workSlots']);
+        $this->assertSame(['B'], array_column($day['activities'], 'taskId'));
+        $this->assertSame(['A'], array_column($day['backgroundActivities'], 'taskId'));
+        $this->commit([$this->presence(['A','B'])])->assertOk();
+        $past = $this->getJson('/api/workday?date='.$date)->assertOk()->json('data.workday');
+        $this->assertSame([], $past['workSlots']);
+        $this->assertSame(['A','B'], array_column($past['activities'], 'taskId'));
+        $this->assertSame(['B','A'], array_column($past['backgroundActivities'], 'taskId'));
+    }
+
+    public function test_explicit_repair_while_another_task_runs_never_backfills_missing_time(): void
+    {
+        $this->commit([$this->task('A', 'focus'), $this->presence(['A'])])->assertOk();
+        $this->travel(1)->minute();
+        $task = Task::findOrFail('B');
+        $task->update(['data'=>['employeeState'=>'working', 'workTiming'=>[
+            'activeWorkerId'=>'worker', 'activeStartedAt'=>0, 'totalMs'=>45000,
+        ]] + $task->data]);
+        $repair = $this->task('B', 'back');
+        $repair['data']['workTiming']['_command'] = 'repair_missing';
+        $this->commit([$repair, $this->presence(['A','B'])])->assertOk();
+        $this->assertSame(['A','B'], $this->day()['workSlots']);
+        $this->travel(1)->minute();
+        $this->commit([$this->task('B', null)])->assertOk();
+        $this->assertSame(105000, $task->fresh()->data['workTiming']['totalMs']);
+        $this->assertSame(60000, self::elapsed($this->day()['backgroundActivities']));
+    }
+
+    public function test_unmarked_legacy_overlap_is_still_reported_for_review(): void
+    {
+        foreach (Task::whereIn('id', ['A','B'])->get() as $task) {
+            $task->update(['data'=>['employeeState'=>'working', 'workTiming'=>[
+                'activeWorkerId'=>'worker', 'activeStartedAt'=>now()->subMinute()->getTimestampMs(),
+            ]] + $task->data]);
+        }
+        $day = $this->day();
+        $this->assertCount(2, $day['activities']);
+        $this->assertSame([], $day['backgroundActivities']);
+    }
+}

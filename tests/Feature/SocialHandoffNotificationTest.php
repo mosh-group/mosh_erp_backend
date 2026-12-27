@@ -42,11 +42,9 @@ final class SocialHandoffNotificationTest extends TestCase
             ['production_assignment', $manager, 'اختر موظفاً'],
             ['production', $worker, 'بعد التنفيذ'],
             ['production_review', $manager, 'لموظف التسويق'],
-            ['requester_review', $requester, 'للاعتماد النهائي'],
+            ['key_account', $requester, 'متابعته أو طلب تعديل'],
             ['production', $worker, 'ملاحظات التعديل', 'تعديل الألوان'],
-            ['requester_review', $requester, 'للاعتماد النهائي'],
-            ['production_approval', $manager, 'سلّمه للتسويق'],
-            ['key_account', $requester, 'للنشر مباشرة أو طلب رأي مديرك'],
+            ['key_account', $requester, 'متابعته أو طلب تعديل'],
         ];
         foreach ([false, true] as $urgent) {
             $id = $urgent ? 'social-urgent' : 'social-normal';
@@ -58,6 +56,8 @@ final class SocialHandoffNotificationTest extends TestCase
                 $flow = ['stage' => $stage, 'keyAccountId' => $requester->employee_id];
                 if ($stage !== 'key_account') $flow['productionDepartment'] = 'التصميم';
                 if (!in_array($stage, ['production_assignment', 'key_account'], true)) $flow['producerId'] = $worker->employee_id;
+                if ($stage === 'key_account') $flow['deliveredProduction'] = [
+                    'producerId' => $worker->employee_id, 'productionDepartment' => 'التصميم'];
                 if (isset($step[3])) $flow['revisionNote'] = $step[3];
                 $task = Task::updateOrCreate(['id' => $id], [
                     'department' => $recipient->department, 'employee_id' => $recipient->employee_id,

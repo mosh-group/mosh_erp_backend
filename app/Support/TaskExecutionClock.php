@@ -1,7 +1,7 @@
 <?php
 namespace App\Support;
 
-use App\Models\{Task,User,WorkPresence};
+use App\Models\User;
 
 /**
  * R7: execution is timed by the server from employeeState transitions.
@@ -93,23 +93,6 @@ final class TaskExecutionClock
         return $starts;
     }
 
-    /** Called under the business transaction lock for tasks, shares and direct work. */
-    public static function ensureAvailable(string $worker, ?string $taskId = null): void
-    {
-        BusinessRules::need(!WorkPresence::where('employee_id', $worker)->where('data->directWork', true)->exists(),
-            'أنهِ المهمة الجانبية وسجّل تفاصيلها أولاً.');
-        $other = Task::where('data->status', 'in_progress');
-        if ($taskId !== null) $other->where('id', '!=', $taskId);
-        $message = 'توجد مهمة أخرى قيد العمل لهذا الموظف؛ أوقفها مؤقتاً أولاً.';
-        BusinessRules::need(!(clone $other)->where('employee_id', $worker)->where('data->employeeState', 'working')->exists(), $message);
-        $teams = $other->where('data->socialFlow->stage', 'production')
-            ->whereJsonContains('data->socialFlow->pendingProductionIds', $worker)
-            ->whereNotNull('data->socialFlow->productionTimers')->get(['data']);
-        foreach ($teams as $team) {
-            BusinessRules::need(!array_key_exists($worker, self::activeShares($team->data)), $message);
-        }
-    }
-
     /** Close only departing or paused workers. Store their intervals in the
      * standard ledger so workday reports survive delivery, rerouting and revisions. */
     private static function applyShares(User $actor, array $old, array &$task, array &$timing, int $ms): void
@@ -129,7 +112,9 @@ final class TaskExecutionClock
             $started = ($timer['state'] ?? '') === 'working';
             if ($running && !$started) {
                 abort_unless($worker === (string) $actor->employee_id && SocialSubtaskFlow::productionMember($actor, $old), 403);
-                self::ensureAvailable($worker, (string) $task['id']);
+                $slot = $current[$key]['_slot'] ?? null;
+                WorkSlots::checkStart($worker, (string) $task['id'], $slot !== null);
+                if ($slot !== null) $timer['activeSlot'] = $slot;
                 $timer['worker'] = $actor->employee->data['name'] ?? $actor->name;
                 $timer['activeStartedAt'] = $ms;
             } elseif ($started && !$running) {
@@ -141,7 +126,7 @@ final class TaskExecutionClock
                         'startAt' => $start, 'endAt' => $ms, 'durationMs' => $duration,
                         'workerId' => $worker, 'worker' => $timer['worker'] ?? '',
                         'reason' => !$active ? 'closed' : ($retained ? 'paused' : 'reassigned'),
-                    ];
+                    ] + (isset($timer['activeSlot']) ? ['slot' => $timer['activeSlot']] : []);
                     $timing['totalMs'] += $duration;
                     $timer['totalMs'] += $duration;
                 } else {
@@ -149,6 +134,7 @@ final class TaskExecutionClock
                     self::issue($timing, $history, $ms, 'جلسة تنفيذ جماعي بتوقيت غير صالح، لم تُحتسب مدتها.', $actor);
                 }
                 $timer['activeStartedAt'] = 0;
+                unset($timer['activeSlot']);
             }
             if ($retained) {
                 $timer['state'] = $running ? 'working' : 'paused';
@@ -184,19 +170,24 @@ final class TaskExecutionClock
             BusinessRules::need($prior==='working'&&$running&&!$assigned,'إصلاح التوقيت متاح للمهمة الجاري تنفيذها فقط.');
             abort_if($validStart&&$total!==null,409,'توقيت المهمة سليم بالفعل؛ حدّث البيانات دون إعادة تشغيله.');
         }
+        $slot = $candidate['_slot'] ?? null;
+        if (array_key_exists('_slot', $candidate)) {
+            BusinessRules::need($begin && in_array($slot, ['focus', 'back'], true), 'اختر موضعاً صالحاً عند بدء المهمة.');
+            abort_unless((string) $actor->employee_id === (string) ($d['assigneeId'] ?? ''), 403);
+        }
         if ($begin) {
             BusinessRules::need(!empty($d['assigneeId']),'أسند المهمة قبل بدء العمل.');
-            self::ensureAvailable((string) $d['assigneeId'], (string) $d['id']);
+            WorkSlots::checkStart((string) $d['assigneeId'], (string) $d['id'], $slot !== null);
         }
         BusinessRules::need(!($assigned&&$running),'أوقف التنفيذ قبل نقل المهمة إلى موظف آخر.');
 
         // Preserve business metadata; all clock values below are server-owned.
-        $protected=['_command','sessions','totalMs','total_ms','totalSeconds','total_seconds',
+        $protected=['_command','_slot','activeSlot','sessions','totalMs','total_ms','totalSeconds','total_seconds',
             'activeStartedAt','active_started_at','activeSession','active_session','activeWorker','activeWorkerId',
             'receivedAt','lastReceivedAt','finishedAt','receiptEvents','historyIncomplete','unmeasuredSessions',
             'clockVersion','confirmedExecution','approvedExecutions','activity'];
         $w=array_merge($before,array_diff_key($candidate,array_flip($protected)));
-        unset($w['_command']);
+        unset($w['_command'], $w['_slot']);
 
         // Old tabs send a new marker on automatic pause. Reject that operation
         // with its history entry. A manual pause can echo an existing marker.
@@ -241,7 +232,8 @@ final class TaskExecutionClock
                     'startAt'=>$start,'endAt'=>$ms,'durationMs'=>$duration,
                     'worker'=>($before['activeWorker']??'')?:($old['assignee']??$actor->name),
                     'workerId'=>($before['activeWorkerId']??'')?:($old['assigneeId']??''),
-                    'reason'=>$assigned?'reassigned':($state==='submitted'?'submitted':(($d['status']??'')!=='in_progress'?'closed':'paused'))];
+                    'reason'=>$assigned?'reassigned':($state==='submitted'?'submitted':(($d['status']??'')!=='in_progress'?'closed':'paused'))]
+                    + (isset($before['activeSlot']) ? ['slot' => $before['activeSlot']] : []);
                 $w['totalMs']+=$duration;
             } elseif ($old) self::issue($w,$old,$ms,'جلسة سابقة بلا بداية صالحة؛ لم تُحتسب مدتها تلقائياً.',$actor);
             $w['activeStartedAt']=0;$w['activeWorker']='';$w['activeWorkerId']='';
@@ -250,10 +242,11 @@ final class TaskExecutionClock
             // Repair only after an explicit confirmed action. Never on GET or unrelated edit.
             if ($repair&&!$validStart) self::issue($w,$old,$ms,'بدأت جلسة جديدة بتأكيد الموظف؛ بداية الجلسة السابقة غير قابلة للحساب.',$actor);
             $w['activeStartedAt']=($repair&&$validStart)?$start:$ms;
+            if ($slot !== null) $w['activeSlot'] = $slot;
             $w['activeWorker']=$d['assignee']??$actor->name;
             $w['activeWorkerId']=(string)$d['assigneeId'];
         }
-        if (!$running) {$w['activeStartedAt']=0;$w['activeWorker']='';$w['activeWorkerId']='';}
+        if (!$running) {$w['activeStartedAt']=0;$w['activeWorker']='';$w['activeWorkerId']='';unset($w['activeSlot']);}
         if ($old) self::applyShares($actor, $old, $d, $w, $ms);
 
         // An acknowledgement may leave a returned task in 'paused'; record it without starting.
@@ -339,10 +332,12 @@ final class TaskExecutionClock
     public static function recordApprovedExecution(?array $before, array &$after): void
     {
         if (!$before) return;
-        if (($before['followUp']['stage'] ?? '') === 'delivered'
-            && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
+        $stage = $before['followUp']['stage'] ?? '';
+        $command = null;
+        if (\App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
             $history = $after['history'] ?? [];
-            if ((end($history)['command'] ?? '') === 'request_changes') {
+            $command = end($history)['command'] ?? null;
+            if ($stage === 'delivered' && $command === 'request_changes') {
                 // Reopen only this contribution, preserving all sessions and the
                 // original delivery event. The next delivery records it again.
                 $flow = $before['followUp'];
@@ -357,15 +352,18 @@ final class TaskExecutionClock
         $isApproved = self::approvedExecution($after);
         if (\App\Services\R34\CommandContext::permits(TaskQueueTransfer::APPROVE_PUBLISHING, (string) $after['id'])) {
             $snapshot = self::completedSnapshot($before);
-        } elseif (($before['followUp']['stage'] ?? '') === 'final'
-            && in_array($after['followUp']['stage'] ?? '', ['delivered', 'review'], true)
-            && \App\Services\R34\CommandContext::permits(TaskFollowUp::COMMAND, (string) $after['id'])) {
-            // Only final delivery approves the worker's latest submission.
-            // The task stays open for the sender and no review session is created.
+        } elseif ($command === 'request_review' && in_array($stage, ['routed', 'changes'], true)
+            && in_array($after['followUp']['stage'] ?? '', ['delivered', 'review'], true)) {
+            // The authenticated worker's handoff completes their contribution immediately.
+            $snapshot = self::executionSnapshot($before, now()->getTimestampMs());
+        } elseif ($stage === 'final' && $command === 'deliver'
+            && in_array($after['followUp']['stage'] ?? '', ['delivered', 'review'], true)) {
+            // A legacy final delivery still belongs to the original worker.
             $flow = $before['followUp'];
             $snapshot = self::executionSnapshot($before, self::epoch($flow['submittedAt'] ?? null));
-            $snapshot['employeeId'] = $flow['workerId'];
-            $snapshot['employeeName'] = $flow['workerName'];
+            $snapshot['employeeId'] = $flow['workerId'] ?? '';
+            $snapshot['employeeName'] = $flow['workerName'] ?? '';
+            $snapshot['department'] = $flow['productionDepartment'] ?? $snapshot['department'];
         } else {
             if (!$wasApproved && !$isApproved) return;
             // A legacy approved phase is still available in the previous record when

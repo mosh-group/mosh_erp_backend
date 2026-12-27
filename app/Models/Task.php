@@ -1,14 +1,14 @@
 <?php
 namespace App\Models;
 
-use App\Support\{ManagerTaskDistribution, PersonalTask, SocialDepartments, SocialSubtaskFlow};
+use App\Support\{ManagerTaskDistribution, PersonalTask, SocialDepartments, SocialSubtaskFlow, TaskHandoff};
 
 class Task extends DataRecord
 {
     protected $table = 'tasks';
     public function document(): array
     {
-        return ManagerTaskDistribution::resolveQueue(parent::document());
+        return TaskHandoff::resolveDelivery(ManagerTaskDistribution::resolveQueue(parent::document()));
     }
 
     public function getDepartmentAttribute(?string $value): ?string

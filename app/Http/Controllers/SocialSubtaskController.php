@@ -26,6 +26,9 @@ final class SocialSubtaskController extends Controller
     {
         $input = $request->validate([
             'command' => 'required|in:distribute,claim,route,assign,start_share,pause_share,resume_share,request_info,return_for_info,reroute,send_manager,send_requester,accept,revise,finalize,deliver,return,review,approve,publish,publish_transfer,publish_return,complete',
+            'slot' => 'sometimes|prohibited_unless:command,start_share,resume_share|string|in:focus,back',
+            'workOrder' => 'sometimes|prohibited_unless:command,start_share,resume_share|array|list|min:1|max:3',
+            'presenceVersion' => 'sometimes|prohibited_unless:command,start_share,resume_share|integer|min:1',
             'employeeIds' => 'required_if:command,distribute|prohibited_unless:command,distribute,return,assign,revise|prohibits:employeeId|array|list|min:1',
             'employeeIds.*' => 'required|string|max:190|distinct:strict',
             'department' => 'required_if:command,route,reroute|prohibited_unless:command,route,reroute|string|max:100',

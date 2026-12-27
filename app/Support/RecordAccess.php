@@ -139,8 +139,9 @@ class RecordAccess
     {
         if (PersonalTask::ownedBy($user, $task)) return true;
         if (($task['department'] ?? '') !== SocialSubtaskFlow::MARKETING) return false;
-        return ($task['socialFlow']['stage'] ?? 'key_account') === 'key_account'
-            && count($task['socialFlow']['keyAccountIds'] ?? []) <= 1
+        $stage = $task['socialFlow']['stage'] ?? 'key_account';
+        return ($stage === 'requester_review'
+                || ($stage === 'key_account' && count($task['socialFlow']['keyAccountIds'] ?? []) <= 1))
             && self::taskOwn($user, $task) && self::assignedMarketingWork($user, $task)
             && SocialSubtaskFlow::canExecuteMarketingAssignment($user);
     }
@@ -170,7 +171,13 @@ class RecordAccess
         }
 
         if (in_array('workTiming', $changed, true)) {
-            return ($after['workTiming'] ?? []) === ['_command' => 'repair_missing']
+            if (($after['employeeState'] ?? '') === 'working' && ($before['employeeState'] ?? '') !== 'working'
+                && in_array($after['workTiming'] ?? [], [['_slot'=>'focus'], ['_slot'=>'back']], true)) {
+                return !array_diff($changed, ['employeeState', 'workTiming', 'workChat']);
+            }
+            $timing = $after['workTiming'] ?? [];
+            if (in_array($timing['_slot'] ?? null, ['focus','back'], true)) unset($timing['_slot']);
+            return $timing === ['_command' => 'repair_missing']
                 && !array_diff($changed, ['workTiming', 'workChat']);
         }
         if (in_array('employeeState', $changed, true)) {
@@ -214,6 +221,7 @@ class RecordAccess
         return $u->allows($module,$action);
     }
     public static function document(User $u,string $resource,array $d): array {
+        if ($resource === 'work-presence' && !self::own($u, $d)) unset($d['directWorkTitle']);
         if ($resource==='tasks') return self::taskDocuments($u,[$d])[0];
         if ($resource === 'hr-requests' && ($d['status'] ?? '') === 'pending'
             && \App\Services\R34\Hierarchy::executiveLeave($d)) {

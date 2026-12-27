@@ -50,13 +50,13 @@ final class WorkdayReport
                 $tasks[] = $d;
             }
             $presence = WorkPresence::where('employee_id', $eid)->get()->map(fn($r) => $r->document())->all();
-            // A valid <=24 h session may close on the following day. Fetch its
-            // closing event as well; actual clipping happens in assemble().
+            // Include yesterday's ordering when a running session spans midnight,
+            // and the closing event if it happens on the following day.
             $audit = AuditEvent::where('resource', 'work-presence')
                 ->where(function ($q) use ($eid) {
                     $q->where('before_data->employeeId', $eid)->orWhere('after_data->employeeId', $eid);
                 })
-                ->where('created_at', '>=', \Illuminate\Support\Carbon::createFromTimestampMs($start, $zone)->toDateTimeString())
+                ->where('created_at', '>=', \Illuminate\Support\Carbon::createFromTimestampMs($start - TaskExecutionClock::MAX_SESSION_MS, $zone)->toDateTimeString())
                 ->where('created_at', '<=', \Illuminate\Support\Carbon::createFromTimestampMs($end + TaskExecutionClock::MAX_SESSION_MS, $zone)->toDateTimeString())
                 ->orderBy('created_at')->orderBy('id')->get()
                 ->map(fn($e) => ['id' => $e->id, 'at' => $e->created_at->getTimestampMs(),
@@ -81,7 +81,7 @@ final class WorkdayReport
         [$dayStart, $dayEnd] = self::bounds($date, $zone);
         $cutoff = min($dayEnd, $asOf);
         $activities = []; $issues = []; $seen = [];
-        $add = function (array $r) use (&$activities, &$issues, &$seen, $dayStart, $cutoff, $asOf): void {
+        $add = function (array $r) use (&$activities, &$issues, &$seen, $dayStart, $dayEnd, $cutoff, $asOf): void {
             $a = TaskExecutionClock::epoch($r['startAt'] ?? null);
             $b = TaskExecutionClock::epoch($r['endAt'] ?? null);
             $open = ($r['open'] ?? false) === true;
@@ -91,7 +91,9 @@ final class WorkdayReport
                 $issues[] = 'توجد جلسة بتوقيت ناقص أو متعارض أو تجاوزت ٢٤ ساعة؛ لم نخمن مدتها.';
                 return;
             }
-            if ($b <= $dayStart || $a >= $cutoff || $a === $b) return;
+            // Keep a just-started live clock even during its first millisecond.
+            if (!($open && $asOf >= $dayStart && $asOf < $dayEnd)
+                && ($b <= $dayStart || $a >= $cutoff || $a === $b)) return;
             // Same session can appear in the live task and a delete/restore audit.
             $key = implode('|', [$r['kind'], $r['taskId'] ?? '', $a, $b]);
             if (isset($seen[$key])) return;
@@ -106,13 +108,14 @@ final class WorkdayReport
                 if (!is_array($s) || !self::owns($s, $employee)) continue;
                 $add(['id' => 'task:'.($t['id'] ?? '').':'.($s['id'] ?? $index), 'kind' => 'task',
                     'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
-                    'startAt' => $s['startAt'] ?? null, 'endAt' => $s['endAt'] ?? null]);
+                    'startAt' => $s['startAt'] ?? null, 'endAt' => $s['endAt'] ?? null, 'slot' => $s['slot'] ?? null]);
             }
             $shares = TaskExecutionClock::activeShares($t);
             if (array_key_exists($employee['id'], $shares)) {
                 $add(['id' => 'task:'.($t['id'] ?? '').':share', 'kind' => 'task',
                     'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
                     'startAt' => $shares[$employee['id']], 'endAt' => $t['_deletedAt'] ?? $asOf,
+                    'slot' => $t['socialFlow']['productionTimers'][$employee['id']]['activeSlot'] ?? null,
                     'open' => !isset($t['_deletedAt'])]);
             } elseif (($t['employeeState'] ?? '') === 'working' && ($t['status'] ?? 'in_progress') === 'in_progress'
                 && self::owns(['workerId' => ($w['activeWorkerId'] ?? '') ?: ($t['assigneeId'] ?? ''),
@@ -120,6 +123,7 @@ final class WorkdayReport
                 $add(['id' => 'task:'.($t['id'] ?? '').':active', 'kind' => 'task',
                     'taskId' => (string)($t['id'] ?? ''), 'taskTitle' => $t['title'] ?? 'مهمة',
                     'startAt' => $w['activeStartedAt'] ?? $w['active_started_at'] ?? null,
+                    'slot' => $w['activeSlot'] ?? null,
                     'endAt' => $t['_deletedAt'] ?? $asOf, 'open' => !isset($t['_deletedAt'])]);
             }
             foreach ($w['unmeasuredSessions'] ?? [] as $gap) {
@@ -130,10 +134,14 @@ final class WorkdayReport
                 }
             }
         }
+        $orders = [];
         foreach ($audit as $event) {
             if (!is_array($event)) continue;
             $before = is_array($event['before'] ?? null) ? $event['before'] : [];
             $after = is_array($event['after'] ?? null) ? $event['after'] : [];
+            if ((string) ($after['employeeId'] ?? '') === (string) $employee['id'] && isset($after['workOrder'])) {
+                $orders[] = $event;
+            }
             if ((string)($before['employeeId'] ?? '') !== (string)$employee['id']) continue;
             $kind = self::kind($before); $next = self::kind($after);
             if ($kind === null) continue;
@@ -144,6 +152,10 @@ final class WorkdayReport
                 'endAt' => TaskExecutionClock::epoch($after['updatedAt'] ?? null) ?? ($event['at'] ?? null)];
             if ($kind === 'direct') {
                 $closed['id'] = self::directId($before);
+                if (isset($before['directWorkTitle'])) {
+                    $closed['directWorkTitle'] = $before['directWorkTitle'];
+                    $closed['slot'] = 'back';
+                }
                 $closed += array_intersect_key($after['directWorkDetails'] ?? [],
                     array_flip(['description','assignedBy','billable']));
             }
@@ -155,13 +167,25 @@ final class WorkdayReport
             $kind = self::kind($p);
             if (!$kind) continue;
             $currentCount++;
-            $add(['id' => $kind === 'direct' ? self::directId($p) : 'presence:'.($p['id'] ?? '').':open', 'kind' => $kind,
+            $live = ['id' => $kind === 'direct' ? self::directId($p) : 'presence:'.($p['id'] ?? '').':open', 'kind' => $kind,
                 'startAt' => $p[self::startField($kind)] ?? null,
-                'endAt' => $asOf, 'open' => true]);
+                'endAt' => $asOf, 'open' => true];
+            if ($kind === 'direct' && isset($p['directWorkTitle'])) {
+                $live += ['directWorkTitle'=>$p['directWorkTitle'], 'description'=>$p['directWorkTitle'], 'slot'=>'back'];
+            }
+            $add($live);
         }
         if ($currentCount > 1) $issues[] = 'يوجد أكثر من سجل حالة نشطة لهذا الموظف؛ يلزم مراجعته.';
         $issues = array_values(array_unique($issues));
-        usort($activities, fn($a, $b) => $a['startAt'] <=> $b['startAt'] ?: strcmp($a['id'], $b['id']));
+        $projection = WorkSlots::project($activities, $orders, $asOf);
+        // The original clocks can span midnight. A role change may produce a
+        // whole slice outside the selected day even if the clock overlaps it.
+        foreach (['activities', 'backgroundActivities'] as $field) {
+            $projection[$field] = array_values(array_filter($projection[$field],
+                static fn ($row) => $row['startAt'] < $dayEnd && ($row['endAt'] > $dayStart
+                    || ($row['open'] && $row['endAt'] === $dayStart))));
+        }
+        if ($asOf >= $dayEnd) $projection['workSlots'] = [];
         $coverage = [];
         if (!$issues && $trackingSince !== null && $trackingSince < $cutoff) {
             $coverage[] = ['startAt' => max($trackingSince, $dayStart), 'endAt' => $cutoff];
@@ -172,8 +196,8 @@ final class WorkdayReport
             'complete' => !$issues && $trackingSince !== null && $trackingSince <= $dayStart,
             'activityAvailable' => true, 'historyPartial' => $trackingSince === null || $trackingSince > $dayStart || (bool)$issues,
             'trackingSince' => $trackingSince, 'attendance' => array_values($attendance),
-            'activities' => $activities, 'coverage' => $coverage, 'issues' => $issues,
-        ];
+            'coverage' => $coverage, 'issues' => $issues,
+        ] + $projection;
     }
 
     public static function bounds(string $date, string $zone): array

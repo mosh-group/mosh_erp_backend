@@ -2,7 +2,7 @@
 
 namespace App\Support;
 
-use App\Models\{AuditEvent, Employee, Setting, Task, User};
+use App\Models\{AuditEvent, Employee, Setting, Task, User, WorkPresence};
 use App\Services\R34\CommandContext;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
@@ -352,7 +352,16 @@ final class SocialSubtaskFlow
         else $flow['producerId'] = $ids[0];
     }
 
-    /** Keep the last approved assignment separate from an active production team. */
+    /** The assigned worker has finished. Preserve the original contributors for later revisions.
+     *  Also used to display pre-existing requester reviews as delivered without writing on read. */
+    public static function resumeDeliveredWork(array $flow): array
+    {
+        $id = $flow['keyAccountId'];
+        return ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id],
+            'deliveredProduction' => self::delivery($flow)] + array_intersect_key($flow, ['handoffNote' => true]);
+    }
+
+    /** Keep the last delivered assignment separate from an active production team. */
     private static function delivery(array $flow): array
     {
         return array_intersect_key($flow, array_flip([
@@ -480,7 +489,10 @@ final class SocialSubtaskFlow
             'استخدم الإجراء المتاح في المهمة للتحويل أو التسليم.');
         if ($stage === 'distribution') {
             abort_unless($state === 'new', 409, 'وزّع المهمة على موظفي التسويق أولاً.');
-        } elseif (in_array($stage, ['production_assignment', 'production_review', 'requester_review', 'production_approval', 'approval'], true)) {
+        } elseif ($stage === 'requester_review') {
+            // Incomplete legacy records that could not safely be projected as delivered.
+            abort_unless($state === ($old['employeeState'] ?? 'new'), 409, 'تحقّق من بيانات تسليم المهمة.');
+        } elseif (in_array($stage, ['production_assignment', 'production_review', 'production_approval', 'approval'], true)) {
             abort_unless($state === 'new', 409, 'استخدم إجراء التوزيع أو المراجعة المتاح في المهمة.');
         } elseif ($stage === 'key_account' && count($flow['keyAccountIds']) > 1) {
             abort_unless($state === 'new', 409, 'تولَّ المهمة أولاً قبل بدء التنفيذ.');
@@ -595,10 +607,6 @@ final class SocialSubtaskFlow
             'production' => self::productionActions($actor, $task, $assigned),
             'production_review' => self::manager($actor, $task['department'])
                 ? ['send_requester', !empty($task['socialFlow']['directProduction']) ? 'assign' : 'revise'] : [],
-            'requester_review' => $assigned && $task['department'] === self::MARKETING
-                && ($task['socialFlow']['keyAccountId'] ?? '') === (string) $actor->employee_id
-                && self::canReceiveSocialTasks($actor)
-                ? (CustomerPackages::includesTask($task) ? ['accept', 'revise', 'route'] : ['accept', 'revise']) : [],
             'production_approval' => self::manager($actor, $task['department']) ? ['finalize', 'revise'] : [],
             'approval' => self::manager($actor, self::MARKETING) ? ['return', 'approve']
                 : (self::inQueue($actor, $task) ? ['route'] : []),
@@ -694,7 +702,7 @@ final class SocialSubtaskFlow
                 elseif ($team) $data['revisionEmployees'] = array_values($people);
             }
         }
-        if (array_intersect($actions, ['assign', 'reroute', 'request_info', 'send_manager', 'send_requester', 'accept', 'revise', 'finalize'])) {
+        if (array_intersect($actions, ['assign', 'reroute', 'request_info', 'send_manager', 'send_requester', 'revise', 'finalize'])) {
             if ($data['stage'] !== 'distribution') $data['productionDepartment'] ??= $task['department'];
             $requester = $data['keyAccountId'] ?? '';
             $sender = $data['senderId'] ?? $requester;
@@ -722,12 +730,30 @@ final class SocialSubtaskFlow
             $changes = [CommandContext::run(self::COMMAND, $id, fn () => Records::change($actor, [
                 'resource' => 'tasks', 'id' => $id, 'action' => 'update', 'version' => $row->version, 'data' => $patch,
             ], $tx))];
+            if (isset($input['workOrder'])) {
+                // The share, promotion and any return from a break commit together.
+                $presence = WorkPresence::where('employee_id', $actor->employee_id)
+                    ->whereIn('data->mode', ['active','break'])->first() ?? WorkPresence::find('id:'.$actor->employee_id);
+                if (isset($input['presenceVersion'])) {
+                    abort_unless((int) $input['presenceVersion'] === $presence?->version, 409, 'تغيّرت حالة العمل. حدّث اللوحة.');
+                }
+                $changes[] = Records::change($actor, [
+                    'resource'=>'work-presence', 'id'=>$presence?->id ?? 'id:'.$actor->employee_id,
+                    'action'=>$presence ? 'update' : 'create', 'version'=>$presence?->version,
+                    'data'=>['mode'=>'active', 'noWork'=>false, 'workOrder'=>$input['workOrder']],
+                ], $tx);
+            }
             BusinessRules::afterTransaction($actor, $changes, $tx);
-            return ['id' => $id];
+            return ['id' => $id] + (isset($input['workOrder']) ? ['presenceId' => $changes[1]['id']] : []);
         });
 
         // A handoff can remove the sender's access. Recheck even on idempotent retries.
         $task = Task::findOrFail($id)->document();
+        if (isset($result['presenceId'])) {
+            $presence = WorkPresence::where('employee_id', $actor->employee_id)->find($result['presenceId']);
+            $result['presence'] = $presence ? RecordAccess::document($actor, 'work-presence', $presence->document()) : null;
+            unset($result['presenceId']);
+        }
         return $result + ['task' => RecordAccess::readable($actor, 'tasks', $task, 'details')
             ? RecordAccess::document($actor, 'tasks', $task) : null];
     }
@@ -766,6 +792,10 @@ final class SocialSubtaskFlow
             case 'resume_share':
             case 'pause_share':
                 // The command can change only its caller's state. The clock supplies all times.
+                if (isset($input['slot']) || isset($input['workOrder'])) {
+                    $flow['productionTimers'][(string) $actor->employee_id]['_slot'] =
+                        $input['slot'] ?? ($input['workOrder'][0] === $task['id'] ? 'focus' : 'back');
+                }
                 $flow['productionTimers'][(string) $actor->employee_id]['state'] =
                     $command === 'pause_share' ? 'paused' : 'working';
                 return ['socialFlow' => $flow];
@@ -810,7 +840,7 @@ final class SocialSubtaskFlow
             case 'reroute':
                 $return = $command === 'return_for_info';
                 // The first sender is the requester. Later manager-to-manager hops must
-                // not replace the original requester who will review the finished work.
+                // not replace the original recipient of the finished work.
                 if ($return && empty($flow['senderId'])) {
                     $id = self::requesterId($flow);
                     $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id]];
@@ -870,7 +900,7 @@ final class SocialSubtaskFlow
                     $recipients = 'المتبقي '.count($flow['pendingProductionIds']);
                     break;
                 }
-                // The final contribution follows the same two approvals as a single worker's delivery.
+                // The last contribution goes to the requester, just like a single worker's delivery.
                 // Fall through.
             case 'send_manager':
             case 'send_requester':
@@ -883,27 +913,14 @@ final class SocialSubtaskFlow
                     $department = $flow['productionDepartment'];
                     $id = self::productionManagerId($department);
                     $flow['stage'] = 'production_review';
-                    $text = 'أُرسلت إلى مدير قسم '.$department.' للمراجعة الأولية';
+                    $text = 'أُرسلت إلى مدير قسم '.$department.' لإبداء الرأي';
                 } else {
                     $id = self::requesterId($flow);
-                    $flow['stage'] = 'requester_review';
+                    $flow = self::resumeDeliveredWork($flow);
                     $text = $command === 'deliver'
-                        ? 'اكتمل تسليم حصص الفريق وأُرسل العمل لموظف التسويق صاحب الطلب للمراجعة'
-                        : 'أُرسلت لموظف التسويق صاحب الطلب لمراجعة العمل';
+                        ? 'اكتمل تسليم حصص الفريق وسُلّم العمل لموظف التسويق صاحب الطلب'
+                        : 'سُلّم العمل لموظف التسويق صاحب الطلب';
                 }
-                break;
-            case 'accept':
-                if (CustomerPackages::includesTask($task)) {
-                    $id = self::requesterId($flow);
-                    $text = 'اعتمد موظف التسويق عمل قسم '.$flow['productionDepartment'].' ضمن الباقة';
-                    $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id],
-                        'deliveredProduction' => self::delivery($flow)];
-                    break;
-                }
-                $department = $flow['productionDepartment'];
-                $id = self::productionManagerId($department);
-                $flow['stage'] = 'production_approval';
-                $text = 'وافق موظف التسويق وأرسل العمل لمدير قسم '.$department.' للاعتماد النهائي';
                 break;
             case 'revise':
                 $delivered = $flow['stage'] === 'key_account';
@@ -939,11 +956,10 @@ final class SocialSubtaskFlow
                 $flow['revisionNote'] = trim($input['note']);
                 $text = count($ids) > 1 ? 'أُعيدت إلى المنفّذين للتعديل' : 'أُعيدت إلى المنفّذ للتعديل';
                 break;
-            case 'finalize':
+            case 'finalize': // Only older tasks already awaiting the production manager can use this command.
                 $id = self::requesterId($flow);
                 $text = 'اعتمد مدير قسم '.$flow['productionDepartment'].' العمل وسلّمه رسمياً لموظف التسويق';
-                $flow = ['stage' => 'key_account', 'keyAccountId' => $id, 'keyAccountIds' => [$id],
-                    'deliveredProduction' => self::delivery($flow)];
+                $flow = self::resumeDeliveredWork($flow);
                 break;
             case 'return':
                 $ids = $input['employeeIds'] ?? ($id === '' ? [] : [$id]);
@@ -1005,8 +1021,9 @@ final class SocialSubtaskFlow
                 ];
         }
         // A queue redirect or another question must not turn unfinished work into a publication approval.
-        if (!empty($task['socialFlow']['needsExecution']) && $command !== 'finalize'
-            && !($command === 'accept' && isset($flow['deliveredProduction']))) $flow['needsExecution'] = true;
+        if (!empty($task['socialFlow']['needsExecution']) && empty($flow['deliveredProduction'])) {
+            $flow['needsExecution'] = true;
+        }
         $name = '';
         if ($id !== '') {
             $employee = Employee::find($id);
@@ -1046,7 +1063,7 @@ final class SocialSubtaskFlow
             'history' => [...($task['history'] ?? []), ['text' => $history]],
         ];
         if ((in_array($command, ['return_for_info', 'request_info', 'reroute'], true)
-            || ($command === 'route' && $task['socialFlow']['stage'] === 'requester_review')) && $note !== '') {
+            || ($command === 'route' && !empty($task['socialFlow']['deliveredProduction']))) && $note !== '') {
             $chat = $task['workChat'] ?? [];
             $last = end($chat);
             if (($last['byId'] ?? '') !== (string) $actor->id || !empty($last['deletedAt'])

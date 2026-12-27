@@ -57,21 +57,15 @@ final class TaskFollowUpReadTest extends TestCase
             'status' => $data['status'], 'version' => 2, 'data' => $data]);
     }
 
-    public function test_worker_waiting_summary_is_separate_from_tasks_and_never_grants_access_to_reviewer_data(): void
+    public function test_old_requester_review_is_delivered_without_exposing_chat_or_leaving_a_waiting_row(): void
     {
         $this->handoff('review');
         $this->asEmployee('worker');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
-        $summary = $this->getJson('/api/task-views/mine?withWaiting=1')->assertOk()
-            ->assertJsonCount(0, 'data.tasks')->assertJsonCount(1, 'data.followUpWaiting')
-            ->assertJsonPath('data.followUpWaiting.0.departmentOnly', false)
-            ->assertJsonPath('data.followUpWaiting.0.followUpWaiting', true)
-            ->assertJsonPath('data.followUpWaiting.0.followUp.stage', 'review')
-            ->assertJsonMissingPath('data.followUpWaiting.0.followUp.note')
-            ->assertJsonMissingPath('data.followUpWaiting.0.workChat')
-            ->assertJsonMissingPath('data.followUpWaiting.0._version')->json('data.followUpWaiting');
+        $this->getJson('/api/task-views/mine?withWaiting=1')->assertOk()
+            ->assertJsonCount(0, 'data.tasks')->assertJsonCount(0, 'data.followUpWaiting');
         $this->getJson('/api/bootstrap?section=dashboard&tasks=mine')->assertOk()
-            ->assertJsonPath('data.state.followUpWaiting', $summary);
+            ->assertJsonCount(0, 'data.state.followUpWaiting');
         $this->getJson('/api/tasks/design-task')->assertNotFound();
         $this->patchJson('/api/tasks/design-task', ['_version' => 2, 'notes' => 'not mine'])->assertForbidden();
         $this->postJson('/api/r34/chat/send', ['taskId' => 'design-task', 'text' => 'not mine',
@@ -79,14 +73,16 @@ final class TaskFollowUpReadTest extends TestCase
 
         $this->asEmployee('manager');
         $this->getJson('/api/bootstrap?section=design')->assertOk()
-            ->assertJsonPath('data.state.followUpWaiting.0.departmentOnly', true)
-            ->assertJsonPath('data.state.followUpWaiting.0.assigneeId', 'worker');
+            ->assertJsonCount(0, 'data.state.followUpWaiting');
         $this->asEmployee('colleague');
         $this->getJson('/api/task-views/mine?withWaiting=1')->assertOk()->assertJsonCount(0, 'data.followUpWaiting');
         $this->asEmployee('sender');
         $this->getJson('/api/task-views/mine?withWaiting=1')->assertOk()->assertJsonCount(0, 'data.followUpWaiting')
             ->assertJsonPath('data.tasks.0.id', 'design-task')->assertJsonPath('data.tasks.0.workChat.0.text', 'Private discussion')
-            ->assertJsonPath('data.tasks.0.followUpActions', ['request_changes', 'approve_review']);
+            ->assertJsonPath('data.tasks.0.followUp.stage', 'delivered')
+            ->assertJsonPath('data.tasks.0.followUpActions', fn ($items) => in_array('request_changes', $items, true)
+                && !in_array('approve_review', $items, true));
+        $this->assertSame('review', Task::findOrFail('design-task')->data['followUp']['stage']);
         $this->postJson('/api/r34/chat/send', ['taskId' => 'design-task', 'text' => 'Need a new title',
             'requestId' => 'fixture-sender-post'])->assertOk();
         $this->assertSame('Need a new title', Task::findOrFail('design-task')->data['workChat'][1]['text']);
@@ -110,7 +106,7 @@ final class TaskFollowUpReadTest extends TestCase
             ->assertJsonPath('data.tasks.0.id', 'design-task')->assertJsonMissingPath('data.tasks.0.pendingManagerDistribution');
     }
 
-    public function test_review_notice_requires_action_by_original_sender_instead_of_saying_new_task(): void
+    public function test_delivery_notifies_the_original_sender_without_asking_for_acceptance(): void
     {
         $row = $this->handoff('review');
         $worker = $this->asEmployee('worker');
@@ -118,7 +114,7 @@ final class TaskFollowUpReadTest extends TestCase
             'department' => 'التصميم', 'status' => 'in_progress'], $row->document());
         $this->asEmployee('sender');
         $this->getJson('/api/r19/notifications')->assertOk()
-            ->assertJsonFragment(['title' => 'مطلوب مراجعتك: Artwork', 'taskEvent' => 'assignment']);
+            ->assertJsonFragment(['title' => 'تم تسليم العمل إليك: Artwork', 'taskEvent' => 'assignment']);
         $this->asEmployee('colleague');
         $this->getJson('/api/r19/notifications')->assertOk()->assertJsonMissing(['taskId' => 'design-task']);
     }

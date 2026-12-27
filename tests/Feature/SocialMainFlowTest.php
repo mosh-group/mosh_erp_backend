@@ -253,26 +253,16 @@ final class SocialMainFlowTest extends TestCase
     private function finishDesign(string $requester): void
     {
         $this->command('send_requester')->assertOk();
-        $this->finishDesignReview($requester);
+        $this->assertDesignDelivered($requester);
     }
 
-    private function finishDesignReview(string $requester): void
+    private function assertDesignDelivered(string $requester): void
     {
-        $this->assertStage('requester_review', 'E-'.$requester);
-        $this->loginAs($requester);
-        $this->command('review')->assertForbidden();
-        $this->assertLegacyPublishingBlocked();
-        $this->command('accept')->assertOk();
-        if (empty($this->task()->data['customerPackageId'])) {
-            $this->assertStage('production_approval', 'E-DESIGN', 'التصميم');
-            $this->loginAs('DESIGN');
-            $this->command('review')->assertForbidden();
-            $this->command('finalize')->assertOk();
-        } else {
-            $this->assertSame('التصميم', $this->task()->data['socialFlow']['deliveredProduction']['productionDepartment']);
-        }
         $this->assertStage('key_account', 'E-'.$requester);
+        $this->assertSame('التصميم', $this->task()->data['socialFlow']['deliveredProduction']['productionDepartment']);
         $this->loginAs($requester);
+        $this->assertLegacyPublishingBlocked();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route', 'review', 'revise']);
     }
 
     private function assertLegacyPublishingBlocked(): void
@@ -1144,12 +1134,12 @@ final class SocialMainFlowTest extends TestCase
         $this->assertSame('Change the layout', $this->task()->data['socialFlow']['revisionNote']);
         $this->loginAs('DESIGNER');
         $this->command('send_requester')->assertOk();
-        $this->assertStage('requester_review', 'E-OTHER');
+        $this->assertStage('key_account', 'E-OTHER');
         $this->loginAs('KEY');
-        $this->command('accept')->assertNotFound();
+        $this->command('revise', ['note' => 'Unauthorized revision'])->assertNotFound();
         $this->loginAs('OTHER');
-        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['accept', 'revise', 'route']);
-        $this->command('review')->assertForbidden();
+        $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.actions', ['route', 'review', 'revise']);
+        $this->command('accept')->assertForbidden();
         $this->command('revise', ['note' => '  '])->assertUnprocessable();
         $this->command('revise', ['note' => 'Use the new logo'])->assertOk();
         $this->assertStage('production', 'E-DESIGNER', 'التصميم');
@@ -1157,7 +1147,7 @@ final class SocialMainFlowTest extends TestCase
         $this->loginAs('DESIGNER');
         $this->command('send_requester')->assertOk();
         $this->loginAs('OTHER');
-        $this->command('accept')->assertOk();
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
         $this->assertStage('key_account', 'E-OTHER');
         $this->getJson(self::FLOW)->assertOk()->assertJsonFragment(['packageTask' => true]);
         $this->command('finalize')->assertForbidden();
@@ -1167,7 +1157,7 @@ final class SocialMainFlowTest extends TestCase
         $this->finishDesign('OTHER');
         $this->assertSame(['E-OTHER'], $this->task()->data['socialFlow']['keyAccountIds']);
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonFragment(['title' => 'Post']);
-        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['taskId' => self::ID, 'taskEvent' => 'assignment']);
+        $this->getJson('/api/r19/notifications')->assertOk()->assertJsonFragment(['title' => 'تم التسليم للتسويق: Post']);
         $this->loginAs('KEY');
         $this->getJson('/api/task-views/mine')->assertOk()->assertJsonCount(0, 'data');
         $this->loginAs('OTHER');
@@ -1312,7 +1302,7 @@ final class SocialMainFlowTest extends TestCase
             $this->getJson('/api/files/'.$key)->assertOk();
             $this->command('deliver')->assertOk();
         }
-        $this->finishDesignReview('KEY');
+        $this->assertDesignDelivered('KEY');
         // The marketing requester can still ask a specific contributor for changes after official delivery.
         $options = $this->getJson(self::FLOW)->assertOk()->assertJsonPath('data.productionDepartment', 'التصميم');
         $this->assertEqualsCanonicalizing(['route', 'review', 'revise'], $options->json('data.actions'));

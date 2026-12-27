@@ -138,16 +138,12 @@ final class KeyAccountTaskFlowTest extends TestCase
         $follow = fn (string $action) => $this->postJson('/api/r34/tasks/'.rawurlencode($designTask->id).'/follow-up', [
             'command' => $action, 'version' => $designTask->fresh()->version, 'requestId' => (string) Str::uuid(),
         ]);
-        $follow('request_review')->assertOk();
+        $follow('request_review')->assertOk()->assertJsonPath('data.stage', 'delivered');
         $this->signInAs($owner);
-        $this->command($designTask->fresh(), 'send', 'key-before-accept')->assertConflict();
-        $follow('approve_review')->assertOk();
-        $this->command($designTask->fresh(), 'send', 'key-before-delivery')->assertConflict();
-        $this->signInAs($designer);
-        $follow('deliver')->assertOk();
+        $follow('approve_review')->assertForbidden();
+        $this->assertEmpty($designTask->fresh()->data['workTiming']['activeStartedAt']);
         $this->assertSame($owner->employee_id, $designTask->fresh()->employee_id);
         $this->assertSame('التسويق', $designTask->fresh()->department);
-        $this->signInAs($owner);
         $this->command($designTask->fresh(), 'route', 'legacy-after-design', ['destination'=>'photo'])->assertConflict();
         $this->command($designTask->fresh(), 'send', 'key-send-after-design')->assertOk();
         $this->getJson(self::API)->assertOk()->assertJsonPath('data.pendingCount', 1);

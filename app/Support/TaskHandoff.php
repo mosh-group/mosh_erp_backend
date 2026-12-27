@@ -12,6 +12,27 @@ final class TaskHandoff
     private const MARKETING = SocialSubtaskFlow::MARKETING;
     private const PUBLISHING = SocialSubtaskFlow::PUBLISHING;
 
+    /** Old submissions already belong to their requester. Normalize only trusted
+     * stored handoffs, without updating a record or starting a timer on read. */
+    public static function resolveDelivery(array $task): array
+    {
+        $owner = $task['assigneeId'] ?? '';
+        if (!$owner || ($task['status'] ?? '') !== 'in_progress' || !empty($task['archivedAt'])
+            || !empty($task['deletedAt'])) return $task;
+        $flow = $task['socialFlow'] ?? $task['followUp'] ?? [];
+        if (($flow['stage'] ?? '') === 'requester_review' && ($task['department'] ?? '') === self::MARKETING
+            && $owner === ($flow['keyAccountId'] ?? '') && !empty($flow['productionDepartment'])
+            && (!empty($flow['producerId']) || !empty($flow['productionIds'])) && empty($flow['pendingProductionIds'])) {
+            $task['socialFlow'] = SocialSubtaskFlow::resumeDeliveredWork($flow);
+        } elseif (($flow['stage'] ?? '') === 'review' && empty($task['socialFlow'])
+            && $owner === ($flow['senderId'] ?? '') && ($task['department'] ?? '') === ($flow['senderDepartment'] ?? '')
+            && !empty($flow['workerId']) && !empty($flow['productionDepartment'])) {
+            $task['followUp']['stage'] = 'delivered';
+            unset($task['followUp']['needsExecution']);
+        }
+        return $task;
+    }
+
     private static function normalize(User $actor, array $task): array
     {
         if (empty($task['socialFlow']) && SocialSubtaskFlow::legacyStage($actor,$task) === 'key_account') {

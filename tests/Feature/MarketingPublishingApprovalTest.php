@@ -321,10 +321,7 @@ final class MarketingPublishingApprovalTest extends TestCase
         $patch(['employeeState' => 'working'])->assertOk();
         $action('request_review')->assertOk();
         $this->signIn('author');
-        $action('approve_review')->assertOk();
-        $this->signIn('designer');
-        $action('deliver')->assertOk();
-        $this->signIn('author');
+        $action('approve_review')->assertForbidden();
         $action('reroute', ['department' => 'النشر'])->assertUnprocessable();
         $patch(['employeeState' => 'working'])->assertOk();
         $patch(['employeeState' => 'submitted'])->assertOk();
