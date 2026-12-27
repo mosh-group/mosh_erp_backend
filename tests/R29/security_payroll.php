@@ -7,13 +7,27 @@ namespace QA {
  function ck($n,$v){$GLOBALS['checks'][]=['name'=>$n,'passed'=>(bool)$v];}
  function denied($n,$fn,$code=403){try{$fn();ck($n,false);}catch(\Throwable $e){ck($n,$e instanceof HttpError&&$e->status===$code);}}
 }
-namespace {function data_get($a,$p,$d=null){foreach(explode('.',$p)as$k){if(is_array($a)&&array_key_exists($k,$a))$a=$a[$k];elseif(is_object($a)&&isset($a->$k))$a=$a->$k;else return $d;}return $a;}function abort_unless($v,$c,$m=''){if(!$v)throw new \QA\HttpError($c,$m);}function abort_if($v,$c,$m=''){abort_unless(!$v,$c,$m);}function config($k,$d=null){return ['mosh.spec.resources.employment-contracts.module'=>'hr','mosh.spec.resources.customers.module'=>'sales'][$k]??$d;}}
+namespace {
+ function now(){ return new \DateTimeImmutable(); }
+ function data_get($a,$p,$d=null){foreach(explode('.',$p)as$k){if(is_array($a)&&array_key_exists($k,$a))$a=$a[$k];elseif(is_object($a)&&isset($a->$k))$a=$a->$k;else return $d;}return $a;}function abort_unless($v,$c,$m=''){if(!$v)throw new \QA\HttpError($c,$m);}function abort_if($v,$c,$m=''){abort_unless(!$v,$c,$m);}function config($k,$d=null){return ['mosh.spec.resources.employment-contracts.module'=>'hr','mosh.spec.resources.customers.module'=>'sales'][$k]??$d;}}
 namespace App\Models {
- class User {public bool $active=true,$isRoot=false;public string $id='U1',$employee_id='E1',$department='التصميم';public array $data=[],$permissions=[],$managed=[];public $role=null;
+ class Setting {
+  static function valueOf($key){return [];}
+  static function memoizedRead($key,$read){return $read();}
+ }
+ class User {
+ public bool $must_change=false;
+ function allowsWork($module,$action='view'){return $this->allows($module,$action);}
+ function managesWork($department){return $this->manages($department);}
+ function canTrackMarketingCustomers(){return $this->allows('marketing','view') && $this->allows('marketing','details');}
+ public bool $active=true,$isRoot=false;public string $id='U1',$employee_id='E1',$department='التصميم';public array $data=[],$permissions=[],$managed=[];public $role=null;
  function root(){return $this->isRoot;}function allows($m,$a='view'){return $this->active&&($this->isRoot||($this->permissions[$m.'.'.$a]??false));}function manages($d){return $this->active&&in_array($d,$this->managed,true);}function globalPermission($k){return $this->permissions[$k]??false;}function taskScope(){return 'mine';}function customerPermission($a){return $this->isRoot||($this->permissions['customer.'.$a]??false);}static function departmentApp($d){return ['الموارد البشرية'=>'hr','الإدارة'=>'admin','التصميم'=>'design','المونتاج'=>'editing'][$d]??$d;}}
  class Employee {public string $id='E2',$department='المونتاج';public array $data=[];}
  class EmploymentContract {public string $id='CT1';public array $data=['employeeId'=>'E1','status'=>'archived'];static function find($id){return new self;}function document(){return $this->data+['id'=>$this->id];}static function whereKey($id){return new \QA\Query([new self]);}}
- class StoredFile {public string $id='F1',$logical_key='K1',$owner_id='U1';static function where($k,$v){return new \QA\Query([new self]);}}
+ class StoredFile {
+ public ?string $kind=null;
+ static function includingPrivateHrAttachments(){return new \QA\Query([new self]);}
+ public string $id='F1',$logical_key='K1',$owner_id='U1';static function where($k,$v){return new \QA\Query([new self]);}}
  class FileLink {public static array $rows=[];static function where($k,$v){return new \QA\Query(self::$rows);}}
  class Task {static function where(...$args){return new \QA\Query([]);} }
 }
@@ -26,6 +40,12 @@ namespace App\Support {
 }
 namespace {
 $B=dirname(__DIR__,2);$GLOBALS['checks']=[];
+// Load the current policy helpers without booting Laravel or a database.
+spl_autoload_register(function($class) use($B) {
+ if (!str_starts_with($class,'App\\')) return;
+ $source=$B.'/app/'.str_replace('\\','/',substr($class,4)).'.php';
+ if (file_exists($source)) require_once $source;
+});
 require $B.'/app/Services/R29/Rules.php';require $B.'/app/Services/R29/HrWorkflow.php';require $B.'/app/Services/R29/CustomerWork.php';require $B.'/app/Services/R29/PayrollAdjustments.php';require $B.'/app/Support/RecordAccess.php';require $B.'/app/Http/Controllers/FileController.php';
 use App\Models\{User,Employee,FileLink};use App\Support\{RecordAccess,R19Store};use App\Services\R29\{HrWorkflow,CustomerWork,PayrollAdjustments};use function QA\{ck,denied};
 $u=new User;$contract=['id'=>'CT1','employeeId'=>'E1','status'=>'archived'];

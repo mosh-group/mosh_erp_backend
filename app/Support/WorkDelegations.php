@@ -35,11 +35,14 @@ final class WorkDelegations
 
     private static function eligible(?Employee $employee, ?User $account, string $department, string $manager): bool
     {
-        return self::available($employee, $account) && !$account->root()
-            && (string)$employee->id !== $manager
-            && $employee->department === $department
-            && ($employee->data['department'] ?? '') === $department
-            && $account->allows(User::departmentApp($department), 'view');
+        if (!self::available($employee, $account) || $account->root() || (string)$employee->id === $manager) return false;
+
+        // The HR profile can be newer than the department index after a transfer.
+        // Check it again for new grants and on every use of an existing grant.
+        $member = $department === SocialSubtaskFlow::MARKETING
+            ? SocialDepartments::marketingStaff($employee, $account)
+            : $employee->department === $department && ($employee->data['department'] ?? '') === $department;
+        return $member && $account->allows(User::departmentApp($department), 'view');
     }
 
     private static function state(): array
@@ -62,6 +65,9 @@ final class WorkDelegations
             array_column($pending, 'delegateId')))->get(['id','department','data'])->keyBy('id');
         $users = User::with('role')->whereIn('id', array_merge(array_column($pending, 'managerUserId'),
             array_column($pending, 'delegateUserId')))->get(['id','employee_id','department','active','must_change','role_id','is_root','data'])->keyBy('id');
+        foreach ($users as $account) {
+            $account->setRelation('employee', $employees->get($account->employee_id));
+        }
         foreach ($pending as $department => $row) {
             if (!self::available($employees->get($row['managerId']), $users->get($row['managerUserId']))
                 || !self::eligible($employees->get($row['delegateId']), $users->get($row['delegateUserId']), $department, $row['managerId'])) continue;
@@ -117,7 +123,10 @@ final class WorkDelegations
     private static function employees(string $department, string $manager): array
     {
         $accounts = User::where('active', true)->whereHas('employee', fn ($query) =>
-            SocialDepartments::staffIn($query, $department))->with(['employee:id,department,data', 'role'])
+            $department === SocialSubtaskFlow::MARKETING
+                ? $query->whereIn('data->department', [$department, ...SocialDepartments::FORMER])
+                : SocialDepartments::staffIn($query, $department))
+            ->with(['employee:id,department,data', 'role'])
             ->orderBy('name')->get()->groupBy('employee_id');
         $result = [];
         foreach ($accounts as $group) {

@@ -170,6 +170,70 @@ final class WorkDelegationTest extends TestCase
         return array_filter($data['items'], fn ($n) => $n['type'] === 'work-delegation-ending');
     }
 
+    public function test_marketing_delegation_uses_current_hr_membership_for_the_list_grant_and_renewed_checks(): void
+    {
+        $this->enable(self::MARKETING);
+        config(['mosh.key_account_task_accounts'=>['u-peer'=>'peer'],
+            'mosh.personal_publishing_accounts'=>['u-publisher'=>'publisher']]);
+        // Ahmad's directory index has not caught up with the transfer to Marketing.
+        $employee = Employee::findOrFail('ahmad');
+        $employee->update(['data'=>['department'=>self::MARKETING] + $employee->data]);
+        User::whereKey('u-ahmad')->update(['department'=>self::MARKETING]);
+        $peer = Employee::findOrFail('peer');
+        $peer->update(['department'=>'السوشال ميديا', 'data'=>['department'=>'السوشال ميديا'] + $peer->data]);
+        User::whereKey('u-peer')->update(['department'=>'السوشال ميديا']);
+        // Even with stale Marketing labels and view access, a publishing account is ineligible.
+        $publisher = Employee::findOrFail('publisher');
+        $publisher->update(['department'=>self::MARKETING, 'data'=>['department'=>self::MARKETING] + $publisher->data]);
+        User::whereKey('u-publisher')->update(['department'=>self::MARKETING]);
+
+        $this->loginAs('walid');
+        $url = self::API.'?department='.urlencode(self::MARKETING);
+        $this->assertEqualsCanonicalizing(['tuqa','ahmad','peer'], $this->getJson($url)->assertOk()->json('data.employees.*.id'));
+        $this->command('walid', ['department'=>self::MARKETING,'delegateId'=>'publisher'] + self::START)->assertStatus(422);
+        $this->command('walid', ['department'=>self::MARKETING] + self::START)->assertOk();
+        $this->assertSame('ahmad', DepartmentManagers::workEffective()[self::MARKETING]);
+
+        $employee->update(['department'=>self::MARKETING, 'data'=>['department'=>self::DESIGN] + $employee->data]);
+        $this->assertSame('walid', DepartmentManagers::workEffective()[self::MARKETING]);
+        $this->assertEqualsCanonicalizing(['tuqa','peer'], $this->getJson($url)->assertOk()->json('data.employees.*.id'));
+        $this->command('walid', ['department'=>self::MARKETING] + self::START)->assertStatus(422);
+    }
+
+    public function test_marketing_employee_with_the_former_personal_preset_can_be_a_temporary_delegate(): void
+    {
+        $this->enable(self::MARKETING);
+        $preset = ['taskScope'=>'mine', 'moduleOverrides'=>[
+            'marketing'=>['view'=>false,'running'=>false,'list'=>false,'details'=>false,'status'=>false],
+            'social'=>['view'=>true,'running'=>true,'list'=>false,'details'=>true,'status'=>true],
+        ]];
+        $user = User::findOrFail('u-tuqa');
+        $user->update(['department'=>'السوشال ميديا', 'data'=>$preset]);
+        $user->employee->update(['department'=>'السوشال ميديا']);
+        $this->loginAs('walid');
+        $this->getJson(self::API.'?department='.urlencode(self::MARKETING))->assertOk()
+            ->assertJsonPath('data.employees.*.id', ['tuqa']);
+        $this->command('walid', ['department'=>self::MARKETING, 'delegateId'=>'tuqa'] + self::START)->assertOk();
+        $this->assertTrue($user->allowsWork('marketing', 'assign'));
+        $this->assertFalse($user->allows('marketing', 'assign'));
+        $this->travel(2)->hours();
+        $this->assertFalse($user->allowsWork('marketing', 'assign'));
+        $this->assertTrue($user->allows('marketing', 'view'));
+        $this->assertSame($preset, $user->fresh()->data);
+    }
+
+    public function test_marketing_delegate_loses_eligibility_when_view_is_explicitly_revoked(): void
+    {
+        $this->enable(self::MARKETING);
+        $start = ['department'=>self::MARKETING, 'delegateId'=>'tuqa'] + self::START;
+        $this->command('walid', $start)->assertOk();
+        $this->assertSame('tuqa', DepartmentManagers::workEffective()[self::MARKETING]);
+        User::findOrFail('u-tuqa')->update(['data'=>['moduleOverrides'=>['marketing'=>['view'=>false]]]]);
+        $this->assertSame('walid', DepartmentManagers::workEffective()[self::MARKETING]);
+        $this->getJson(self::API.'?department='.urlencode(self::MARKETING))->assertOk()->assertJsonCount(0, 'data.employees');
+        $this->command('walid', $start)->assertStatus(422);
+    }
+
     public function test_delegate_must_have_access_to_the_department_before_appointment_and_throughout_the_term(): void
     {
         $this->enable();

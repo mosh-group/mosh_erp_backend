@@ -800,7 +800,7 @@ final class SocialMainFlowTest extends TestCase
     }
 
     #[DataProvider('rosters')]
-    public function test_marketing_staff_with_a_hidden_section_receive_only_their_assigned_reel(bool $former): void
+    public function test_marketing_staff_with_the_former_preset_receive_only_their_assigned_reel(bool $former): void
     {
         if ($former) $this->useFormerDepartment();
         $names = $former ? ['KEY', 'OTHER'] : ['KEY', 'OTHER', 'UNLISTED'];
@@ -830,6 +830,8 @@ final class SocialMainFlowTest extends TestCase
             $this->loginAs($name);
             $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.canReceiveSocialTasks', true)
                 ->assertJsonPath('data.moduleOverrides.marketing.view', false)
+                ->assertJsonPath('data.marketingTasksOnly', false)
+                ->assertJsonPath('data.effectivePermissions.modules.marketing.view', true)
                 ->assertJsonPath('data.canExecuteMarketingAssignment', true);
             $this->getJson('/api/task-views/mine')->assertOk()->assertJsonPath('data.0.id', self::ID);
             $this->getJson('/api/communication/counts')->assertOk()->assertJsonPath('data.assignedTasks.0.id', self::ID);

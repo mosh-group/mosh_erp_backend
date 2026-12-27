@@ -3,7 +3,7 @@
 namespace App\Services;
 
 use App\Models\{User, WebPushSubscription};
-use App\Support\R19Notifications;
+use App\Support\{LongPrimaryReminder, R19Notifications};
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Throwable;
@@ -78,6 +78,7 @@ final class WebPushWorker
             if (($notice['type'] ?? '') === R19Notifications::CLIENT_APPROVAL_REMINDER) {
                 $event['pendingClientApprovals'] = (int) $notice['details']['pendingCount'];
             }
+            if (($notice['type'] ?? '') === LongPrimaryReminder::TYPE) $event['longPrimary'] = true;
             $events[hash('sha256', $id)] = $event;
         }
 
@@ -132,6 +133,9 @@ final class WebPushWorker
         };
         $english = $device->language === 'en';
         $body = $english ? 'Open MOSH to view the details.' : 'افتح MOSH لعرض التفاصيل.';
+        if (!empty($event['longPrimary'])) {
+            $title = ['تجاوزت مهمة أساسية ٨ ساعات متواصلة', 'A primary task exceeded 8 continuous hours'];
+        }
         if (isset($event['pendingClientApprovals'])) {
             $count = $event['pendingClientApprovals'];
             $title = ['مهام بانتظار موافقة العميل', 'Tasks awaiting client approval'];

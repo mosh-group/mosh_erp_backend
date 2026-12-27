@@ -13,6 +13,7 @@ class User extends LaravelUser implements Authenticatable
 
     private const ZKTECO_HR_READ_PERMISSIONS = ['zktecoStatus', 'zktecoMappings', 'zktecoUnmapped'];
     private const PERSONAL_TASK_PERMISSIONS = ['personalTaskCreate', 'personalTaskCompleted'];
+    private const EMPLOYEE_ACTIONS = ['view', 'running', 'details', 'status'];
 
     public $incrementing = false;
     protected $keyType = 'string';
@@ -99,12 +100,34 @@ class User extends LaravelUser implements Authenticatable
             }
         }
         if ($this->root() || $module === 'dashboard') return true;
+        $marketing = in_array($module, ['marketing','social'], true) ? $this->marketingEmployeePermissions() : null;
+        if ($marketing !== null && in_array($action, self::EMPLOYEE_ACTIONS, true)) {
+            if ($module === 'marketing') return $marketing[$action];
+            if ($marketing['formerPreset']) return false;
+        }
+        // A stale Social login must not grant the publishing workspace by inheritance.
+        $home = $marketing !== null && $module === 'social' ? 'marketing' : self::departmentApp((string)$this->department);
+        return $this->configuredModuleAction($module, $action, $home);
+    }
+
+    /** Cross-department customer files retain their original account permissions.
+     * Opening the employee's own work must not grant this separate directory. */
+    public function canTrackMarketingCustomers(): bool
+    {
+        if (!$this->active) return false;
+        $home = self::departmentApp((string)$this->department);
+        return $this->root() || ($this->configuredModuleAction('marketing', 'view', $home)
+            && $this->configuredModuleAction('marketing', 'details', $home));
+    }
+
+    private function configuredModuleAction(string $module, string $action, string $home): bool
+    {
         $role=$this->role?->data ?? [];
         $base=(bool)data_get($role,'modules.'.$module.'.'.$action,false);
         if ($module==='social' && $this->legacySocialAccess() && $action==='view') $base=true;
 
         if (($role['scope']??'')==='all') $base=true;
-        if (in_array($role['scope']??'', ['department','department_limited'],true) && ($module===self::departmentApp($this->department) || $this->managesModule($module))) {
+        if (in_array($role['scope']??'', ['department','department_limited'],true) && ($module === $home || $this->managesModule($module))) {
             $base=(bool)data_get($role,'scopeActions.'.$action,false);
         }
         if (!$base && in_array($module, array_map(self::departmentApp(...), \App\Support\DepartmentManagers::actingDepartments($this)), true)) {
@@ -162,12 +185,34 @@ class User extends LaravelUser implements Authenticatable
         $own=$this->data['taskScope']??'inherit';
         return in_array($own,['mine','department','all'],true)?$own:($this->role?->data['taskScope']??'mine');
     }
+    /** Use the ordinary employee role for the HR department, without rewriting
+     * saved settings or granting list, management, package or publishing rights. */
+    public function marketingEmployeePermissions(): ?array
+    {
+        if (!$this->employee_id || $this->root() || ($this->role?->data['scope'] ?? '') !== 'department_limited'
+            || !$this->employee || !SocialDepartments::marketingStaff($this->employee, $this)) return null;
+        $former = SocialSubtaskFlow::formerMarketingPreset($this);
+        $overrides = $former ? [] : ($this->data['moduleOverrides']['marketing'] ?? []);
+        $defaults = $this->role->data['scopeActions'] ?? [];
+        $permissions = ['formerPreset'=>$former];
+        foreach (self::EMPLOYEE_ACTIONS as $action) {
+            $permissions[$action] = (bool) ($overrides[$action] ?? $defaults[$action] ?? false);
+        }
+        return $permissions;
+    }
+
     /** The assigned-work entry is separate from access to Marketing records and customers. */
     public function marketingTasksOnly(): bool
     {
         return !$this->root() && SocialSubtaskFlow::canReceiveSocialTasks($this)
             && !$this->managesWork(SocialSubtaskFlow::MARKETING)
-            && ($this->taskScope() === 'mine' || !$this->allows('marketing', 'view'));
+            && (!$this->allows('marketing', 'view') || ($this->taskScope() === 'mine' && $this->marketingEmployeePermissions() === null));
+    }
+    /** An old preset can still have an explicit list denial. Preserve its
+     * assignment-based reads without granting access to the general list. */
+    public function usesAssignedMarketingAccess(): bool
+    {
+        return ($this->marketingEmployeePermissions()['formerPreset'] ?? false) || $this->marketingTasksOnly();
     }
     /** Delegated billing and service access for existing tasks only. */
     public function isSalesTaskDelegate(): bool
@@ -281,6 +326,7 @@ class User extends LaravelUser implements Authenticatable
             'canUseKeyAccountFlow'=>\App\Support\KeyAccountTaskFlow::employee($this) !== null,
             'canReceiveSocialTasks'=>SocialSubtaskFlow::canReceiveSocialTasks($this),
             'marketingTasksOnly'=>$this->marketingTasksOnly(),
+            'marketingEmployeePermissions'=>$this->marketingEmployeePermissions(),
             'canExecuteMarketingAssignment'=>SocialSubtaskFlow::canExecuteMarketingAssignment($this),
             'canCreateSocialSubtask'=>SocialSubtaskFlow::canCreate($this),
             'personalTaskCreate'=>$this->globalPermission('personalTaskCreate'),

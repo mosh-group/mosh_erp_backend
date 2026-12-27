@@ -15,7 +15,8 @@ final class MarketingTaskTrackingController extends Controller
         $marketing = 'التسويق';
         $managerId = (string)(DepartmentManagers::workEffective()[$marketing] ?? '');
         $isManager = $employeeId !== '' && $employeeId === $managerId && $user->managesWork($marketing);
-        $isEmployee = User::departmentApp((string)$user->department) === 'marketing';
+        $isEmployee = $user->marketingEmployeePermissions() !== null
+            || User::departmentApp((string)$user->department) === 'marketing';
         abort_unless($user->active && $employeeId !== '' && ($isEmployee || $isManager)
             && $user->allowsWork('marketing', 'view'), 403);
 

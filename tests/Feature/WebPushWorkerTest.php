@@ -139,6 +139,35 @@ final class WebPushWorkerTest extends TestCase
         $this->assertSame(0, $worker->tick());
     }
 
+    public function test_only_direct_manager_gets_one_private_primary_time_push(): void
+    {
+        $worker = $this->account('DESIGNER');
+        $manager = $this->account('LEAD');
+        $this->device($worker);
+        $target = $this->device($manager);
+        $worker->employee->update(['data'=>$worker->employee->data + ['directManager'=>'LEAD']]);
+        Task::create(['id'=>'PRIVATE-TASK', 'employee_id'=>'DESIGNER', 'department'=>'التصميم',
+            'status'=>'in_progress', 'version'=>1, 'data'=>['title'=>'Private task', 'department'=>'التصميم',
+                'assigneeId'=>'DESIGNER', 'status'=>'in_progress', 'employeeState'=>'working',
+                'workTiming'=>['activeStartedAt'=>now()->subHours(8)->getTimestampMs(), 'activeSlot'=>'focus']]]);
+        $transport = $this->createMock(WebPushTransport::class);
+        $transport->expects($this->once())->method('send')
+            ->willReturnCallback(function (WebPushSubscription $device, array $payload) use ($target) {
+                $this->assertSame($target->id, $device->id);
+                $this->assertSame('notice', $payload['kind']);
+                $this->assertSame('تجاوزت مهمة أساسية ٨ ساعات متواصلة', $payload['title']);
+                $this->assertSame('افتح MOSH لعرض التفاصيل.', $payload['body']);
+                $this->assertStringNotContainsString('DESIGNER', json_encode($payload));
+                $this->assertStringNotContainsString('PRIVATE', strtoupper(json_encode($payload)));
+                return 'sent';
+            });
+        $push = new WebPushWorker($transport);
+        $this->assertSame(0, $push->tick());
+        $this->travel(1)->second();
+        $this->assertSame(1, $push->tick());
+        $this->assertSame(0, $push->tick());
+    }
+
     public function test_failed_send_is_retried_and_changed_authentication_stops_delivery(): void
     {
         $recipient = $this->account('RETRY');

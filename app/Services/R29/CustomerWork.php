@@ -5,7 +5,11 @@ use App\Support\{RecordAccess,Records,R19Store};
 use Illuminate\Support\Facades\Validator;
 final class CustomerWork
 {
-    public static function canTrack(User $a): bool { return $a->active&&($a->root()||($a->allows('marketing','view')&&$a->allows('marketing','details'))||($a->allows('admin','view')&&$a->allows('admin','reports'))); }
+    public static function canTrack(User $a): bool
+    {
+        return $a->active && ($a->root() || ($a->allows('admin','view') && $a->allows('admin','reports'))
+            || $a->canTrackMarketingCustomers());
+    }
     public static function canReadCustomer(User $a,array $d): bool { return $a->active&&empty($d['deletedAt'])&&($a->root()||($a->allows('admin','view')&&$a->allows('admin','reports'))||RecordAccess::readable($a,'customers',$d,'details')); }
     public static function customer(User $a,string $id): Customer { $c=Customer::findOrFail($id);abort_unless(self::canTrack($a)&&empty($c->data['deletedAt'])&&self::canReadCustomer($a,$c->document()),404);return $c; }
     public static function taskCustomer(Task $t): ?Customer {

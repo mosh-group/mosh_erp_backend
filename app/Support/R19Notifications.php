@@ -744,6 +744,9 @@ final class R19Notifications
     private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null, ?bool $packageManager = null): bool
     {
         if (!$user->active) return false;
+        if (($notice['type'] ?? '') === LongPrimaryReminder::TYPE) {
+            return LongPrimaryReminder::visible($user, $notice);
+        }
         if (($notice['type'] ?? '') === self::WORK_ENDING) {
             foreach (DepartmentManagers::workCoverage()['manual'] as $grant) {
                 if ($grant['id'] === $notice['sourceId']
@@ -845,7 +848,8 @@ final class R19Notifications
             unset($items[$id]);
             if (in_array(self::owner($user), $notice['recipientIds'] ?? [], true)) $waiting[$notice['taskId']] = $notice;
         }
-        foreach (self::sourceRows($user, $waiting) as $id => $notice) {
+        $longPrimary = Setting::readOnlySnapshot(fn () => LongPrimaryReminder::due($user, $items));
+        foreach (self::sourceRows($user, $waiting) + $longPrimary as $id => $notice) {
             // An urgent handoff already includes the action. A later priority change is a new event.
             if (($notice['taskEvent'] ?? '') === 'urgent' && isset($urgentHandoffs[$notice['taskId']])
                 && TaskExecutionClock::epoch($notice['createdAt']) <= $urgentHandoffs[$notice['taskId']]) {
@@ -894,7 +898,7 @@ final class R19Notifications
     {
         $items = array_filter($items, 'is_array');
         $taskIds = array_filter(array_unique(array_column(array_filter($items,
-            fn (array $notice) => ($notice['type'] ?? '') === 'task'), 'taskId')), fn ($id) => (string) $id !== '');
+            fn (array $notice) => in_array($notice['type'] ?? '', ['task', LongPrimaryReminder::TYPE], true)), 'taskId')), fn ($id) => (string) $id !== '');
         $taskSnapshots = collect();
         foreach (array_chunk($taskIds, 400) as $batch) {
             $taskSnapshots = $taskSnapshots->union(Task::whereIn('id', $batch)->get()->keyBy('id'));
@@ -913,6 +917,9 @@ final class R19Notifications
         $items = array_values($stored + self::activeCirculars($user));
         $unnamed = [];
         foreach ($items as $index => &$item) {
+            if ($item['type'] === LongPrimaryReminder::TYPE) {
+                $item = LongPrimaryReminder::project($user, $item, $taskSnapshots->get($item['taskId']));
+            }
             if ($item['type'] === 'task' && ($task = $taskSnapshots->get($item['taskId']))) {
                 $data = $task->data;
                 $item['customerId'] = (string) ($task->customer_id ?: ($data['customerId'] ?? ''));

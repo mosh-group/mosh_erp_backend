@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Models\{Employee, User};
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -22,6 +23,18 @@ final class SocialDepartments
         }
         // Never turn unrelated staff into Key Accounts or publishers.
         return $department;
+    }
+
+    /** HR owns the department. The login and directory index may still carry
+     * an older assignment. This check is also used while resolving delegation,
+     * so it must not depend on the current work manager. */
+    public static function marketingStaff(Employee $employee, User $user): bool
+    {
+        $publishers = config('mosh.personal_publishing_accounts', []);
+        return $user->active && !$user->must_change && (string)$user->employee_id === (string)$employee->id
+            && DepartmentManagers::eligibleEmployee($employee) && empty($employee->data['deletedAt'])
+            && ($employee->data['department'] ?? '') === SocialSubtaskFlow::MARKETING
+            && !isset($publishers[$user->id]) && !in_array($employee->id, $publishers, true);
     }
 
     private static function rosters(): array
