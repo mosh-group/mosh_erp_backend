@@ -58,6 +58,58 @@ final class DirectWorkTest extends TestCase
         return $this->postJson('/api/transactions', ['operations'=>$ops], ['Idempotency-Key'=>$key ?? (string) Str::uuid()]);
     }
 
+    public function test_assignment_and_billing_are_private_and_immutable_until_a_matching_close(): void
+    {
+        $this->write(['mode'=>'active'])->assertCreated();
+        $start = self::START + ['directWorkTitle'=>'الملفات', 'directWorkAssignedBy'=>' وليد ',
+            'directWorkBillable'=>false, 'workOrder'=>['@direct']];
+        $this->write($start, 1)->assertOk();
+        $this->getJson('/api/work-presence/'.self::ID)->assertOk()
+            ->assertJsonPath('data.directWorkAssignedBy', 'وليد')->assertJsonPath('data.directWorkBillable', false);
+        $this->signIn('owner');
+        $this->getJson('/api/work-presence/'.self::ID)->assertOk()->assertJsonPath('data.directWork', true)
+            ->assertJsonMissingPath('data.directWorkTitle')->assertJsonMissingPath('data.directWorkAssignedBy')
+            ->assertJsonMissingPath('data.directWorkBillable');
+        $this->signIn('worker');
+        $this->travel(1)->minute();
+        foreach ([['directWorkAssignedBy'=>'آخر'], ['directWorkBillable'=>true], ['directWorkBillable'=>null]] as $patch) {
+            $this->write($patch, 2)->assertUnprocessable();
+        }
+        foreach ([['assignedBy'=>'آخر'], ['billable'=>true], ['billable'=>0], ['assignedBy'=>null],
+            ['description'=>' '], ['customerName'=>'Client']] as $patch) {
+            $this->write(['directWork'=>false, 'directWorkDetails'=>$patch + self::END['directWorkDetails']], 2)
+                ->assertUnprocessable();
+        }
+        // Older clients may still echo the original answers.
+        $this->write(self::END, 2)->assertOk()->assertJsonMissingPath('data.directWorkAssignedBy')
+            ->assertJsonMissingPath('data.directWorkBillable')->assertJsonMissingPath('data.directWorkTitle');
+        $this->assertSame(0, AuditEvent::where('resource', 'direct-work-reviews')->count());
+        $this->getJson('/api/workday')->assertOk()->assertJsonPath('data.workday.activities.0.billable', false)
+            ->assertJsonPath('data.workday.activities.0.assignedBy', 'وليد');
+    }
+
+    public function test_start_answers_require_a_pair_and_title_and_cannot_be_added_to_legacy_work(): void
+    {
+        $this->write(['mode'=>'active'])->assertCreated();
+        $answers = ['directWorkAssignedBy'=>'وليد', 'directWorkBillable'=>true];
+        $this->write($answers, 1)->assertUnprocessable();
+        $this->write(self::START + $answers, 1)->assertUnprocessable();
+        $legacy = self::START + ['directWorkTitle'=>'الملفات', 'workOrder'=>['@direct']];
+        $this->write($legacy + ['directWorkAssignedBy'=>'وليد'], 1)->assertUnprocessable();
+        $this->write($legacy + ['directWorkBillable'=>false], 1)->assertUnprocessable();
+        foreach ([null, [], ' ', "\u{200B}", str_repeat('x', 161)] as $invalid) {
+            $this->write($legacy + ['directWorkAssignedBy'=>$invalid] + $answers, 1)->assertUnprocessable();
+        }
+        foreach ([null, 0, 1, '0', 'false'] as $invalid) {
+            $this->write($legacy + ['directWorkBillable'=>$invalid] + $answers, 1)->assertUnprocessable();
+        }
+        $this->write($legacy, 1)->assertOk();
+        $this->travel(1)->minute();
+        $this->write($answers, 2)->assertUnprocessable();
+        $this->write(['directWork'=>false, 'directWorkDetails'=>['description'=>'تم']], 2)->assertUnprocessable();
+        $this->write(self::END, 2)->assertOk();
+    }
+
     public function test_private_description_and_assigner_survive_reload_and_retries_without_creating_a_task_or_invoice(): void
     {
         $start = now()->getTimestampMs();

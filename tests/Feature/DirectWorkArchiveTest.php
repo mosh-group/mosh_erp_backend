@@ -116,6 +116,22 @@ final class DirectWorkArchiveTest extends TestCase
         }
     }
 
+    public function test_ending_the_day_on_break_archives_the_original_assignment_and_billing_choice(): void
+    {
+        $this->change(['mode'=>'active']);
+        $this->change(['workOrder'=>['@direct'], 'directWork'=>true, 'directWorkTitle'=>'Follow-up',
+            'directWorkAssignedBy'=>'Lead', 'directWorkBillable'=>false]);
+        $this->travel(2)->minutes();
+        $this->change(['breakCommand'=>'pause', 'breakSlots'=>['@direct']]);
+        $this->travel(3)->minutes();
+        $this->getJson(self::PATH)->assertOk()->assertJsonPath('data.total', 0);
+        $this->change(['mode'=>'off', 'directWork'=>false, 'directWorkDetails'=>['description'=>'Replied']]);
+        $this->getJson(self::PATH.'?q=Lead')->assertOk()->assertJsonPath('data.total', 1)
+            ->assertJsonPath('data.items.0.title', 'Follow-up')->assertJsonPath('data.items.0.durationMs', 120000)
+            ->assertJsonPath('data.items.0.assignedBy', 'Lead')->assertJsonPath('data.items.0.billable', false)
+            ->assertJsonPath('data.items.0.description', 'Replied');
+    }
+
     public function test_multiple_breaks_produce_one_entry_even_when_day_ends_on_break_and_employee_transfers(): void
     {
         $this->travelTo(now()->setTime(23, 50));

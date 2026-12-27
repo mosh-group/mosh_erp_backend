@@ -4,12 +4,14 @@ namespace App\Support;
 
 use App\Models\{Employee, Setting, User, WorkPresence};
 use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Str;
+use Illuminate\Support\{Arr, Str};
 
 /** Direct assignments use the employee's existing workday timer and audit trail. */
 final class DirectWork
 {
     private const SETTINGS = '_direct_work_settings';
+    private const START_FIELDS = ['directWorkTitle', 'directWorkAssignedBy', 'directWorkBillable'];
+    private const SHORT_TEXT = ['required','string','max:160','regex:/[^\s\p{C}]/u'];
     public const POLICIES = ['default', 'allow', 'deny'];
 
     public static function department(User $actor): string
@@ -121,6 +123,24 @@ final class DirectWork
             && in_array(WorkSlots::DIRECT, $presence['breakSlots'], true);
     }
 
+    private static function validateStartFields(array &$presence): void
+    {
+        $rules = ['directWorkTitle' => self::SHORT_TEXT];
+        // Legacy clients send neither field and supply both in the closing note.
+        if (array_key_exists('directWorkAssignedBy', $presence) || array_key_exists('directWorkBillable', $presence)) {
+            $rules['directWorkAssignedBy'] = self::SHORT_TEXT;
+            $rules['directWorkBillable'] = 'required|boolean:strict';
+        }
+        foreach (['directWorkTitle', 'directWorkAssignedBy'] as $key) {
+            if (is_string($presence[$key] ?? null)) $presence[$key] = Str::trim($presence[$key]);
+        }
+        Validator::make($presence, $rules, [
+            'directWorkTitle.*'=>'اكتب وصفاً للمهمة الجانبية بما لا يتجاوز 160 حرفاً.',
+            'directWorkAssignedBy.*'=>'اكتب اسم من كلّفك بالعمل بما لا يتجاوز 160 حرفاً.',
+            'directWorkBillable.*'=>'حدّد هل يحتاج هذا العمل إلى فوترة.',
+        ])->validate();
+    }
+
     public static function apply(User $actor, ?array $old, array &$presence, int $now): void
     {
         $worker = (string) $presence['employeeId'];
@@ -129,11 +149,12 @@ final class DirectWork
         $running = !empty($presence['directWork']);
         $details = array_key_exists('directWorkDetails', $presence);
         $startAt = $old['directWorkAt'] ?? 0;
+        $startFields = Arr::only($presence, self::START_FIELDS);
         if ($started || $held) {
-            BusinessRules::need(($presence['directWorkTitle'] ?? null) === ($old['directWorkTitle'] ?? null),
-                'لا يمكن تعديل وصف المهمة الجانبية الجارية.');
-        } elseif (array_key_exists('directWorkTitle', $presence)) {
-            BusinessRules::need($running, 'اكتب وصف المهمة الجانبية عند بدئها فقط.');
+            BusinessRules::need($startFields === Arr::only($old, self::START_FIELDS),
+                'لا يمكن تغيير بيانات المهمة الجانبية بعد بدئها.');
+        } elseif ($startFields) {
+            BusinessRules::need($running, 'أدخل بيانات المهمة الجانبية عند بدئها فقط.');
         }
         BusinessRules::need(!array_key_exists('directWorkAt', $presence) || $presence['directWorkAt'] === $startAt,
             'يُسجّل وقت المهمة الجانبية تلقائياً.');
@@ -178,12 +199,7 @@ final class DirectWork
                 BusinessRules::need(!WorkPresence::where('employee_id', $worker)->where('id', '!=', $presence['id'])
                     ->whereIn('data->mode', ['active','break'])->exists(), 'لديك سجل عمل آخر نشط. حدّث الصفحة.');
                 $parallel = array_key_exists('workOrder', $presence);
-                if (!$held && ($parallel || array_key_exists('directWorkTitle', $presence))) {
-                    Validator::make($presence, [
-                        'directWorkTitle' => ['required','string','max:160','regex:/[^\s\p{C}]/u'],
-                    ], ['directWorkTitle.*'=>'اكتب وصفاً للمهمة الجانبية بما لا يتجاوز 160 حرفاً.'])->validate();
-                    $presence['directWorkTitle'] = Str::trim($presence['directWorkTitle']);
-                }
+                if (!$held && ($parallel || $startFields)) self::validateStartFields($presence);
                 WorkSlots::checkStart($worker, null, $parallel);
             }
             $presence['directWorkAt'] = $started ? $startAt : $now;
@@ -195,11 +211,20 @@ final class DirectWork
             foreach (['description', 'assignedBy'] as $key) {
                 if (is_string($note[$key] ?? null)) $note[$key] = Str::trim($note[$key]);
             }
+            if (isset($old['directWorkAssignedBy'], $old['directWorkBillable'])) {
+                // A client may echo the saved answers, but cannot change them at close.
+                $saved = ['assignedBy'=>$old['directWorkAssignedBy'], 'billable'=>$old['directWorkBillable']];
+                foreach ($saved as $key => $value) {
+                    BusinessRules::need(!array_key_exists($key, $note) || $note[$key] === $value,
+                        'لا يمكن تغيير بيانات التكليف والفوترة عند إنهاء المهمة الجانبية.');
+                    $note[$key] = $value;
+                }
+            }
         }
         Validator::make(['details' => $note], [
             'details' => 'required|array:description,assignedBy,billable',
             'details.description' => ['required','string','max:1000','regex:/[^\s\p{C}]/u'],
-            'details.assignedBy' => ['required','string','max:160','regex:/[^\s\p{C}]/u'],
+            'details.assignedBy' => self::SHORT_TEXT,
             'details.billable' => 'required|boolean:strict',
         ], [
             'details.required' => 'سجّل تفاصيل المهمة الجانبية قبل إنهائها.',
@@ -210,6 +235,7 @@ final class DirectWork
         ])->validate();
         $presence['directWorkDetails'] = $note;
         $presence['directWorkAt'] = 0;
-        unset($presence['directWorkTitle'], $presence['directWorkFirstAt'], $presence['directWorkElapsedMs']);
+        Arr::forget($presence, self::START_FIELDS);
+        unset($presence['directWorkFirstAt'], $presence['directWorkElapsedMs']);
     }
 }

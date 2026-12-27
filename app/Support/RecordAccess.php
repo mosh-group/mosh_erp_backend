@@ -225,7 +225,10 @@ class RecordAccess
         return $u->allows($module,$action);
     }
     public static function document(User $u,string $resource,array $d): array {
-        if ($resource === 'work-presence' && !self::own($u, $d)) unset($d['directWorkTitle'], $d['breakSlots'], $d['directWorkFirstAt'], $d['directWorkElapsedMs']);
+        if ($resource === 'work-presence' && !self::own($u, $d)) {
+            unset($d['directWorkTitle'], $d['directWorkAssignedBy'], $d['directWorkBillable'],
+                $d['breakSlots'], $d['directWorkFirstAt'], $d['directWorkElapsedMs']);
+        }
         if ($resource==='tasks') return self::taskDocuments($u,[$d])[0];
         if ($resource === 'hr-requests' && ($d['status'] ?? '') === 'pending'
             && \App\Services\R34\Hierarchy::executiveLeave($d)) {
