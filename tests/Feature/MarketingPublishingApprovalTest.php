@@ -648,6 +648,31 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->assertSame(4, $task->fresh()->version);
     }
 
+    public function test_only_the_primary_admin_can_correct_text_without_changing_the_publication(): void
+    {
+        $row = $this->distributedPublishingTask();
+        $url = '/api/tasks/'.rawurlencode(self::ID);
+        $flow = $row->data['followUp'];
+        $root = User::findOrFail('u-root');
+        $root->update(['username' => 'secondary_root']);
+        $this->signIn('root');
+        $this->patchJson($url, ['_version' => 3, 'description' => 'Not approved'])->assertConflict();
+        $root->update(['username' => 'mosh_admin']);
+        $this->signIn('root');
+        $this->patchJson($url, ['_version' => 3, 'description' => 'وصف منقّح'])->assertOk();
+        $this->assertSame($flow, $row->fresh()->data['followUp']);
+        $this->signIn('operator');
+        $this->followUp(['version' => 4, 'command' => 'publish', 'spentAmount' => '7', 'currency' => 'EUR'])->assertOk();
+        $receipt = $row->fresh()->data['followUp'];
+        $this->signIn('root');
+        $this->patchJson($url, ['_version' => 5, 'title' => 'تصحيح العنوان'])->assertOk()
+            ->assertJsonPath('data.title', 'تصحيح العنوان');
+        $this->assertSame($receipt, $row->fresh()->data['followUp']);
+        $this->assertSame('author', $row->fresh()->employee_id);
+        $this->signIn('author');
+        $this->followUp(['version' => 6, 'command' => 'confirm_published'])->assertOk();
+    }
+
     public function test_generic_updates_cannot_bypass_either_publication_step(): void
     {
         $task = $this->distributedPublishingTask();
@@ -658,7 +683,7 @@ final class MarketingPublishingApprovalTest extends TestCase
         $this->signIn('root');
         foreach ([['status' => 'completed'], ['parentTaskId' => 'another'], ['employeeState' => 'finished'],
             ['department' => 'التصميم', 'assigneeId' => '', 'assignee' => '', 'employeeState' => 'new'],
-            ['description' => 'Not approved']] as $patch) {
+            ['taskNo' => 'TASK/OTHER']] as $patch) {
             $this->patchJson($url, ['_version' => 5] + $patch)->assertConflict();
         }
         $this->signIn('operator');

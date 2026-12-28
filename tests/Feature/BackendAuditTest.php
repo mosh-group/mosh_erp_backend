@@ -428,8 +428,11 @@ class BackendAuditTest extends TestCase
         // Preserve the parent link of an older record that has only the document field.
         Task::whereKey('LEAF')->update(['parent_id'=>null]);
 
-        $this->change('tasks','700',['customer'=>'Other','customerId'=>'OTHER'])->assertUnprocessable()
+        $this->postJson('/api/tasks',['id'=>'BAD-LEAF','title'=>'Work','department'=>'التصميم',
+            'customer'=>'Other','customerId'=>'OTHER','status'=>'in_progress','employeeState'=>'new',
+            'parentTaskId'=>'BRANCH','sharedRootTaskId'=>'700','sharedDistributionChild'=>true])->assertUnprocessable()
             ->assertJsonPath('message','عميل المهمة المشتركة مختلف.');
+        $this->change('tasks','700',['customer'=>'Other','customerId'=>'OTHER'])->assertForbidden();
         $this->change('tasks','BRANCH',['sharedRootTaskId'=>null])->assertUnprocessable()
             ->assertJsonPath('message','الأب لا يتبع أصل المهمة المشتركة.');
         $this->change('tasks','700',['sharedDistributionRoot'=>false])->assertUnprocessable()
@@ -440,7 +443,15 @@ class BackendAuditTest extends TestCase
             $updates[] = ['resource'=>'tasks','action'=>'update','id'=>$id,'version'=>Task::findOrFail($id)->version,
                 'data'=>['customer'=>'Other','customerId'=>'OTHER']];
         }
-        $this->batch($updates)->assertOk();
+        $this->batch($updates)->assertForbidden();
+        $this->assertSame('Client', Task::findOrFail('LEAF')->data['customer']);
+        // The scoped admin command must also cover descendants with a legacy parent link.
+        $this->root->update(['username'=>'mosh_admin']);
+        $this->as($this->root);
+        $preview=$this->getJson('/api/task-customer-correction?taskId=700')->assertOk()
+            ->assertJsonPath('data.branches', 2)->json('data.previewKey');
+        $this->postJson('/api/task-customer-correction', ['taskId'=>'700','customerId'=>'OTHER',
+            'previewKey'=>$preview,'requestId'=>'correct-shared-root'])->assertOk();
         $this->assertSame('Other',Task::findOrFail('LEAF')->data['customer']);
     }
     public function test_b22_linked_hr_sources_cannot_be_deleted_or_self_approved(): void {

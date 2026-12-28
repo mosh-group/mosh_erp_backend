@@ -42,7 +42,23 @@ final class PublishingFundingHistory
             }
         }
         usort($rows, static fn ($a, $b) => $a['epoch'] <=> $b['epoch'] ?: strcmp($a['sourceId'], $b['sourceId']));
-        foreach ($rows as &$entry) unset($entry['epoch']);
+        // Pre-card receipts can be imported long after an admin corrected the customer.
+        // Keep the original audit event, while the new debit uses the corrected identity.
+        $corrected = [];
+        foreach (array_chunk(array_unique(array_column($rows, 'taskId')), 400) as $ids) {
+            $corrected += DB::table('tasks')->whereIn('id', $ids)->whereNotNull('customer_id')
+                ->whereExists(fn ($events) => $events->selectRaw('1')->from('audit_events')
+                    ->whereColumn('audit_events.record_id', 'tasks.id')->where('resource', 'tasks')
+                    ->where('action', 'correct-customer'))
+                ->get(['id', 'customer_id', 'data->customer as customer'])->keyBy('id')->all();
+        }
+        foreach ($rows as &$entry) {
+            unset($entry['epoch']);
+            if ($owner = $corrected[$entry['taskId']] ?? null) {
+                $entry['customerId'] = (string) $owner->customer_id;
+                $entry['customer'] = $owner->customer;
+            }
+        }
         return $rows;
     }
 

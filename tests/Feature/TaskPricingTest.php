@@ -99,7 +99,45 @@ final class TaskPricingTest extends TestCase
         $this->assertSame(0,Invoice::count());
     }
 
-    public function test_estimate_is_private_and_only_the_current_executive_can_release_one_final_price_for_billing(): void
+    public function test_only_the_primary_admin_gets_the_additional_department_and_pricing_authority(): void
+    {
+        $root = User::findOrFail('u-root');
+        $this->assertFalse($root->primaryAdmin());
+        $this->assertFalse(TaskPricing::canApprove($root));
+        $root->update(['username' => 'mosh_admin']);
+        $this->asUser('root');
+        $this->assertTrue($root->primaryAdmin());
+        foreach ($root->effectivePermissions()['effectivePermissions']['modules'] as $module => $rights) {
+            $this->assertTrue($rights['edit'], $module);
+            $this->assertTrue($rights['delete'], $module);
+        }
+        $profile = $this->getJson('/api/auth/me')->assertOk()->json('data');
+        foreach (['canApproveTaskPricing', 'canCorrectTaskCustomer', 'canCorrectAttendance', 'canManageHandbook',
+            'manageLeavePolicy', 'manageExternalContacts', 'canAccessPublishingCalendar', 'canAccessCompanyFollowup',
+            'canManageCustomerPrivacy', 'canManagePublishingCards'] as $key) {
+            $this->assertTrue($profile[$key], $key);
+        }
+        $this->finish('100');
+        $this->asUser('root')->getJson(self::QUEUE)->assertOk()->assertJsonPath('data.items.0.amount', '100.00');
+        $this->decide(['amount' => '110', 'reason' => 'تغيير السعر قبل الفوترة'])->assertOk();
+        $decision = TaskPricing::decision(self::ID);
+        $this->assertSame($root->id, $decision['approvedBy']);
+        $this->patchTask(['title' => 'العنوان الصحيح', 'description' => 'تصحيح الوصف'])->assertOk()
+            ->assertJsonPath('data.title', 'العنوان الصحيح')->assertJsonPath('data.pricingStatus', 'approved');
+        $this->assertSame($decision, TaskPricing::decision(self::ID));
+        $this->patchTask(['customer' => 'other'])->assertForbidden()
+            ->assertJsonPath('message', 'استخدم تغيير العميل من قسم المهمات لتصحيح الارتباط.');
+        $root->update(['username' => 'other-root']);
+        $this->asUser('root')->patchTask(['title' => 'غير مخوّل'])->assertConflict();
+        foreach (['active' => false, 'must_change' => true, 'is_root' => false, 'role_id' => 'role_admin'] as $key => $value) {
+            $actor = clone $root;
+            $actor->username = 'mosh_admin';
+            $actor->$key = $value;
+            $this->assertFalse($actor->primaryAdmin());
+        }
+    }
+
+    public function test_estimate_is_private_and_only_the_current_executive_or_primary_admin_can_release_a_final_price(): void
     {
         $this->finish('100');
         $this->assertArrayNotHasKey('pricing', Task::findOrFail(self::ID)->data);

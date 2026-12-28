@@ -14,12 +14,14 @@ final class R19HrAccess
 
     public static function canCorrectAttendance(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         return $actor->active && !$actor->must_change
             && User::departmentApp((string) $actor->department) === 'hr' && $actor->allows('hr', 'edit');
     }
 
     public static function canManageHandbook(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         return AccountAccess::allowedActiveEmployee($actor, config('mosh.handbook_editor_accounts', [])) !== null;
     }
 

@@ -22,7 +22,7 @@ final class TaskQueueTransfer
     {
         if (!$actor->active || $actor->must_change) return false;
         return match ($command) {
-            self::FROM_STORE => $actor->root() && $actor->username === 'mosh_admin',
+            self::FROM_STORE => $actor->primaryAdmin(),
             self::APPROVE_PUBLISHING => ($actor->root() || SocialSubtaskFlow::canCreate($actor))
                 && $actor->allowsWork('marketing', 'view') && $actor->allowsWork('marketing', 'details')
                 && $actor->allowsWork('marketing', 'approve'),

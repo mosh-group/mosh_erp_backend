@@ -50,6 +50,10 @@ class User extends LaravelUser implements Authenticatable
             'المستودعات العامة'=>'warehouses','المهمات'=>'tasks','MOSH MEDIA'=>'platform'][$department] ?? $department;
     }
     public function root(): bool { return $this->is_root && $this->role_id === 'app_programmer'; }
+    public function primaryAdmin(): bool
+    {
+        return $this->active && !$this->must_change && $this->root() && $this->username === 'mosh_admin';
+    }
     /** The default follows actual department membership and the current Marketing appointment. */
     public function generalTaskDefault(): bool
     {

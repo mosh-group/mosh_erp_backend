@@ -3,7 +3,7 @@
 namespace App\Services\R34;
 
 use App\Models\{Task, User};
-use App\Support\{Audit, R19HrAccess, R19Store, RecordAccess, Records};
+use App\Support\{Audit, R19HrAccess, R19Store, RecordAccess, Records, TaskQueueTransfer};
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\{Crypt, Validator};
 use Illuminate\Support\Str;
@@ -37,9 +37,32 @@ final class Cancellation
 
     public static function canCancelDirectly(User $actor, array $task): bool
     {
-        return self::cancellable($task)
-            && RecordAccess::readable($actor, 'tasks', $task, 'details')
-            && self::isGeneralManager($actor);
+        if (!RecordAccess::readable($actor, 'tasks', $task, 'details')) return false;
+        if (TaskQueueTransfer::canManageStore($actor)) {
+            return empty($task['deletedAt']) && empty($task['archivedAt'])
+                && in_array($task['status'] ?? '', ['new', 'in_progress', 'shared_container', 'completed', 'awaiting_invoice'], true);
+        }
+        return self::cancellable($task) && self::isGeneralManager($actor);
+    }
+
+    public static function canArchive(User $actor): bool
+    {
+        return TaskQueueTransfer::canManageStore($actor) || self::isGeneralManager($actor);
+    }
+
+    /** Only the archive commands may suspend or reinstate an existing decision without repricing. */
+    public static function permitsPricedTransition(User $actor, array $before, array $after): bool
+    {
+        if (!TaskQueueTransfer::canManageStore($actor)
+            || ($after['pricingStatus'] ?? null) !== ($before['pricingStatus'] ?? null)) return false;
+        $id = (string) $before['id'];
+        if (CommandContext::permits('cancel-task', $id)) {
+            return ($after['status'] ?? '') === 'cancelled'
+                && in_array($after['cancellation']['method'] ?? '', ['primary-admin', 'customer-package'], true);
+        }
+        return CommandContext::permits('restore-task', $id) && self::cancelled($before)
+            && ($before['cancellation']['method'] ?? '') === 'primary-admin'
+            && ($after['status'] ?? '') === $before['cancellation']['priorStatus'];
     }
 
     private static function approver(string $employeeId): ?User
@@ -395,7 +418,7 @@ final class Cancellation
     /** Called under the package command's business lock, descendants before parents. */
     public static function archivePackageTasks(User $actor, string $packageId, array $tasks, string $reason, string $tx): void
     {
-        abort_unless(self::isGeneralManager($actor), 403);
+        abort_unless(self::canArchive($actor), 403);
         $ids = [];
         foreach ($tasks as $row) {
             $task = Task::findOrFail($row->id);
@@ -437,7 +460,7 @@ final class Cancellation
             'executedBy' => $actor->name, 'executedById' => (string) $actor->id,
             'at' => $at, 'method' => $method, 'priorStatus' => $previous['status'] ?? $task->status,
             'priorEmployeeState' => $state,
-        ] + Arr::only($request, ['executiveName', 'executiveUserId', 'packageId', 'cascadeRootId']);
+        ] + Arr::only($request, ['executiveName', 'executiveUserId', 'packageId', 'cascadeRootId', 'pricingConfirmed']);
         $pause = in_array($state, ['working', 'submitted'], true);
         self::writeTask($actor, $task, 'cancel-task', [
             'status' => 'cancelled', 'employeeState' => $pause ? 'paused' : $state,
@@ -458,13 +481,13 @@ final class Cancellation
     private static function commandInput(array $input): array
     {
         return Validator::make($input, ['taskId' => 'required|string|max:190', 'reason' => 'required|string|min:3|max:3000',
-            'cascadeToken' => 'sometimes|string|size:64',
+            'cascadeToken' => 'sometimes|string|size:64', 'confirmPricing' => 'sometimes|boolean:strict',
             '_version' => 'required|integer|min:1', 'requestId' => 'required|string'])->validate();
     }
 
-    private static function generalManagerTask(User $actor, string $taskId): Task
+    private static function archiveCommandTask(User $actor, string $taskId): Task
     {
-        abort_unless(self::isGeneralManager($actor), 403);
+        abort_unless(self::canArchive($actor), 403);
         $task = Task::findOrFail($taskId);
         $data = $task->document();
         abort_if(!empty($data['deletedAt']), 404);
@@ -477,15 +500,17 @@ final class Cancellation
         $input = self::commandInput($input);
         $taskId = $input['taskId'];
         $result = R19Store::commit($actor, 'r34:cancel:direct:'.$taskId, $input, function ($tx) use ($actor, $input, $taskId) {
-            $task = self::generalManagerTask($actor, $taskId);
+            $task = self::archiveCommandTask($actor, $taskId);
             abort_unless((int) $input['_version'] === $task->version, 409, 'تغيرت المهمة. حدّثها قبل الإلغاء.');
-            abort_unless(self::cancellable($task->document()), 409, 'لا يمكن إلغاء المهمة في حالتها الحالية.');
+            abort_unless(self::canCancelDirectly($actor, $task->document()), 409, 'لا يمكن إلغاء المهمة في حالتها الحالية.');
             $scope = CancellationScope::inspect($actor, $task, true);
             $scope->requireConfirmation($input);
-            return self::archiveGroup($actor, $task, $scope, 'general-manager', ['reason' => trim($input['reason']),
+            $method = TaskQueueTransfer::canManageStore($actor) ? 'primary-admin' : 'general-manager';
+            return self::archiveGroup($actor, $task, $scope, $method, ['reason' => trim($input['reason']),
+                ...($scope->pricingWarning ? ['pricingConfirmed' => true] : []),
                 'requestedBy' => $actor->name, 'requestedById' => (string) $actor->id], $tx);
         });
-        return ['task' => RecordAccess::document($actor, 'tasks', self::generalManagerTask($actor, $taskId)->document()),
+        return ['task' => RecordAccess::document($actor, 'tasks', self::archiveCommandTask($actor, $taskId)->document()),
             'cancelledIds' => $result['cancelledIds'] ?? [$taskId]];
     }
 
@@ -494,7 +519,7 @@ final class Cancellation
         $input = self::commandInput($input);
         $taskId = $input['taskId'];
         R19Store::commit($actor, 'r34:cancel:restore:'.$taskId, $input, function ($tx) use ($actor, $input, $taskId) {
-            $task = self::generalManagerTask($actor, $taskId);
+            $task = self::archiveCommandTask($actor, $taskId);
             $data = $task->document();
             abort_unless((int) $input['_version'] === $task->version, 409, 'تغيرت المهمة. حدّثها قبل الاستعادة.');
             abort_unless(self::cancelled($data), 409, 'هذه المهمة ليست ملغاة.');
@@ -508,17 +533,24 @@ final class Cancellation
 
             $priorStatus = $data['cancellation']['priorStatus'] ?? null;
             $priorState = $data['cancellation']['priorEmployeeState'] ?? $data['employeeState'] ?? 'new';
+            $administrative = ($data['cancellation']['method'] ?? '') === 'primary-admin';
+            if ($administrative) {
+                abort_unless(TaskQueueTransfer::canManageStore($actor), 403);
+                $review = CancellationFinance::forTask($task, []);
+                abort_if($review->blockedReason, 409, $review->blockedReason ?? '');
+            }
             // A group can include already delivered, unbilled subtasks. Do not reopen them as new work.
             $groupChild = !empty($data['cancellation']['cascadeRootId'])
                 && $data['cancellation']['cascadeRootId'] !== $taskId;
             if (!in_array($priorStatus, ['new', 'in_progress', 'shared_container'], true)
+                && !($administrative && in_array($priorStatus, ['completed', 'awaiting_invoice'], true))
                 && !($groupChild && $priorStatus === 'completed')) {
                 $priorStatus = !empty($data['sharedDistributionRoot']) || !empty($data['sharedTeamContainer'])
                     ? 'shared_container' : 'in_progress';
             }
             $restoredState = match ($priorState) {
                 'new', 'received', 'paused' => $priorState,
-                'finished' => $groupChild ? 'finished' : 'paused',
+                'finished' => $groupChild || $administrative ? 'finished' : 'paused',
                 default => 'paused',
             };
             $reason = trim($input['reason']);
@@ -531,7 +563,7 @@ final class Cancellation
                 ['reason' => $reason, 'status' => $priorStatus], $tx);
             return ['taskId' => $taskId];
         });
-        return ['task' => RecordAccess::document($actor, 'tasks', self::generalManagerTask($actor, $taskId)->document())];
+        return ['task' => RecordAccess::document($actor, 'tasks', self::archiveCommandTask($actor, $taskId)->document())];
     }
 
     public static function archive(User $actor): array
@@ -542,7 +574,8 @@ final class Cancellation
         foreach (Task::whereIn('status', ['cancelled', 'canceled'])->orderBy('updated_at', 'desc')->get() as $task) {
             $data = $task->document();
             if (!empty($data['deletedAt']) || !RecordAccess::readable($actor, 'tasks', $data, 'details')) continue;
-            if (isset($data['cancellation']['packageId'])) $data['canRestore'] = false;
+            if (isset($data['cancellation']['packageId']) || (($data['cancellation']['method'] ?? '') === 'primary-admin'
+                && !TaskQueueTransfer::canManageStore($actor))) $data['canRestore'] = false;
             $items[] = $data;
             $visibleParents[(string) $task->id] = (string) $task->parent_id;
         }
@@ -555,6 +588,6 @@ final class Cancellation
                 $items[$index]['parentTaskId'] = $parentId;
             }
         }
-        return ['items' => $items, 'readOnly' => true, 'canRestore' => self::isGeneralManager($actor)];
+        return ['items' => $items, 'readOnly' => true, 'canRestore' => self::canArchive($actor)];
     }
 }

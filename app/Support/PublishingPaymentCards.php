@@ -9,7 +9,7 @@ use Illuminate\Support\Str;
 /** Private publishing ledger. It stores only the bank and four display digits. */
 final class PublishingPaymentCards
 {
-    use PublishingCardImport, PublishingCardAllocations, PublishingCardCorrections;
+    use PublishingCardImport, PublishingCardAllocations, PublishingCardCorrections, PublishingFundingTransfer;
 
     private const CARDS = '_mosh_private_publishing_payment_card_';
     private const ENTRIES = '_mosh_private_publishing_payment_entry_';
@@ -77,7 +77,22 @@ final class PublishingPaymentCards
         return ['cards' => array_map(self::summary(...), array_reverse(R19Store::prefixed(self::CARDS)))];
     }
 
-    /** Includes historical imports and corrections. Neither may be moved to another customer. */
+    /** Legacy publication receipts may predate the card ledger. */
+    public static function hasRecordedSpend(array $task): bool
+    {
+        $receipts = [$task['socialFlow'] ?? [], $task['followUp'] ?? [], $task['pendingPublication'] ?? []];
+        foreach ($task['history'] ?? [] as $event) {
+            if (isset($event['previousPublication'])) $receipts[] = $event['previousPublication'];
+        }
+        while ($receipts) {
+            $receipt = array_pop($receipts);
+            if ((float) ($receipt['spentAmount'] ?? 0) > 0) return true;
+            foreach ($receipt['previousPublications'] ?? [] as $older) $receipts[] = $older;
+        }
+        return false;
+    }
+
+    /** Includes historical imports and corrections, including fully reversed entries. */
     public static function hasTaskFunding(array $ids): bool
     {
         foreach (array_chunk($ids, 400) as $chunk) {
@@ -128,9 +143,24 @@ final class PublishingPaymentCards
     /** Keep display fallbacks separate from the original customer fields used to preview corrections. */
     private static function projectFundingCustomers(array &$entries): void
     {
-        $pending = [];
+        $pending = $originals = [];
+        // Historical debits may not have captured an ID. Prefer their paired reversal
+        // over today's task owner so the old debit and credit cancel in one report.
+        foreach ($entries as $entry) {
+            if (($entry['originalKind'] ?? '') === 'funding' && !empty($entry['reversesId'])
+                && filled($entry['customerId']) && filled($entry['customer'])) {
+                $originals[$entry['reversesId']] = $entry;
+            }
+        }
         foreach ($entries as $index => $entry) {
             if (($entry['originalKind'] ?? $entry['kind']) !== 'funding' || blank($entry['taskId'] ?? null)) continue;
+            $undo = $originals[$entry['id']] ?? null;
+            if ($undo && $entry['taskId'] === ($undo['taskId'] ?? null)
+                && (blank($entry['customerId']) || $entry['customerId'] === $undo['customerId'])) {
+                if (blank($entry['customer'])) $entries[$index]['reportCustomer'] = $undo['customer'];
+                if (blank($entry['customerId'])) $entries[$index]['reportCustomerId'] = $undo['customerId'];
+                continue;
+            }
             if (blank($entry['customerId']) || blank($entry['customer'])) $pending[$index] = $entry['taskId'];
         }
         if (!$pending) return;

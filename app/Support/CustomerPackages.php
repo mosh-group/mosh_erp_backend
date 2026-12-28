@@ -4,7 +4,7 @@ namespace App\Support;
 
 use App\Models\{Customer, Invoice, Setting, Task, User};
 use App\Services\R29\CustomerWork;
-use App\Services\R34\{Cancellation, CommandContext};
+use App\Services\R34\{Cancellation, CancellationFinance, CommandContext};
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\{DB, Validator};
 use Illuminate\Support\Str;
@@ -142,8 +142,8 @@ final class CustomerPackages
                 && self::canFinish($actor)) {
                 $detail['finishVersion'] = $package['_version'];
             }
-            if (!$archived && Cancellation::isGeneralManager($actor)) {
-                $detail['archivePreview'] = self::preview($package, self::taskTree($id));
+            if (!$archived && Cancellation::canArchive($actor)) {
+                $detail['archivePreview'] = self::preview($actor, $package, self::taskTree($id, TaskQueueTransfer::canManageStore($actor)));
             }
             return $detail;
         });
@@ -178,19 +178,42 @@ final class CustomerPackages
         return self::show($actor, $id);
     }
 
-    /** Only roots carry the package ID. Follow parent_id through shared teams and ordinary subtasks. */
-    private static function taskTree(string $id): array
+    /** Read only the terms relevant to cancellation of a single deliverable. */
+    public static function cancellationAgreement(string $id): ?array
+    {
+        $package = R19Store::get(self::PREFIX.$id);
+        if (!$package || ($package['id'] ?? null) !== $id || isset($package['archive'])) return null;
+        return array_intersect_key($package, array_flip(['id', '_version', 'spentAmount', 'currency']))
+            + (isset($package['pricing']) ? ['pricing' => true] : []);
+    }
+
+    /** Only roots carry the package ID. Include legacy parent links for the administrative review. */
+    private static function taskTree(string $id, bool $adminArchive = false): array
     {
         $columns = ['id', 'parent_id', 'version', 'status', 'data->employeeState as state',
             'data->socialFlow->stage as stage', 'data->deletedAt as deletedAt'];
-        $level = Task::whereNull('parent_id')->where('data->customerPackageId', $id)->get($columns);
+        $level = Task::where('data->customerPackageId', $id)
+            ->when(!$adminArchive, fn ($q) => $q->whereNull('parent_id'))->get($adminArchive ? ['*'] : $columns);
         $tasks = [];
+        $parents = [];
         while ($level->isNotEmpty()) {
-            $parents = [];
+            $next = [];
             foreach ($level as $row) {
                 abort_if(isset($tasks[$row->id]), 409, 'تداخلت فروع الباقة. راجع ارتباط المهام أولاً.');
+                if ($adminArchive) {
+                    $parent = (string) (($row->data['parentTaskId'] ?? '') ?: $row->parent_id);
+                    abort_if(($row->parent_id && (string) $row->parent_id !== $parent)
+                        || ($parents ? !in_array($parent, $parents, true) : $parent !== '')
+                        || (string) ($row->data['id'] ?? $row->id) !== (string) $row->id,
+                        409, 'راجع ارتباط مهام الباقة قبل الأرشفة.');
+                }
                 $tasks[$row->id] = $row;
-                $parents[] = (string) $row->id;
+                $next[] = (string) $row->id;
+            }
+            $parents = $next;
+            if ($adminArchive) {
+                $level = collect(TaskReadQuery::forDatabase()->childrenOf($parents, forCancellation: true));
+                continue;
             }
             $level = collect();
             foreach (array_chunk($parents, 400) as $ids) {
@@ -198,45 +221,64 @@ final class CustomerPackages
             }
         }
         // Never overwrite the original cancellation record of a replaced deliverable.
-        return array_filter($tasks, static fn (Task $t) => !$t->deletedAt && !Cancellation::cancelled($t->getAttributes()));
+        return array_filter($tasks, static fn (Task $t) => !$t->deletedAt && !Cancellation::cancelled($t->getAttributes())
+            && (!$adminArchive || (empty($t->data['deletedAt']) && !Cancellation::cancelled($t->data))));
     }
 
-    private static function preview(array $package, array $tasks): array
+    private static function preview(User $actor, array $package, array $tasks): array
     {
         $roots = $review = 0;
         $versions = [];
         foreach ($tasks as $task) {
-            if ($task->parent_id === null) $roots++;
-            if ($task->state === 'submitted' || in_array($task->stage,
+            if ($task->parent_id === null && empty($task->data['parentTaskId'])) $roots++;
+            if (($task->state ?? $task->data['employeeState'] ?? null) === 'submitted' || in_array($task->stage ?? $task->data['socialFlow']['stage'] ?? null,
                 ['production_review', 'requester_review', 'production_approval', 'approval'], true)) $review++;
             $versions[(string) $task->id] = $task->version;
         }
         ksort($versions);
-        return ['roots' => $roots, 'branches' => count($tasks) - $roots, 'review' => $review,
-            'key' => R19Store::hash([$package['id'], $package['_version'], $versions])];
+        $preview = ['roots' => $roots, 'branches' => count($tasks) - $roots, 'review' => $review];
+        $consent = [$package['id'], $package['_version'], $versions];
+        if (TaskQueueTransfer::canManageStore($actor)) {
+            $finance = CancellationFinance::review($tasks, $package);
+            $preview['reasonRequired'] = true;
+            if ($finance->blockedReason) $preview['blockedReason'] = $finance->blockedReason;
+            elseif ($finance->priced || $finance->reversed) {
+                $preview['pricingWarning'] = trim(($finance->priced ? 'ستتوقف فوترة هذه الباقة وتُؤرشف كل مهامها. سيبقى التسعير الأصلي محفوظاً. ' : '')
+                    .($finance->reversed ? CancellationFinance::REVERSED : ''));
+            }
+            $consent[] = [$actor->id, $finance->versions, $finance->priced];
+        }
+        return $preview + ['key' => R19Store::hash($consent)];
     }
 
     public static function archive(User $actor, string $id, array $input): array
     {
-        abort_unless(self::permissions($actor)['view'] && Cancellation::isGeneralManager($actor), 403);
+        abort_unless(self::permissions($actor)['view'] && Cancellation::canArchive($actor), 403);
         $values = Validator::make($input, [
             'requestId' => 'required|string', 'previewKey' => 'required|string|size:64',
-            'reason' => 'nullable|string|max:500',
+            'reason' => 'nullable|string|max:500', 'confirmPricing' => 'sometimes|boolean:strict',
         ])->validate();
 
         return R19Store::commit($actor, 'customer-packages:archive:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
-            abort_unless(self::permissions($actor)['view'] && Cancellation::isGeneralManager($actor), 403);
+            abort_unless(self::permissions($actor)['view'] && Cancellation::canArchive($actor), 403);
             $package = self::find($id);
-            $tasks = self::taskTree($id);
-            $preview = self::preview($package, $tasks);
+            $admin = TaskQueueTransfer::canManageStore($actor);
+            $tasks = self::taskTree($id, $admin);
+            $preview = self::preview($actor, $package, $tasks);
+            if (isset($preview['blockedReason'])) abort(409, $preview['blockedReason']);
             abort_unless(hash_equals($preview['key'], $values['previewKey']), 409,
                 'تغيّرت مهام الباقة. حدّث التفاصيل وراجع العدد قبل تأكيد الأرشفة.');
-            self::guardInvoices(array_keys($tasks));
+            if (!$admin) self::guardInvoices(array_keys($tasks));
             $reason = trim($values['reason'] ?? '');
+            abort_if($admin && mb_strlen($reason) < 3, 422, 'اكتب سبب أرشفة الباقة.');
+            if (isset($preview['pricingWarning'])) {
+                abort_unless(($values['confirmPricing'] ?? false) === true, 409, 'راجع الأثر المالي وأكّد أرشفة الباقة.');
+                $preview['pricingConfirmed'] = true;
+            }
             $note = 'أرشفة الباقة '.$package['number'].($reason !== '' ? ' — '.$reason : '');
             Cancellation::archivePackageTasks($actor, $id, array_reverse($tasks), $note, $tx);
 
-            unset($preview['key']);
+            unset($preview['key'], $preview['reasonRequired'], $preview['pricingWarning']);
             $package['archive'] = $preview + [
                 'at' => now()->toIso8601String(), 'by' => $actor->name, 'reason' => $reason,
             ];
