@@ -10,6 +10,13 @@ final class TaskPolicy
         $id=(string)($new['id']??'');
         PersonalTask::guard($actor, $old, $new);
         CustomerPackages::guardTask($actor, $old, $new);
+        // A generic save must never move one member of a task family to a different customer.
+        if ($old) {
+            foreach (['customerId', 'customer'] as $field) {
+                abort_if((string) ($new[$field] ?? '') !== (string) ($old[$field] ?? ''), 403,
+                    'استخدم تغيير العميل من قسم المهمات لتصحيح الارتباط.');
+            }
+        }
         KeyAccountTaskFlow::guard($old, $new);
         SocialSubtaskFlow::guard($actor, $old, $new);
         abort_if(($new['taskServices'] ?? []) !== ($old['taskServices'] ?? []),

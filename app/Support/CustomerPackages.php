@@ -13,6 +13,7 @@ use Illuminate\Support\Str;
 final class CustomerPackages
 {
     use CustomerPackageBilling;
+    use TaskCustomerCorrection;
     use CustomerPackageRevisions;
 
     private const PREFIX = '_mosh_private_customer_package_';
