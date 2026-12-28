@@ -7,6 +7,18 @@ use Illuminate\Http\{JsonResponse, Request};
 
 final class CustomerPackageController extends Controller
 {
+    public function previewCustomerCorrection(Request $request): JsonResponse
+    {
+        return $this->ok(CustomerPackages::previewCustomerCorrection($request->user(), $request->query()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function correctCustomer(Request $request): JsonResponse
+    {
+        return $this->ok(CustomerPackages::correctCustomer($request->user(), $request->all()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function index(Request $request): JsonResponse
     {
         return $this->ok(CustomerPackages::index($request->user(), $request->boolean('archived')))->header('Cache-Control', 'private, no-store');

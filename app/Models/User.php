@@ -307,6 +307,7 @@ class User extends LaravelUser implements Authenticatable
             'active'=>$this->active,'isRoot'=>$this->root(),'mustChange'=>$this->must_change,
             'workPermissions'=>$this->workPermissions(),
             'canOpenTasksSection'=>$this->canOpenTasksSection(),
+            'canCorrectTaskCustomer'=>\App\Support\TaskQueueTransfer::canManageStore($this),
             'canTrackCompanyTasks'=>$this->canTrackCompanyTasks(),
             'canCreateGeneralTask'=>$this->canCreateGeneralTask(),
             'generalTaskDefault'=>$this->generalTaskDefault(),

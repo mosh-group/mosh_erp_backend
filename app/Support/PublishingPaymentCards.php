@@ -77,6 +77,16 @@ final class PublishingPaymentCards
         return ['cards' => array_map(self::summary(...), array_reverse(R19Store::prefixed(self::CARDS)))];
     }
 
+    /** Includes historical imports and corrections. Neither may be moved to another customer. */
+    public static function hasTaskFunding(array $ids): bool
+    {
+        foreach (array_chunk($ids, 400) as $chunk) {
+            if (Setting::whereRaw('substr(id, 1, ?) = ?', [strlen(self::ENTRIES), self::ENTRIES])
+                ->whereIn('value->taskId', array_map('strval', $chunk))->exists()) return true;
+        }
+        return false;
+    }
+
     private static function entryKey(string $id, int $version): string
     {
         return self::ENTRIES.$id.'_'.sprintf('%010d', $version);

@@ -129,6 +129,8 @@ Route::prefix('api')->group(function () {
         Route::get('customer-contacts', [CustomerContactController::class, 'show']);
         Route::post('customer-contacts', [CustomerContactController::class, 'save'])->middleware('throttle:40,1,customer-contacts');
         Route::get('customer-packages', [CustomerPackageController::class, 'index']);
+        Route::get('task-customer-correction', [CustomerPackageController::class, 'previewCustomerCorrection']);
+        Route::post('task-customer-correction', [CustomerPackageController::class, 'correctCustomer']);
         Route::get('customer-packages/{id}', [CustomerPackageController::class, 'show'])->whereUlid('id');
         Route::post('customer-packages', [CustomerPackageController::class, 'store']);
         Route::post('customer-packages/{id}/pricing', [CustomerPackageController::class, 'pricing'])->whereUlid('id');
