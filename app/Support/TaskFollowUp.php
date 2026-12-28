@@ -186,7 +186,7 @@ final class TaskFollowUp
             return;
         }
         if ($stage === 'published' || self::publishingHandoff($old)) {
-            self::guardPublication($old, $task, $takeover);
+            self::guardPublication($old, $task, $takeover, $actor->primaryAdmin());
             // Older approvals predate the flag. Keep the decision from the stored record
             // even if a generic form appends history during a later assignment.
             if ($stage === 'routed' && !self::publishingRoute($old['followUp'])) {
@@ -327,7 +327,7 @@ final class TaskFollowUp
     }
 
     /** Keep normal clock controls and same-department assignment until the publisher reports. */
-    private static function guardPublication(array $before, array $after, bool $takeover): void
+    private static function guardPublication(array $before, array $after, bool $takeover, bool $allowTextCorrection): void
     {
         $published = $before['followUp']['stage'] === 'published';
         $state = $after['employeeState'] ?? 'new';
@@ -339,8 +339,9 @@ final class TaskFollowUp
             && ($after['sharedNodeType'] ?? '') !== 'team', 409,
             $published ? 'تأكيد الإنهاء متاح لموظف التسويق الذي أرسل المهمة فقط.'
                 : 'استخدم «تم النشر» لتسجيل التمويل أو أعد المهمة للتعديل.');
-        $locked = ['title', 'description', 'notes', 'taskNo', 'number', 'customerId', 'customer', 'salesOrderId',
+        $locked = ['taskNo', 'number', 'customerId', 'customer', 'salesOrderId',
             'salesOrderNo', 'parentTaskId', 'completedAt', 'completedBy', 'returnedForRevision'];
+        if (!$allowTextCorrection) $locked = [...$locked, 'title', 'description', 'notes'];
         if ($published) $locked = [...$locked, 'assigneeId', 'assignee', 'assignmentMode'];
         if (!CommandContext::permits('chat', (string) $before['id'])) $locked[] = 'attachments';
         foreach ($locked as $field) {

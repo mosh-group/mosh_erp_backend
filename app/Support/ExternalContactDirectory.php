@@ -18,6 +18,7 @@ final class ExternalContactDirectory
 
     public static function canManage(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         $accounts = config('mosh.external_contact_accounts', []);
         $employeeId = $accounts[(string) $actor->id] ?? null;
 

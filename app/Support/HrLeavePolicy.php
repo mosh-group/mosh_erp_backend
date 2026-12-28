@@ -18,6 +18,7 @@ final class HrLeavePolicy
 
     public static function canManage(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         return (string) $actor->id === config('hr_leave.manager_user_id')
             && self::isManager((string) $actor->employee_id)
             && !$actor->must_change

@@ -254,6 +254,32 @@ final class SalesTaskBilling
         return (string) ($task->customer_id ?: ($task->data['customerId'] ?? ''));
     }
 
+    private static function serviceLines(array $services): array
+    {
+        return array_map(fn (array $service): array => [
+            'name' => $service['name'] ?? '', 'description' => $service['description'] ?? '',
+            'qty' => $service['quantity'] ?? '', 'price' => $service['unitPrice'] ?? '', 'discount' => 0, 'tax' => 0,
+        ], $services);
+    }
+
+    /** Older standalone work can have service lines instead of an approved price. */
+    public static function serviceAmounts(array $services): array
+    {
+        $groups = [];
+        foreach ($services as $service) $groups[$service['currency'] ?? ''][] = $service;
+        $amounts = [];
+        foreach ($groups as $currency => $rows) {
+            try {
+                $amounts['services'][$currency] = Money::totals(self::serviceLines($rows), (string) $currency)['total'];
+            } catch (HttpExceptionInterface $error) {
+                if ($error->getStatusCode() !== 422) throw $error;
+                // Incomplete legacy data is not a reliable price.
+                return [];
+            }
+        }
+        return $amounts;
+    }
+
     private static function billingDetails(Task $task, ?Quotation $quote): array
     {
         $data = $task->data;
@@ -295,10 +321,7 @@ final class SalesTaskBilling
             $currencies = array_values(array_unique(array_column($services, 'currency')));
             abort_unless(count($currencies) === 1, 422, 'تحتاج الفاتورة إلى عملة واحدة لكل بنودها.');
             $currency = (string) $currencies[0];
-            $lines = array_map(fn (array $service): array => [
-                'name' => $service['name'] ?? '', 'description' => $service['description'] ?? '',
-                'qty' => $service['quantity'] ?? '', 'price' => $service['unitPrice'] ?? '', 'discount' => 0, 'tax' => 0,
-            ], $services);
+            $lines = self::serviceLines($services);
         }
 
         $totals = Money::totals($lines, $currency);

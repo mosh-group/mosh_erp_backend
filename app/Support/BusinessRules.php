@@ -690,6 +690,7 @@ class BusinessRules
                 $class=Records::model($resource);
                 foreach ($class::where('data->customer',$change['before']['name'])->get() as $record) {
                     $data=$record->document();
+                    if ($resource === 'invoices' && ($data['finance21']['status'] ?? '') === 'cancelled') continue;
                     if ($resource === 'invoices' && (isset($data['finance21']['pricedTaskId']) || isset($data['finance21']['customerPackageId']))) {
                         if ((string) $data['finance21']['partyId'] !== (string) $change['id']) continue;
                         $data['finance21']['party'] = $change['after']['name'];

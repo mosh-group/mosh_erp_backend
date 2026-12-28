@@ -19,9 +19,34 @@ class FinanceRules
         $locked=Setting::valueOf('finance')['lockedThrough']??''; self::need(!$locked||$date>$locked,'الفترة المالية مقفلة.');
     }
     private static function integer(mixed $n,bool $positive=false): void { self::need(is_int($n)||is_numeric($n)&&(float)$n===(float)(int)$n,'المبلغ الداخلي يجب أن يكون عدداً صحيحاً بوحدات العملة الصغرى.');self::need($n>=($positive?1:0)&&$n<9e13,'مبلغ غير صالح.'); }
+    /** A cancellation keeps the saved invoice intact, including links and posting metadata. */
+    private static function guardInvoiceCorrection(array $old, array &$invoice): void
+    {
+        $saved = $old['finance21'];
+        $previous = $saved['status'] ?? null;
+        $next = $invoice['finance21'] ?? [];
+        self::need($previous !== 'cancelled', 'الفاتورة الملغاة محفوظة مع سبب الإلغاء ولا يمكن تعديلها.');
+        if (($next['status'] ?? null) !== 'cancelled') {
+            self::need($previous !== 'posted', 'ألغِ الفاتورة المعتمدة مع ذكر السبب ثم أصدر فاتورة جديدة.');
+            return;
+        }
+        $reason = $next['cancelReason'] ?? null;
+        self::need(is_string($reason) && preg_match('/[^\s\p{C}]/u', $reason), 'سبب الإلغاء مطلوب.');
+        $message = 'لا يمكن تعديل بيانات الفاتورة أثناء إلغائها.';
+        foreach (['number', 'customer', 'source', 'currency', 'total'] as $key) {
+            self::need(($invoice[$key] ?? null) === ($old[$key] ?? null), $message);
+        }
+        foreach (Arr::except($next, ['status', 'cancelReason', 'cancelledAt', 'cancelledBy']) as $key => $value) {
+            self::need(($saved[$key] ?? null) === $value, $message);
+        }
+        $invoice['finance21'] = ['status' => 'cancelled', 'cancelReason' => trim($reason)] + $saved;
+        $invoice['status'] = 'ملغاة';
+    }
+
     public static function validate(User $u,string $res,?array $old,array &$d): void {
         if ($res==='invoices'||$res==='financial-documents') {
             if ($res==='invoices') {
+                if (!empty($old['finance21'])) self::guardInvoiceCorrection($old, $d);
                 if (empty($d['finance21'])) {
                     self::need(empty($old['finance21']),'لا يمكن إزالة البيانات المالية.');
                     $source=\App\Models\Quotation::whereKey((string)($d['source']??''))->orWhere('data->number',(string)($d['source']??''))->first();
@@ -62,6 +87,15 @@ class FinanceRules
         else { self::integer($d['total'],true); $d['net']=$d['total']; $d['tax']=0; }
         $status=$d['status'];$previous=$old['status']??'draft';
         if (!$old) self::need($status==='draft'||!empty($d['opening22']),'احفظ المسودة قبل اعتمادها.');
+        // The accounting form also sends approvedAt when a review is declined.
+        // On unposted invoices that field would create a fictitious journal pair on cancellation.
+        if ($d['kind'] === 'customer' && $previous !== 'posted' && $status !== 'posted') {
+            if (!empty($old['approvedAt'])) {
+                $d['reviewedAt'] = $old['approvedAt'];
+                $d['reviewedBy'] = $old['approvedBy'] ?? '';
+            }
+            unset($d['approvedAt'], $d['approvedBy'], $d['postedAt'], $d['postedBy']);
+        }
         if ($old&&$previous!=='draft') foreach (['kind','party','partyId','sourceId','currency','date','dueDate','lines','total','net','tax','category','period','opening22','payroll23'] as $key) self::need(($old[$key]??null)===($d[$key]??null),'المستند المعتمد أو قيد المراجعة لا يعدّل.');
         if ($status!==$previous) {
             self::need(in_array($status,['draft'=>['review','posted','cancelled'],'review'=>['posted','draft','cancelled'],'posted'=>['cancelled'],'cancelled'=>[]][$previous]??[],true),'انتقال حالة مستند غير صالح.');
@@ -71,7 +105,16 @@ class FinanceRules
                 if ($needsAdmin) { abort_unless($u->administration(),403); self::need($previous==='review'||!empty($d['opening22']),'أرسل المستند للإدارة أولاً.'); }
                 $d['postedAt']=now()->toIso8601String(); $d['postedBy']=$u->name;
             }
-            if ($previous==='review') { abort_unless($u->administration(),403); self::need(!empty($d['decisionReason']),'اكتب ملاحظة القرار.'); $d['approvedBy']=$u->name;$d['approvedAt']=now()->toIso8601String(); }
+            if ($previous==='review') {
+                abort_unless($u->administration(),403);
+                if ($d['kind'] === 'customer' && $status === 'cancelled') $d['decisionReason'] = $d['cancelReason'];
+                self::need(!empty($d['decisionReason']),'اكتب ملاحظة القرار.');
+                if ($d['kind'] === 'customer' && $status !== 'posted') {
+                    $d['reviewedBy']=$u->name;$d['reviewedAt']=now()->toIso8601String();
+                } else {
+                    $d['approvedBy']=$u->name;$d['approvedAt']=now()->toIso8601String();
+                }
+            }
             if ($status==='cancelled') {
                 self::need(!empty($d['cancelReason']),'سبب الإلغاء مطلوب.');
                 if ($previous==='posted') abort_unless($u->administration(),403);
@@ -168,7 +211,9 @@ class FinanceRules
         if (in_array($kind,['apply_advance','employee_offset'],true)) $p['accountId']='';
         else self::cashAccount($p['accountId']??'',$p['currency'],$p['date']);
         if ($kind==='transfer') { self::need(($p['accountId']??'')!==($p['toAccountId']??''),'اختر حسابين مختلفين.');self::cashAccount($p['toAccountId']??'',$p['currency'],$p['date']); }
-        $p['at']=now()->toIso8601String();$p['by']=$u->name;
+        $p['at']=\App\Services\R34\CommandContext::permits(InvoiceCustomerCorrection::RECEIPT_CONTEXT, (string) $p['id'])
+            ? now()->format('Y-m-d\TH:i:s.uP') : now()->toIso8601String();
+        $p['by']=$u->name;
     }
     public static function advanceLeft(string $id): int {
         $p=Payment::find($id)?->data;if (!$p||!empty($p['reversedAt'])) return 0;

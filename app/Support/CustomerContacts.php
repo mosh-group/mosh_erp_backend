@@ -38,6 +38,7 @@ final class CustomerContacts
 
     public static function canManagePrivacy(User $user): bool
     {
+        if ($user->primaryAdmin()) return true;
         return $user->active && !$user->must_change && $user->employee_id
             && (DepartmentManagers::coverage()['primary']['المبيعات'] ?? null) === $user->employee_id
             && DepartmentManagers::eligibleEmployee($user->employee) && empty($user->employee->data['deletedAt'])

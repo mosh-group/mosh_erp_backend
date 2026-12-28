@@ -13,6 +13,7 @@ final class CompanyFollowup
 
     public static function canAccess(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         return AccountAccess::allowedActiveEmployee($actor, config('mosh.company_followup_accounts', [])) !== null;
     }
 

@@ -695,6 +695,103 @@ final class MoshCancellationApprovalTest extends TestCase
         $this->assertSame('cancelled', $review->fresh()->status);
     }
 
+    private function primaryAdmin(): User
+    {
+        $actor = $this->account('primary', 'app_programmer', 'الإدارة');
+        $actor->update(['username' => 'mosh_admin', 'is_root' => true]);
+        $this->signIn($actor->refresh());
+        return $actor;
+    }
+
+    public function test_primary_admin_can_cancel_and_restore_a_priced_task_only_after_versioned_confirmation(): void
+    {
+        $task = $this->task('priced');
+        $task->update(['status' => 'awaiting_invoice', 'department' => 'المحاسبة', 'employee_id' => null,
+            'data' => ['status' => 'awaiting_invoice', 'pricingStatus' => 'approved', 'department' => 'المحاسبة',
+                'employeeState' => 'finished', 'assignee' => '', 'assigneeId' => ''] + $task->data]);
+        $task->refresh();
+        $key = '_task_pricing_'.hash('sha256', $task->id);
+        $price = ['taskId' => $task->id, 'final' => ['amount' => '125.00', 'currency' => 'USD']];
+        R19Store::put($key, $price, 0);
+        $this->signIn($this->generalManager);
+        $this->getJson('/api/r34/chat?taskId='.$task->id.'&cancellationPreview=1')->assertOk()
+            ->assertJsonPath('data.canCancelDirectly', false)->assertJsonMissingPath('data.cancellationPreview');
+        $another = $this->account('other-root', 'app_programmer', 'الإدارة');
+        $another->update(['is_root' => true]);
+        $this->signIn($another->refresh());
+        $this->postJson(self::ARCHIVE.'/cancel', ['taskId' => $task->id, '_version' => $task->version,
+            'reason' => 'Cancel this task.', 'requestId' => 'other-root-cancellation'])->assertForbidden();
+        $this->primaryAdmin();
+        $preview = $this->preview($task);
+        $this->assertNotEmpty($preview['pricingWarning']);
+        $this->assertEmpty($preview['children']);
+        $input = $this->cancelCommand($task, $preview['token'], 'cancel-pricing');
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertConflict();
+        $input['confirmPricing'] = true;
+        $this->postJson(self::ARCHIVE.'/cancel', ['reason' => '  '] + $input)->assertUnprocessable();
+        $this->postJson(self::ARCHIVE.'/cancel', array_diff_key($input, ['cascadeToken' => true]))->assertConflict();
+        $latest = R19Store::put($key, $price + ['reason' => 'Reviewed'], 1);
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertConflict();
+        $input['cascadeToken'] = $this->preview($task)['token'];
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertOk()->assertJsonPath('data.task.status', 'cancelled');
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertOk();
+        $cancelled = $task->fresh();
+        $this->assertTrue($cancelled->data['cancellation']['pricingConfirmed']);
+        $this->assertSame('primary-admin', $cancelled->data['cancellation']['method']);
+        $this->assertSame('approved', $cancelled->data['pricingStatus']);
+        $this->assertSame($latest, R19Store::get($key));
+        $this->getJson('/api/r34/sales-task-billing?approved=1')->assertOk()->assertJsonCount(0, 'data.items');
+        $this->assertSame(1, AuditEvent::where('resource', 'task-cancellation')->where('action', 'archived')->count());
+        $this->postJson(self::ARCHIVE.'/restore', ['taskId' => $task->id, '_version' => $cancelled->version,
+            'requestId' => 'restore-pricing', 'reason' => 'استعادة المهمة'])->assertOk();
+        $this->assertSame('awaiting_invoice', $task->fresh()->status);
+        $this->assertSame('finished', $task->fresh()->data['employeeState']);
+        $this->assertSame($latest, R19Store::get($key));
+    }
+
+    public function test_primary_admin_cannot_cancel_a_funded_or_invoiced_group_even_after_preview(): void
+    {
+        $this->primaryAdmin();
+        $task = $this->task('completed');
+        $task->update(['status' => 'completed', 'data' => ['status' => 'completed', 'employeeState' => 'finished',
+            'pricingStatus' => 'pending'] + $task->data]);
+        $child = $this->child($task, 'funding');
+        $input = ['confirmPricing' => true] + $this->cancelCommand($task, $this->preview($task)['token'], 'funded-group');
+        $invoice = Invoice::create(['id' => 'qa-link', 'data' => ['finance21' => ['status' => 'posted', 'pricedTaskId' => $task->id]]]);
+        $this->assertNotEmpty($this->preview($task)['blockedReason']);
+        $this->assertNotEmpty($this->preview($child)['blockedReason']);
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertConflict();
+        $invoice->update(['data' => ['finance21' => ['status' => 'cancelled', 'pricedTaskId' => $task->id]]]);
+        $this->assertNull($this->preview($task)['blockedReason']);
+        R19Store::put('_mosh_private_publishing_payment_entry_test', ['taskId' => $child->id], 0);
+        $this->assertNotEmpty($this->preview($task)['blockedReason']);
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertConflict();
+        $this->assertSame('completed', $task->fresh()->status);
+        $this->assertSame('in_progress', $child->fresh()->status);
+        $this->assertFalse(AuditEvent::where('resource', 'task-cancellation')->where('action', 'archived')->exists());
+    }
+
+    public function test_primary_admin_can_cancel_completed_work_across_departments_without_losing_delivery_on_restore(): void
+    {
+        $this->primaryAdmin();
+        $task = $this->task('completed-root');
+        $task->update(['status' => 'completed', 'data' => [
+            'status' => 'completed', 'employeeState' => 'finished', 'pricingStatus' => 'pending',
+        ] + $task->data]);
+        $child = $this->child($task, 'sales');
+        $child->update(['department' => 'المبيعات', 'employee_id' => null, 'data' => [
+            'department' => 'المبيعات', 'assignee' => '', 'assigneeId' => '',
+        ] + $child->data]);
+        $input = ['confirmPricing' => true] + $this->cancelCommand($task, $this->preview($task)['token'], 'cancel-completed');
+        $this->postJson(self::ARCHIVE.'/cancel', $input)->assertOk()->assertJsonCount(2, 'data.cancelledIds');
+        $this->assertSame('cancelled', $child->fresh()->status);
+        $this->postJson(self::ARCHIVE.'/restore', ['taskId' => $task->id, '_version' => $task->fresh()->version,
+            'reason' => 'استعادة المهمة المكتملة', 'requestId' => 'restore-completed'])->assertOk();
+        $this->assertSame('completed', $task->fresh()->status);
+        $this->assertSame('finished', $task->fresh()->data['employeeState']);
+        $this->assertSame('pending', $task->fresh()->data['pricingStatus']);
+    }
+
     private function child(Task $parent, string $label): Task
     {
         $child = $this->task($label);

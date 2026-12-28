@@ -3,7 +3,7 @@
 namespace App\Support;
 
 use App\Models\{Invoice, Setting, Task, User};
-use App\Services\R34\{CommandContext, Hierarchy, SalesTaskBilling};
+use App\Services\R34\{Cancellation, CommandContext, Hierarchy, SalesTaskBilling};
 use Illuminate\Support\Facades\Validator;
 
 /** Money stays in private workflow records. Only the stage travels with the task. */
@@ -29,6 +29,7 @@ final class TaskPricing
 
     public static function canApprove(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         return $actor->active && !$actor->must_change && $actor->employee_id
             && (string) $actor->employee_id === (string) Hierarchy::get()['executiveId']
             && self::executive()?->is($actor) === true;
@@ -96,8 +97,11 @@ final class TaskPricing
                 409, 'يُربط مرجع الفاتورة عند أرشفة المهمة بعد الترحيل فقط.');
         }
         if (in_array($stage, ['approved', 'free'], true)) {
+            if (Cancellation::permitsPricedTransition($actor, $before, $after)) return;
             foreach (['customerId', 'customer', 'salesOrderId', 'department', 'employeeState', 'assigneeId',
                 'title', 'parentTaskId', 'origin', 'deletedAt'] as $key) {
+                // Correcting the work description must not alter its billing decision or identity.
+                if ($key === 'title' && $actor->primaryAdmin()) continue;
                 abort_if(($before[$key] ?? null) !== ($after[$key] ?? null), 409, 'لا يمكن تغيير بيانات المهمة بعد اعتماد سعرها.');
             }
             if ($after['status'] !== $before['status']) {
@@ -196,13 +200,41 @@ final class TaskPricing
                 'assigneeId' => '', 'assignee' => '', 'pricingStatus' => $pricingStatus,
                 'closedFromDepartment' => ($row->data['followUpFromDepartment'] ?? '') ?: $row->department,
                 'closedAt' => $record['approvedAt'], 'closedBy' => $actor->name,
-                'history' => [...($row->data['history'] ?? []), ['text' => 'اعتمد المدير التنفيذي التسعير وأرسل المهمة إلى المحاسبة.']]];
+                'history' => [...($row->data['history'] ?? []), ['text' => $actor->primaryAdmin()
+                    ? 'اعتمد مسؤول النظام التسعير وأرسل المهمة إلى المحاسبة.'
+                    : 'اعتمد المدير التنفيذي التسعير وأرسل المهمة إلى المحاسبة.']]];
             $change = CommandContext::run(self::COMMAND, $id, fn () => Records::change($actor,
                 ['resource' => 'tasks', 'action' => 'update', 'id' => $id, 'version' => $row->version, 'data' => $patch], $tx));
             $changes = [$change];
             BusinessRules::afterTransaction($actor, $changes, $tx);
             return compact('id', 'pricingStatus');
         });
+    }
+
+    /** Bind a confirmation to existing proposals and decisions without exposing their amounts. */
+    public static function versions(array $ids): array
+    {
+        $versions = [];
+        foreach (array_chunk($ids, 400) as $batch) {
+            $keys = [];
+            foreach ($batch as $id) $keys[self::key((string) $id)] = (string) $id;
+            foreach (Setting::whereIn('id', array_keys($keys))->pluck('version', 'id') as $key => $version) {
+                $versions[$keys[$key]] = (int) $version;
+            }
+        }
+        ksort($versions);
+        return $versions;
+    }
+
+    /** A proposal is not an approved charge. Never include the private decision record in a preview. */
+    public static function correctionPrice(User $actor, string $id): array
+    {
+        abort_unless($actor->primaryAdmin(), 403);
+        $record = R19Store::get(self::key($id));
+        $price = $record['final'] ?? $record['initial'] ?? null;
+        if (!$price) return [];
+        abort_unless((string) ($record['taskId'] ?? '') === $id, 409, 'راجع ارتباط سعر المهمة قبل النقل.');
+        return [isset($record['final']) ? 'price' : 'proposed' => [$price['currency'] => Money::minor($price['amount'], $price['currency'])]];
     }
 
     public static function decision(string $id): array

@@ -17,6 +17,7 @@ final class PublishingCalendar
 
     public static function canAccess(User $actor): bool
     {
+        if ($actor->primaryAdmin()) return true;
         return AccountAccess::allowedActiveEmployee($actor, config('mosh.publishing_calendar_accounts', [])) !== null;
     }
 

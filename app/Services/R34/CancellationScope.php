@@ -3,7 +3,7 @@
 namespace App\Services\R34;
 
 use App\Models\{Task, User};
-use App\Support\{CustomerPackages, R19Store, RecordAccess, TaskReadQuery};
+use App\Support\{CustomerPackages, R19Store, RecordAccess, TaskQueueTransfer, TaskReadQuery};
 use Illuminate\Support\Arr;
 
 /** A preview is advisory. Rebuild the same scope under the business lock before every write. */
@@ -21,6 +21,7 @@ final class CancellationScope
         public readonly array $children = [],
         public readonly ?string $token = null,
         public readonly ?string $blockedReason = null,
+        public readonly ?string $pricingWarning = null,
     ) {}
 
     private static function protectedTask(Task $row, array $data): bool
@@ -43,7 +44,8 @@ final class CancellationScope
         $parents = [$id];
         $seen = [$id => true];
         $rows = $children = $versions = [];
-        $blocked = self::protectedTask($root, $rootData) ? self::BILLING : null;
+        $admin = $direct && TaskQueueTransfer::canManageStore($actor);
+        $blocked = !$admin && self::protectedTask($root, $rootData) ? self::BILLING : null;
         for ($depth = 1; $parents; $depth++) {
             $next = [];
             foreach ($query->childrenOf($parents, forCancellation: true) as $child) {
@@ -69,7 +71,7 @@ final class CancellationScope
                     : Cancellation::manager($actor, $data);
                 if (!$allowed) return new self($id, blockedReason: self::ACCESS);
 
-                if (self::protectedTask($child, $data)) $blocked = self::BILLING;
+                if (!$admin && self::protectedTask($child, $data)) $blocked = self::BILLING;
                 $rows[] = $child;
                 $versions[] = $child->version;
                 $children[] = ['id' => $childId, 'parentTaskId' => $parentId, 'depth' => $depth]
@@ -79,14 +81,27 @@ final class CancellationScope
             $parents = $next;
         }
 
-        // Associative keys preserve support for older numeric IDs in invoice taskIds.
-        $ids = array_keys(array_fill_keys([$id, ...array_column($children, 'id')], true));
-        if (CustomerPackages::hasTaskInvoices($ids, ignoreCancelled: true)) $blocked = self::BILLING;
         // Consent covers this actor, selected root, links, visible details and row versions.
-        $token = $children && !$blocked ? hash_hmac('sha256', R19Store::hash([
+        $consent = [
             (string) $actor->id, $id, $root->version, $root->parent_id, Cancellation::fingerprint($rootData), $children, $versions,
-        ]), (string) config('app.key')) : null;
-        return new self($id, $rows, $children, $token, $blocked);
+        ];
+        $warning = null;
+        if ($admin) {
+            $review = CancellationFinance::forTask($root, $rows);
+            $blocked = $review->blockedReason;
+            if (!$blocked && ($review->priced || $review->reversed)) {
+                $warning = trim(($review->priced ? 'يرتبط هذا العمل بتسعير أو طلب تسعير. سيُستبعد العمل الملغى من الفوترة ويُحفظ التسعير في السجل. ' : '')
+                    .($review->reversed ? CancellationFinance::REVERSED : ''));
+                $consent[] = $review->versions;
+            }
+        } else {
+            // Associative keys preserve support for older numeric IDs in invoice taskIds.
+            $ids = array_keys(array_fill_keys([$id, ...array_column($children, 'id')], true));
+            if (CustomerPackages::hasTaskInvoices($ids, ignoreCancelled: true)) $blocked = self::BILLING;
+        }
+        $token = ($children || $warning) && !$blocked
+            ? hash_hmac('sha256', R19Store::hash($consent), (string) config('app.key')) : null;
+        return new self($id, $rows, $children, $token, $blocked, $warning);
     }
 
     public function preview(User $actor, Task $root): array
@@ -97,7 +112,8 @@ final class CancellationScope
             && RecordAccess::readable($actor, 'tasks', $parent->document(), 'details');
         return ['rootTaskId' => $this->rootTaskId, 'parentTaskId' => $visible ? (string) $parent->id : null,
             'children' => $this->children,
-            'token' => $this->token, 'blockedReason' => $this->blockedReason];
+            'token' => $this->token, 'blockedReason' => $this->blockedReason]
+            + ($this->pricingWarning ? ['pricingWarning' => $this->pricingWarning] : []);
     }
 
     public function matches(?string $token): bool
@@ -109,5 +125,7 @@ final class CancellationScope
     public function requireConfirmation(array $input): void
     {
         abort_unless($this->matches($input['cascadeToken'] ?? null), 409, $this->blockedReason ?? self::CHANGED);
+        abort_if($this->pricingWarning && ($input['confirmPricing'] ?? false) !== true, 409,
+            'راجع الأثر المالي وأكّد الإلغاء قبل المتابعة.');
     }
 }

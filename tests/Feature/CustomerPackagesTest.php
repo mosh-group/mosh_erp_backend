@@ -527,6 +527,66 @@ final class CustomerPackagesTest extends TestCase
         return ['previewKey' => $key, 'reason' => 'إيقاف الباقة', 'requestId' => 'archive-'.$id];
     }
 
+    public function test_primary_admin_can_archive_a_priced_package_with_reason_consent_and_legacy_children(): void
+    {
+        $actor = $this->login('الإدارة', 'app_programmer');
+        $actor->update(['username' => 'mosh_admin']);
+        $id = $this->postJson(self::API, ['serviceFee' => '500', 'adFee' => '300'] + self::PACKAGE)
+            ->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        $this->postJson('/api/tasks', $this->task('primary-root', $id))->assertCreated();
+        $this->postJson('/api/tasks', ['parentTaskId' => 'primary-root'] + $this->task('primary-child'))->assertCreated();
+        Task::whereKey('primary-child')->update(['parent_id' => null]);
+        $preview = $this->getJson($url)->assertOk()->assertJsonPath('data.archivePreview.roots', 1)
+            ->assertJsonPath('data.archivePreview.branches', 1)->assertJsonPath('data.archivePreview.reasonRequired', true)
+            ->json('data.archivePreview');
+        $this->assertNotEmpty($preview['pricingWarning']);
+        $input = ['requestId' => 'admin-package-archive', 'previewKey' => $preview['key']];
+        $this->postJson($url.'/archive', $input)->assertUnprocessable();
+        $input['reason'] = 'أرشفة بطلب العميل';
+        $this->postJson($url.'/archive', $input)->assertConflict();
+        $input['confirmPricing'] = true;
+        $invoice = Invoice::create(['id' => 'admin-draft', 'data' => [
+            'finance21' => ['status' => 'draft', 'customerPackageId' => $id],
+        ]]);
+        $this->assertNotEmpty($this->getJson($url)->assertOk()->json('data.archivePreview.blockedReason'));
+        $this->postJson($url.'/archive', $input)->assertConflict();
+        $this->assertSame('in_progress', Task::findOrFail('primary-child')->status);
+        $invoice->update(['data' => ['finance21' => ['status' => 'cancelled', 'customerPackageId' => $id]]]);
+        $this->postJson($url.'/archive', $input)->assertOk();
+        $this->postJson($url.'/archive', $input)->assertOk();
+        $this->getJson(self::API)->assertOk()->assertJsonCount(0, 'data.items');
+        $this->getJson($url.'?archived=1')->assertOk()->assertJsonPath('data.customerTotal', '800.00')
+            ->assertJsonPath('data.archive.pricingConfirmed', true)->assertJsonPath('data.archive.reason', $input['reason']);
+        foreach (['primary-root', 'primary-child'] as $key) {
+            $task = Task::findOrFail($key);
+            $this->assertSame('cancelled', $task->status);
+            $this->assertSame($id, $task->data['cancellation']['packageId']);
+        }
+    }
+
+    public function test_primary_admin_cannot_archive_or_cancel_an_individual_priced_item_after_publication_spend(): void
+    {
+        $actor = $this->login('الإدارة', 'app_programmer');
+        $actor->update(['username' => 'mosh_admin']);
+        $id = $this->postJson(self::API, ['serviceFee' => '500', 'adFee' => '300'] + self::PACKAGE)
+            ->assertCreated()->json('data.id');
+        $this->postJson('/api/tasks', $this->task('primary-root', $id))->assertCreated();
+        $input = ['confirmPricing' => true] + $this->confirmation($id);
+        $previewUrl = '/api/r34/chat?taskId=primary-root&cancellationPreview=1';
+        $preview = $this->getJson($previewUrl)->assertOk()->json('data.cancellationPreview');
+        $this->assertNotEmpty($preview['pricingWarning']);
+        $task = Task::findOrFail('primary-root');
+        $task->update(['data' => ['history' => [['previousPublication' => ['spentAmount' => '2.00']]]] + $task->data]);
+        $this->assertNotEmpty($this->getJson($previewUrl)->assertOk()->json('data.cancellationPreview.blockedReason'));
+        $this->postJson('/api/r34/cancelled-tasks/cancel', [
+            'requestId' => 'cancel-one-priced-item', 'taskId' => $task->id, '_version' => $task->version,
+            'reason' => 'إلغاء بند واحد', 'confirmPricing' => true, 'cascadeToken' => $preview['token'],
+        ])->assertConflict();
+        $this->postJson(self::API.'/'.$id.'/archive', $input)->assertConflict();
+        $this->assertSame('in_progress', $task->fresh()->status);
+    }
+
     public function test_only_current_general_manager_can_archive_even_an_empty_package(): void
     {
         $manager = $this->generalManager();

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\{AuditEvent, Customer, Invoice, Setting, Task, User};
+use App\Support\{Audit, FinanceRules, PublishingFundingHistory, PublishingPaymentCards};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -160,23 +161,42 @@ final class TaskCustomerCorrectionTest extends TestCase
         $this->assertFalse(AuditEvent::where('action', 'correct-customer')->exists());
     }
 
-    public function test_invoices_published_funding_and_sales_orders_prevent_customer_changes(): void
+    public function test_inconsistent_or_external_references_and_sales_orders_prevent_customer_changes(): void
     {
         foreach ([
             'invoiced' => ['status' => 'invoiced', 'finance21InvoiceId' => 'INV:1'],
             'internal' => ['status' => 'awaiting_invoice', 'finance21InvoiceId' => 'INV:2'],
             'external' => ['pricingStatus' => 'approved', 'finance21ExternalInvoice' => 'EXT-001'],
             'legacy' => ['status' => 'archived_invoiced'],
-            'funded' => ['followUp' => ['stage' => 'published', 'spentAmount' => '15.00', 'currency' => 'USD']],
             'order' => ['salesOrderId' => 'order-1', 'salesOrderNo' => 'S00001'],
         ] as $id => $data) {
             $this->task($id, $data);
             $this->getJson(self::API.'?taskId='.$id)->assertConflict();
         }
+    }
+
+    public function test_pre_card_spend_moves_with_explicit_consent_and_does_not_create_a_new_debit(): void
+    {
+        $task = $this->task('funded', ['followUp' => ['stage' => 'published', 'spentAmount' => '15.00', 'currency' => 'USD',
+            'publishedBy' => 'u-mosh_admin', 'publishedAt' => now()->subMinute()->toIso8601String()]]);
+        Audit::record(User::findOrFail('u-mosh_admin'), 'tasks', 'tasks', 'funded', 'update',
+            ['department' => 'النشر', 'followUp' => ['stage' => 'routed']], $task->document(), 'historical-publish');
+        $preview = $this->preview('funded');
+        $this->assertSame(1, $preview['fundingCount']);
+        $this->assertSame(['USD' => '15.00'], $preview['financialAmounts']['funding']);
+        $this->postJson(self::API, $this->command($preview))->assertConflict();
+        $this->postJson(self::API, ['confirmFinancial' => true, 'reason' => 'تصحيح العميل'] + $this->command($preview))->assertOk();
+        $this->assertSame('new', Task::findOrFail('funded')->customer_id);
+        $this->assertSame('15.00', Task::findOrFail('funded')->data['followUp']['spentAmount']);
+        $entry = collect(PublishingFundingHistory::unlinked('USD'))->sole();
+        $this->assertSame(['new', 'العميل الصحيح', 1500], [$entry['customerId'], $entry['customer'], $entry['amountCents']]);
         $package = $this->package();
         $row = Setting::findOrFail(self::PKG.$package);
         $row->update(['value' => ['spentAmount' => '18.00'] + $row->value]);
-        $this->getJson(self::API.'?taskId=sibling')->assertConflict();
+        $this->getJson(self::API.'?taskId=sibling')->assertOk()->assertJsonPath('data.fundingCount', 1)
+            ->assertJsonPath('data.financialAmounts.funding.USD', '18.00');
+        $this->postJson(self::API, $this->command($this->preview('sibling')))->assertConflict();
+        $this->assertSame('old', $row->fresh()->value['customerId']);
     }
 
     public function test_existing_customer_and_funding_are_rechecked_before_confirmation(): void
@@ -204,11 +224,32 @@ final class TaskCustomerCorrectionTest extends TestCase
         $this->assertFalse(AuditEvent::where('action', 'correct-customer')->exists());
     }
 
+    public function test_admin_preview_separates_proposals_from_approved_prices_and_never_exposes_private_terms(): void
+    {
+        $this->task('quote', ['pricingStatus' => 'pending']);
+        $price = Setting::create(['id' => '_task_pricing_'.hash('sha256', 'quote'), 'version' => 1,
+            'value' => ['taskId' => 'quote', 'initial' => ['amount' => '12.345', 'currency' => 'JOD'], 'reason' => 'private']]);
+        $first = $this->preview('quote');
+        $this->assertSame(['proposed' => ['JOD' => '12.345']], $first['financialAmounts']);
+        $this->assertStringNotContainsString('private', json_encode($first));
+        $price->update(['version' => 2, 'value' => ['final' => ['amount' => '11.001', 'currency' => 'JOD']] + $price->value]);
+        $this->postJson(self::API, $this->command($first))->assertConflict();
+        $this->assertSame(['price' => ['JOD' => '11.001']], $this->preview('quote')['financialAmounts']);
+        $this->task('legacy', ['taskServices' => [
+            ['name' => 'إعلان', 'unitPrice' => '15.25', 'quantity' => 3, 'currency' => 'USD'],
+            ['name' => 'تصميم', 'unitPrice' => '2.110', 'quantity' => 2, 'currency' => 'JOD'],
+        ]]);
+        $this->assertSame(['services' => ['JOD' => '4.220', 'USD' => '45.75']], $this->preview('legacy')['financialAmounts']);
+        $this->task('plain');
+        $this->assertArrayNotHasKey('financialAmounts', $this->preview('plain'));
+    }
+
     public function test_unbilled_pricing_and_awaiting_invoice_do_not_block_a_correction(): void
     {
         foreach (['pending' => 'completed', 'approved' => 'awaiting_invoice', 'free' => 'awaiting_invoice'] as $price => $status) {
             $row = $this->task($price, ['pricingStatus' => $price, 'status' => $status]);
             $preview = $this->preview($price);
+            $this->assertNotEmpty($preview['pricingWarning']);
             $this->assertSame(0, $preview['draftCount']);
             $this->postJson(self::API, $this->command($preview))->assertOk();
             $this->assertSame(array_replace($row->data, ['customerId' => 'new', 'customer' => 'العميل الصحيح']), $row->fresh()->data);
@@ -223,6 +264,7 @@ final class TaskCustomerCorrectionTest extends TestCase
             'serviceFee' => '500', 'adFee' => '300'])->assertOk();
         $branch = $this->task('branch', ['parentTaskId' => 'sibling', 'pricingStatus' => 'free', 'status' => 'awaiting_invoice']);
         $package = Setting::findOrFail(self::PKG.$id);
+        $this->assertSame(['price' => ['USD' => '800.00']], $this->preview('sibling')['financialAmounts']);
         $this->postJson(self::API, $this->command($this->preview()))->assertOk()->assertJsonPath('data.draftCount', 0);
         $this->assertSame(array_replace($package->value, ['customerId' => 'new']), $package->fresh()->value);
         $this->assertSame(3, Task::where('customer_id', 'new')->count());
@@ -272,7 +314,9 @@ final class TaskCustomerCorrectionTest extends TestCase
         $this->patchJson('/api/invoices/'.$invoice->id, ['_version' => $invoice->version,
             'finance21' => ['status' => 'posted'] + $expected['finance21']])->assertOk();
         $this->assertSame('posted', $invoice->fresh()->data['finance21']['status']);
-        $this->getJson(self::API.'?taskId='.rawurlencode(self::ROOT))->assertConflict();
+        $preview = $this->getJson(self::API.'?taskId='.rawurlencode(self::ROOT))->assertOk()
+            ->assertJsonPath('data.invoiceCount', 1)->json('data');
+        $this->postJson(self::API, ['customerId' => 'old', 'customerName' => 'العميل الأول'] + $this->command($preview))->assertConflict();
     }
 
     public function test_package_draft_requires_confirmation_moves_once_and_remains_postable(): void
@@ -280,6 +324,7 @@ final class TaskCustomerCorrectionTest extends TestCase
         $invoice = $this->packageDraft();
         $preview = $this->preview();
         $this->assertSame(1, $preview['draftCount']);
+        $this->assertSame(['draft' => ['USD' => '800.00']], $preview['financialAmounts']);
         $this->postJson(self::API, $this->command($preview))->assertConflict();
         $this->assertSame($invoice->document(), $invoice->fresh()->document());
         $this->assertSame(2, Task::where('customer_id', 'old')->count());
@@ -293,6 +338,58 @@ final class TaskCustomerCorrectionTest extends TestCase
         $expected['customerId'] = 'new';
         $this->assertSame($expected, $package->fresh()->value);
         $this->assertCorrectedAndPost($invoice);
+        $this->getJson('/api/customer-packages/'.$preview['packageId'])->assertOk()->assertJsonPath('data.billingStatus', 'invoiced');
+    }
+
+    public function test_paid_package_and_card_funding_are_transferred_as_a_single_operation(): void
+    {
+        $invoice = $this->packageDraft();
+        $this->patchJson('/api/invoices/'.$invoice->id, ['_version' => $invoice->version,
+            'finance21' => ['status' => 'posted'] + $invoice->data['finance21']])->assertOk();
+        $date = now()->toDateString();
+        $this->postJson('/api/cash-accounts', ['id' => 'cash', 'name' => 'صندوق', 'currency' => 'USD',
+            'type' => 'cash', 'openingDate' => $date, 'opening' => 0])->assertCreated();
+        $this->postJson('/api/payments', ['kind' => 'receipt', 'currency' => 'USD', 'date' => $date,
+            'amount' => 1200, 'reference' => 'R1', 'docId' => 'INV:'.$invoice->id, 'accountId' => 'cash'])->assertCreated();
+        $cards = '/api/publishing-payment-cards';
+        $card = $this->postJson($cards, ['requestId' => 'new-card-123', 'currency' => 'USD', 'openingCents' => 10000,
+            'bank' => 'مصرف تجريبي', 'last4' => '4511', 'feeBps' => 520])->assertCreated()->json('data.id');
+        PublishingPaymentCards::recordFunding(User::findOrFail('u-mosh_admin'), Task::findOrFail('sibling')->document(),
+            ['paymentCardId' => $card, 'paymentFeeBps' => 520, 'currency' => 'USD', 'spentAmount' => '10.00'], 'fund-123');
+        $preview = $this->preview();
+        $this->assertSame([1, 1, 1], [$preview['invoiceCount'], $preview['paymentCount'], $preview['fundingCount']]);
+        $this->assertSame(['posted' => ['USD' => '800.00'], 'paid' => ['USD' => '12.00'],
+            'remaining' => ['USD' => '788.00'], 'funding' => ['USD' => '10.00']], $preview['financialAmounts']);
+        $this->postJson(self::API, ['confirmFinancial' => true] + $this->command($preview))->assertUnprocessable();
+        $this->assertSame('posted', $invoice->fresh()->data['finance21']['status']);
+        $command = ['confirmFinancial' => true, 'reason' => 'تصحيح العميل للباقة'] + $this->command($preview);
+        // Fail at the very end of the transaction, after the card and task changes.
+        $fail = true;
+        Invoice::creating(function () use (&$fail) {
+            abort_if($fail, 409, 'خطأ تجريبي عند إصدار البديل');
+        });
+        $this->postJson(self::API, $command)->assertConflict()->assertJsonPath('message', 'خطأ تجريبي عند إصدار البديل');
+        $this->assertSame('posted', $invoice->fresh()->data['finance21']['status']);
+        $this->assertSame(2, Task::where('customer_id', 'old')->count());
+        $this->getJson($cards.'/'.$card)->assertOk()->assertJsonPath('data.balanceCents', 8948)
+            ->assertJsonPath('data.entries.0.customerId', 'old')->assertJsonCount(2, 'data.entries');
+        $fail = false;
+        $this->postJson(self::API, $command)->assertOk();
+        $this->postJson(self::API, $command)->assertOk();
+        $this->assertSame(2, Invoice::count());
+        $this->assertSame('cancelled', $invoice->fresh()->data['finance21']['status']);
+        $this->assertSame('old', $invoice->fresh()->customer_id);
+        $this->assertSame($command['reason'], $invoice->fresh()->data['finance21']['cancelReason']);
+        $issued = Invoice::where('customer_id', 'new')->sole();
+        $this->assertSame('posted', $issued->data['finance21']['status']);
+        $this->assertSame($invoice->data['finance21']['total'], $issued->data['finance21']['total']);
+        $this->assertSame($invoice->id, $issued->data['finance21']['correction']['invoiceId']);
+        $this->assertSame(2, Task::where('customer_id', 'new')->count());
+        $this->assertSame('new', Setting::findOrFail(self::PKG.$preview['packageId'])->value['customerId']);
+        $active = collect(FinanceRules::activePayments())->sole();
+        $this->assertSame(['INV:'.$issued->id, 'new', 1200], [$active['docId'], $active['partyId'], $active['amount']]);
+        $this->getJson($cards.'/'.$card)->assertOk()->assertJsonPath('data.balanceCents', 8948)
+            ->assertJsonPath('data.entries.0.customerId', 'new')->assertJsonCount(4, 'data.entries');
         $this->getJson('/api/customer-packages/'.$preview['packageId'])->assertOk()->assertJsonPath('data.billingStatus', 'invoiced');
     }
 
@@ -324,10 +421,19 @@ final class TaskCustomerCorrectionTest extends TestCase
         $this->postJson(self::API, $command)->assertConflict();
         $this->task('outside');
         $data = $invoice->data;
-        foreach ([['taskIds' => [self::ROOT, 'sibling', 'outside']], ['partyId' => 'new'], ['status' => 'review']] as $change) {
+        foreach ([['taskIds' => [self::ROOT, 'sibling', 'outside']], ['taskIds' => [self::ROOT]], ['taskIds' => [self::ROOT, self::ROOT]],
+            ['partyId' => 'new'], ['status' => 'review']] as $change) {
             $invoice->update(['data' => ['finance21' => $change + $data['finance21']] + $data]);
             $this->getJson(self::API.'?taskId=sibling')->assertConflict();
         }
+        $invoice->update(['data' => $data]);
+        $other = Task::findOrFail('outside');
+        $other->update(['data' => ['finance21InvoiceId' => 'INV:'.$invoice->id] + $other->data]);
+        $this->getJson(self::API.'?taskId=sibling')->assertConflict();
+        $other->update(['data' => array_diff_key($other->data, ['finance21InvoiceId' => true])]);
+        $this->preview('sibling');
+        Invoice::create(['id' => 'duplicate', 'data' => $data, 'customer_id' => 'old', 'version' => 1]);
+        $this->getJson(self::API.'?taskId=sibling')->assertConflict();
         $this->assertSame('old', Setting::findOrFail(self::PKG.$preview['packageId'])->value['customerId']);
         $this->assertSame(3, Task::where('customer_id', 'old')->count());
         $this->assertFalse(AuditEvent::where('action', 'correct-customer')->exists());
