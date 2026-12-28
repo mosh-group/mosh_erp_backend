@@ -164,6 +164,9 @@ final class TaskCustomerCorrectionTest extends TestCase
     {
         foreach ([
             'invoiced' => ['status' => 'invoiced', 'finance21InvoiceId' => 'INV:1'],
+            'internal' => ['status' => 'awaiting_invoice', 'finance21InvoiceId' => 'INV:2'],
+            'external' => ['pricingStatus' => 'approved', 'finance21ExternalInvoice' => 'EXT-001'],
+            'legacy' => ['status' => 'archived_invoiced'],
             'funded' => ['followUp' => ['stage' => 'published', 'spentAmount' => '15.00', 'currency' => 'USD']],
             'order' => ['salesOrderId' => 'order-1', 'salesOrderNo' => 'S00001'],
         ] as $id => $data) {
@@ -199,5 +202,159 @@ final class TaskCustomerCorrectionTest extends TestCase
         $this->postJson(self::API, $next)->assertConflict();
         $this->assertSame('old', Setting::findOrFail(self::PKG.$id)->value['customerId']);
         $this->assertFalse(AuditEvent::where('action', 'correct-customer')->exists());
+    }
+
+    public function test_unbilled_pricing_and_awaiting_invoice_do_not_block_a_correction(): void
+    {
+        foreach (['pending' => 'completed', 'approved' => 'awaiting_invoice', 'free' => 'awaiting_invoice'] as $price => $status) {
+            $row = $this->task($price, ['pricingStatus' => $price, 'status' => $status]);
+            $preview = $this->preview($price);
+            $this->assertSame(0, $preview['draftCount']);
+            $this->postJson(self::API, $this->command($preview))->assertOk();
+            $this->assertSame(array_replace($row->data, ['customerId' => 'new', 'customer' => 'العميل الصحيح']), $row->fresh()->data);
+        }
+        $this->assertSame(0, Invoice::count());
+    }
+
+    public function test_priced_package_including_unbilled_branches_keeps_its_prices_and_workflow(): void
+    {
+        $id = $this->package();
+        $this->postJson('/api/customer-packages/'.$id.'/pricing', ['version' => 1, 'requestId' => (string) Str::uuid(),
+            'serviceFee' => '500', 'adFee' => '300'])->assertOk();
+        $branch = $this->task('branch', ['parentTaskId' => 'sibling', 'pricingStatus' => 'free', 'status' => 'awaiting_invoice']);
+        $package = Setting::findOrFail(self::PKG.$id);
+        $this->postJson(self::API, $this->command($this->preview()))->assertOk()->assertJsonPath('data.draftCount', 0);
+        $this->assertSame(array_replace($package->value, ['customerId' => 'new']), $package->fresh()->value);
+        $this->assertSame(3, Task::where('customer_id', 'new')->count());
+        $this->assertSame('awaiting_invoice', $branch->fresh()->status);
+        $this->assertSame(0, Invoice::count());
+    }
+
+    public function test_finished_unbilled_package_stays_finished_and_bills_the_correct_customer(): void
+    {
+        $id = $this->package();
+        $url = '/api/customer-packages/'.$id;
+        $this->postJson($url.'/pricing', ['version' => 1, 'requestId' => (string) Str::uuid(),
+            'serviceFee' => '500', 'adFee' => '300'])->assertOk();
+        foreach ([self::ROOT, 'sibling'] as $key) {
+            $this->patchJson('/api/tasks/'.rawurlencode($key), ['_version' => 1, 'status' => 'completed'])->assertOk();
+        }
+        $this->postJson($url.'/finish', ['version' => 2, 'requestId' => (string) Str::uuid()])->assertOk();
+        $package = Setting::findOrFail(self::PKG.$id);
+        $this->postJson(self::API, $this->command($this->preview()))->assertOk();
+        $this->assertSame($package->value['finishedAt'], $package->fresh()->value['finishedAt']);
+        $this->postJson($url.'/invoice-draft', ['version' => $package->fresh()->version, 'requestId' => (string) Str::uuid()])->assertOk();
+        $this->assertSame('new', Invoice::sole()->customer_id);
+    }
+
+    private function packageDraft(): Invoice
+    {
+        $id = $this->package();
+        $url = '/api/customer-packages/'.$id;
+        $this->postJson($url.'/pricing', ['version' => 1, 'requestId' => (string) Str::uuid(),
+            'serviceFee' => '500', 'adFee' => '300'])->assertOk();
+        foreach ([self::ROOT, 'sibling'] as $key) {
+            $this->patchJson('/api/tasks/'.rawurlencode($key), ['_version' => 1, 'status' => 'completed'])->assertOk();
+        }
+        $this->postJson($url.'/invoice-draft', ['version' => 2, 'requestId' => (string) Str::uuid()])->assertOk();
+        return Invoice::sole();
+    }
+
+    private function assertCorrectedAndPost(Invoice $original): void
+    {
+        $invoice = $original->fresh();
+        $this->assertSame('new', $invoice->customer_id);
+        $this->assertSame($original->version + 1, $invoice->version);
+        $expected = $original->data;
+        $expected['customer'] = $expected['finance21']['party'] = 'العميل الصحيح';
+        $expected['finance21']['partyId'] = 'new';
+        $this->assertSame($expected, $invoice->data);
+        $this->patchJson('/api/invoices/'.$invoice->id, ['_version' => $invoice->version,
+            'finance21' => ['status' => 'posted'] + $expected['finance21']])->assertOk();
+        $this->assertSame('posted', $invoice->fresh()->data['finance21']['status']);
+        $this->getJson(self::API.'?taskId='.rawurlencode(self::ROOT))->assertConflict();
+    }
+
+    public function test_package_draft_requires_confirmation_moves_once_and_remains_postable(): void
+    {
+        $invoice = $this->packageDraft();
+        $preview = $this->preview();
+        $this->assertSame(1, $preview['draftCount']);
+        $this->postJson(self::API, $this->command($preview))->assertConflict();
+        $this->assertSame($invoice->document(), $invoice->fresh()->document());
+        $this->assertSame(2, Task::where('customer_id', 'old')->count());
+        $package = Setting::findOrFail(self::PKG.$preview['packageId']);
+        $this->assertSame('old', $package->value['customerId']);
+        $command = ['confirmDrafts' => true] + $this->command($preview);
+        $this->postJson(self::API, $command)->assertOk();
+        $this->postJson(self::API, $command)->assertOk();
+        $this->assertSame(2, Task::where('customer_id', 'new')->count());
+        $expected = $package->value;
+        $expected['customerId'] = 'new';
+        $this->assertSame($expected, $package->fresh()->value);
+        $this->assertCorrectedAndPost($invoice);
+        $this->getJson('/api/customer-packages/'.$preview['packageId'])->assertOk()->assertJsonPath('data.billingStatus', 'invoiced');
+    }
+
+    public function test_standalone_approved_draft_keeps_the_signed_price_and_can_be_posted(): void
+    {
+        $this->task(self::ROOT, ['customerPackageId' => '', 'pricingStatus' => 'approved', 'status' => 'awaiting_invoice',
+            'department' => 'المحاسبة', 'employeeState' => 'finished']);
+        $price = Setting::create(['id' => '_task_pricing_'.hash('sha256', self::ROOT), 'version' => 1,
+            'value' => ['taskId' => self::ROOT, 'final' => ['amount' => '125.00', 'currency' => 'USD']]]);
+        $url = '/api/r34/sales-task-billing';
+        $review = $this->getJson($url.'?approved=1')->assertOk()->json('data.items.0.reviewKey');
+        $this->postJson($url.'/'.rawurlencode(self::ROOT).'/draft',
+            ['confirmSale' => true, 'approved' => true, 'reviewKey' => $review])->assertCreated();
+        $invoice = Invoice::sole();
+        $this->assertSame(self::ROOT, $invoice->data['finance21']['pricedTaskId']);
+        $preview = $this->preview();
+        $this->assertSame(1, $preview['draftCount']);
+        $this->postJson(self::API, ['confirmDrafts' => true] + $this->command($preview))->assertOk();
+        $this->assertSame($price->value, $price->fresh()->value);
+        $this->assertCorrectedAndPost($invoice);
+    }
+
+    public function test_stale_mixed_or_mismatched_draft_and_documents_in_review_block_the_whole_move(): void
+    {
+        $invoice = $this->packageDraft();
+        $preview = $this->preview();
+        $command = ['confirmDrafts' => true] + $this->command($preview);
+        $invoice->increment('version');
+        $this->postJson(self::API, $command)->assertConflict();
+        $this->task('outside');
+        $data = $invoice->data;
+        foreach ([['taskIds' => [self::ROOT, 'sibling', 'outside']], ['partyId' => 'new'], ['status' => 'review']] as $change) {
+            $invoice->update(['data' => ['finance21' => $change + $data['finance21']] + $data]);
+            $this->getJson(self::API.'?taskId=sibling')->assertConflict();
+        }
+        $this->assertSame('old', Setting::findOrFail(self::PKG.$preview['packageId'])->value['customerId']);
+        $this->assertSame(3, Task::where('customer_id', 'old')->count());
+        $this->assertFalse(AuditEvent::where('action', 'correct-customer')->exists());
+    }
+
+    public function test_closing_the_period_after_preview_prevents_draft_and_package_changes(): void
+    {
+        $invoice = $this->packageDraft();
+        $preview = $this->preview();
+        Setting::updateOrCreate(['id' => 'finance'], ['value' => ['lockedThrough' => $invoice->data['finance21']['date']]]);
+        $this->postJson(self::API, ['confirmDrafts' => true] + $this->command($preview))->assertUnprocessable();
+        $this->assertSame($invoice->document(), $invoice->fresh()->document());
+        $this->assertSame('old', Setting::findOrFail(self::PKG.$preview['packageId'])->value['customerId']);
+        $this->assertSame(2, Task::where('customer_id', 'old')->count());
+    }
+
+    public function test_cancelled_invoice_is_left_with_original_customer_without_confirmation(): void
+    {
+        $invoice = $this->packageDraft();
+        $this->patchJson('/api/invoices/'.$invoice->id, ['_version' => $invoice->version,
+            'finance21' => ['status' => 'cancelled', 'cancelReason' => 'أُلغيت المسودة'] + $invoice->data['finance21']])->assertOk();
+        $invoice->refresh();
+        $preview = $this->preview();
+        $this->assertSame(0, $preview['draftCount']);
+        $this->postJson(self::API, $this->command($preview))->assertOk();
+        $this->assertSame($invoice->document(), $invoice->fresh()->document());
+        $this->assertSame('old', $invoice->fresh()->customer_id);
+        $this->assertSame(2, Task::where('customer_id', 'new')->count());
     }
 }

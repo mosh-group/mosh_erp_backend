@@ -13,7 +13,8 @@ trait TaskCustomerCorrection
     private const CHANGED_SCOPE = 'تغيّرت المهمة أو الباقة. أعد فتح تغيير العميل لمراجعة العدد والعميل قبل التأكيد.';
     private const CUSTOMER_CONFLICT = 'توجد بيانات عميل غير متطابقة ضمن المهام. راجع الارتباط قبل التصحيح.';
     private const FUNDED = 'يوجد تمويل مسجّل. راجع حركة التمويل مع المحاسبة قبل تغيير العميل.';
-    private const BILLED = 'يوجد ارتباط بالتسعير أو الفوترة. راجع المستند المرتبط قبل تغيير العميل.';
+    private const BILLED = 'توجد فاتورة صادرة مرتبطة بالمهمة أو الباقة. لا يمكن تغيير العميل.';
+    private const CHECK_DRAFT = 'تعذّر نقل مسودة الفاتورة بأمان. راجع العميل والمهام المرتبطة بها مع المحاسبة.';
 
     public static function previewCustomerCorrection(User $actor, array $input): array
     {
@@ -28,14 +29,17 @@ trait TaskCustomerCorrection
         $values = Validator::make($input, [
             'taskId' => 'required|string|max:190', 'customerId' => 'required|string|max:190',
             'customerName' => 'sometimes|required|string|max:500',
+            'confirmDrafts' => 'sometimes|boolean:strict',
             'previewKey' => 'required|string|size:64', 'requestId' => 'required|string',
         ])->validate();
 
         return R19Store::commit($actor, 'tasks:correct-customer', $values, function (string $tx) use ($actor, $values) {
             // R19Store has acquired the business lock and reloaded the account.
             abort_unless(TaskQueueTransfer::canManageStore($actor), 403);
-            [$preview, $package, $versions] = self::correctionScope($actor, $values['taskId']);
+            [$preview, $package, $versions, $drafts] = self::correctionScope($actor, $values['taskId']);
             abort_unless(hash_equals($preview['previewKey'], $values['previewKey']), 409, self::CHANGED_SCOPE);
+            abort_if($drafts && ($values['confirmDrafts'] ?? false) !== true, 409,
+                'أكّد نقل مسودات الفواتير المرتبطة إلى العميل الجديد أولاً.');
             $target = self::activeCustomer($values['customerId']);
             abort_unless(CustomerWork::canReadCustomer($actor, $target->document()), 403);
             abort_if((string) $target->id === $preview['customerId'], 422, 'العميل المحدّد هو العميل الحالي.');
@@ -59,7 +63,17 @@ trait TaskCustomerCorrection
                 abort_unless($changed === 1, 409, self::CHANGED_SCOPE);
                 Audit::record($actor, 'tasks', 'tasks', (string) $id, 'correct-customer', $before, $after, $tx);
             }
-            return $after + array_intersect_key($preview, array_flip(['taskId', 'packageId', 'roots', 'branches']));
+            foreach ($drafts as $id => $version) {
+                $changed = Invoice::whereKey((string) $id)->where('version', $version)
+                    ->where('data->finance21->status', 'draft')->update([
+                        'customer_id' => $after['customerId'], 'data->customer' => $name,
+                        'data->finance21->partyId' => $after['customerId'], 'data->finance21->party' => $name,
+                        'version' => $version + 1,
+                    ]);
+                abort_unless($changed === 1, 409, self::CHANGED_SCOPE);
+                Audit::record($actor, 'accounting', 'invoices', (string) $id, 'correct-customer', $before, $after, $tx);
+            }
+            return $after + array_intersect_key($preview, array_flip(['taskId', 'packageId', 'roots', 'branches', 'draftCount']));
         });
     }
 
@@ -70,7 +84,7 @@ trait TaskCustomerCorrection
         abort_unless(RecordAccess::readable($actor, 'tasks', $task->document(), 'details'), 403);
         abort_if($task->parent_id || !empty($task->data['parentTaskId']) || !empty($task->data['sharedRootTaskId']),
             409, 'افتح المهمة الرئيسية من قسم المهمات لتغيير العميل.');
-        $packageId = $task->data['customerPackageId'] ?? null;
+        $packageId = ($task->data['customerPackageId'] ?? '') ?: null;
         $package = $packageId ? self::find($packageId) : null;
         $source = CustomerWork::taskCustomer($task);
         abort_unless($source && CustomerWork::canReadCustomer($actor, $source->document()), 409, self::CUSTOMER_CONFLICT);
@@ -78,9 +92,7 @@ trait TaskCustomerCorrection
         $customer = $source->data['name'];
         if ($package) {
             abort_unless((string) $package['customerId'] === $customerId, 409, self::CUSTOMER_CONFLICT);
-            abort_if(!empty($package['finishedAt']), 409, 'لا يمكن تغيير عميل باقة منتهية.');
             abort_if((float) ($package['spentAmount'] ?? 0) > 0, 409, self::FUNDED);
-            abort_if(self::invoices([$packageId]), 409, self::BILLED);
             $level = Task::where('data->customerPackageId', $packageId)->get();
         } else {
             $level = [$task];
@@ -116,20 +128,48 @@ trait TaskCustomerCorrection
         }
         abort_unless(isset($versions[$id]), 409, 'المهمة ملغاة أو محذوفة.');
         $ids = array_keys($versions);
-        abort_if(self::hasTaskInvoices($ids, ignoreCancelled: true), 409, self::BILLED);
-        foreach (array_chunk($ids, 400) as $chunk) {
-            abort_if(Invoice::whereIn('data->finance21->pricedTaskId', array_map('strval', $chunk))
-                ->where(fn ($q) => $q->whereNull('data->finance21->status')->orWhere('data->finance21->status', '!=', 'cancelled'))
-                ->exists(), 409, self::BILLED);
-        }
         abort_if(PublishingPaymentCards::hasTaskFunding($ids), 409, self::FUNDED);
+        $drafts = self::correctionDrafts($versions, $packageId, $customerId, $customer);
         $preview = [
             'taskId' => $id, 'version' => $task->version, 'customerId' => $customerId, 'customer' => $customer,
             'packageId' => $packageId, 'packageNumber' => $package['number'] ?? null, 'packageName' => $package['name'] ?? null,
-            'roots' => $roots, 'branches' => count($versions) - $roots,
+            'roots' => $roots, 'branches' => count($versions) - $roots, 'draftCount' => count($drafts),
         ];
-        $preview['previewKey'] = R19Store::hash([$actor->id, $preview, $package['_version'] ?? null, $versions]);
-        return [$preview, $package, $versions];
+        $preview['previewKey'] = R19Store::hash([$actor->id, $preview, $package['_version'] ?? null, $versions, $drafts]);
+        return [$preview, $package, $versions, $drafts];
+    }
+
+    /** Only unissued drafts wholly owned by the selected work can follow its customer. */
+    private static function correctionDrafts(array $versions, ?string $packageId, string $customerId, string $customer): array
+    {
+        $drafts = [];
+        foreach (array_chunk(array_keys($versions), 100) as $index => $ids) {
+            $query = self::invoicesReferencingTasks($ids)
+                ->orWhereIn('data->finance21->pricedTaskId', array_map('strval', $ids));
+            if ($index === 0 && $packageId) $query->orWhere('data->finance21->customerPackageId', $packageId);
+            foreach ($query->get() as $invoice) {
+                $data = $invoice->data;
+                $doc = $data['finance21'];
+                $status = $doc['status'] ?? null;
+                if ($status === 'cancelled' || isset($drafts[$invoice->id])) continue;
+                abort_if($status === 'posted' || !empty($doc['postedAt']), 409, self::BILLED);
+                abort_if($status === 'review', 409, 'الفاتورة قيد المراجعة. أعدها إلى مسودة قبل تغيير العميل.');
+                $linked = $doc['taskIds'] ?? [];
+                abort_unless($status === 'draft' && ($doc['kind'] ?? null) === 'customer'
+                    && !$invoice->quotation_id && empty($data['source']) && empty($doc['sourceId']) && empty($doc['opening22'])
+                    && (string) $invoice->customer_id === $customerId && (string) ($doc['partyId'] ?? '') === $customerId
+                    && ($data['customer'] ?? null) === $customer && ($doc['party'] ?? null) === $customer
+                    && ($doc['customerPackageId'] ?? null) === $packageId
+                    && (!isset($doc['pricedTaskId']) || (!$packageId && $linked === [$doc['pricedTaskId']]))
+                    && is_array($linked) && array_is_list($linked) && $linked, 409, self::CHECK_DRAFT);
+                foreach ($linked as $key) {
+                    abort_unless((is_string($key) || is_int($key)) && isset($versions[$key]), 409, self::CHECK_DRAFT);
+                }
+                FinanceRules::lockDate($doc['date'] ?? '');
+                $drafts[$invoice->id] = $invoice->version;
+            }
+        }
+        return $drafts;
     }
 
     private static function guardCustomerDocuments(Task $row, array $data): void
@@ -137,10 +177,9 @@ trait TaskCustomerCorrection
         abort_if($row->quotation_id || !empty($data['salesOrderId']) || !empty($data['salesOrderNo']),
             409, 'المهمة مرتبطة بأمر مبيعات. راجع العميل في أمر المبيعات أولاً.');
         abort_if(!empty($data['finance21InvoiceId']) || !empty($data['finance21ExternalInvoice'])
-            || in_array($data['pricingStatus'] ?? '', ['pending', 'approved', 'free'], true)
-            || array_intersect([$row->status, $data['status'] ?? ''], [
-                'invoiced', 'awaiting_invoice', 'archived', 'archived_invoiced', 'archived_no_invoice',
-            ]), 409, self::BILLED);
+            || array_intersect([$row->status, $data['status'] ?? ''], ['invoiced', 'archived_invoiced']), 409, self::BILLED);
+        abort_if(array_intersect([$row->status, $data['status'] ?? ''], ['archived', 'archived_no_invoice']),
+            409, 'لا يمكن نقل مهمة مؤرشفة.');
         $receipts = [$data['socialFlow'] ?? [], $data['followUp'] ?? [], $data['pendingPublication'] ?? []];
         foreach ($data['history'] ?? [] as $event) {
             if (isset($event['previousPublication'])) $receipts[] = $event['previousPublication'];

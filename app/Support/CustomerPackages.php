@@ -251,16 +251,22 @@ final class CustomerPackages
         abort_if(self::hasTaskInvoices($ids, $billing), 409, 'إحدى مهام الباقة مرتبطة بفاتورة.');
     }
 
+    private static function invoicesReferencingTasks(array $ids): Builder
+    {
+        return Invoice::where(function (Builder $query) use ($ids) {
+            foreach ($ids as $id) {
+                $query->orWhereJsonContains('data->finance21->taskIds', (string) $id);
+                if (is_int($id)) $query->orWhereJsonContains('data->finance21->taskIds', $id);
+            }
+        });
+    }
+
     /** Draft invoices may reference a task before its own status changes. */
     public static function hasTaskInvoices(array $ids, bool $ignoreCancelled = false): bool
     {
         foreach (array_chunk($ids, 100) as $chunk) {
-            $linked = Invoice::where(function (Builder $query) use ($chunk) {
-                foreach ($chunk as $id) {
-                    $query->orWhereJsonContains('data->finance21->taskIds', (string) $id);
-                    if (is_int($id)) $query->orWhereJsonContains('data->finance21->taskIds', $id);
-                }
-            })->when($ignoreCancelled, fn (Builder $q) => $q->where(fn (Builder $states) =>
+            $linked = self::invoicesReferencingTasks($chunk)
+                ->when($ignoreCancelled, fn (Builder $q) => $q->where(fn (Builder $states) =>
                 $states->whereNull('data->finance21->status')->orWhere('data->finance21->status', '!=', 'cancelled')))->exists();
             if ($linked) return true;
         }
