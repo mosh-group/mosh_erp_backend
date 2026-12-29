@@ -5,6 +5,8 @@ use Illuminate\Support\Arr;
 
 class RecordAccess
 {
+    private const SALES_PRINT_FAMILIES = ['عرض مبيعات','عقد مبيعات','quotation','sales','service-contract'];
+
     public static function own(User $u, array $d): bool {
         return $u->employee_id && (string)($d['employeeId']??$d['assigneeId']??'')===(string)$u->employee_id;
     }
@@ -14,6 +16,7 @@ class RecordAccess
             && !ManagerTaskDistribution::awaitingDelegate($d);
     }
     public static function module(string $resource, array $d=[]): string {
+        if ($resource==='print-layouts' && in_array($d['family'] ?? '', self::SALES_PRINT_FAMILIES, true)) return 'sales';
         if ($resource==='tasks') return User::departmentApp($d['department']??'tasks');
         if ($resource==='support-requests') return ($d['type']??'')==='logistics'?'logistics':'purchases';
         return config('mosh.spec.resources.'.$resource.'.module','');
@@ -217,8 +220,8 @@ class RecordAccess
     }
     public static function printFamily(User $u,string $family,string $action='edit'): bool {
         if ($u->root()||$u->globalPermission('systemCustomization')) return true;
+        if (in_array($family, self::SALES_PRINT_FAMILIES, true)) return $u->allows('sales', $action);
         $module=match($family) {
-            'عرض مبيعات','quotation','sales','service-contract' => 'sales',
             'قسيمة راتب','كشف رواتب','employment-contract','payroll','payslip','hr' => 'hr',
             default => 'accounting',
         };
