@@ -5,7 +5,7 @@ namespace App\Support;
 use App\Models\{Customer, Setting, User};
 use App\Services\R34\CommandContext;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\{Crypt, DB};
+use Illuminate\Support\Facades\{Crypt, DB, Validator};
 
 /** Sales and Marketing share a contact card independently from the customer's operational records. */
 final class CustomerContacts
@@ -56,7 +56,7 @@ final class CustomerContacts
         return ($customer->data['customerPrivate'] ?? false) === true;
     }
 
-    /** Ordinary create is name-only for a private customer. Later transitions require the dedicated card. */
+    /** A private creation may include master-card details. Later privacy changes require the dedicated card. */
     public static function masterInput(User $user, ?array $old, array $input): array
     {
         if (!array_key_exists('customerPrivate', $input)) return $input;
@@ -64,11 +64,29 @@ final class CustomerContacts
         abort_unless(is_bool($private), 422, 'قيمة إخفاء معلومات العميل غير صالحة.');
         if ($old === null && $private) {
             abort_unless(self::canManagePrivacy($user), 403, 'إخفاء معلومات العميل متاح لمدير المبيعات فقط.');
-            return Arr::only($input, ['id', 'name', 'customerPrivate']);
+            // Keep the existing public name-only creation; the ordinary validation and write also receive the private fields.
+            $privateFields = array_diff(Records::spec('customers')['fields'], self::SHARED);
+            $input = Arr::only($input, ['id', 'name', 'customerPrivate', ...$privateFields]);
+            $textFields = array_diff($privateFields, ['industryBranches', 'secondaryContacts', 'paymentDays']);
+            Validator::make($input, array_fill_keys($textFields, 'nullable|string') + [
+                'secondaryContacts' => 'sometimes|array|list|max:50',
+                'secondaryContacts.*' => 'array:'.implode(',', self::OTHER),
+                'secondaryContacts.*.jobTitle' => 'nullable|string|max:200',
+                'secondaryContacts.*.phone' => 'nullable|string|max:60',
+                'secondaryContacts.*.whatsapp' => 'nullable|string|max:60',
+            ])->validate();
+            return $input;
         }
         abort_if($private !== ($old['customerPrivate'] ?? false), 403, 'غيّر الخصوصية من بطاقة التواصل.');
         unset($input['customerPrivate']);
         return $input;
+    }
+
+    /** Called under the record transaction, after validation and before any public projection. */
+    public static function sealCreation(Customer $customer, array $validated): array
+    {
+        self::store($customer, true, Arr::except($validated, self::SHARED), '', 0);
+        return Arr::only($validated, self::SHARED);
     }
 
     /** Applies also to generic transactions, undo, and other model writers. */
