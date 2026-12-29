@@ -90,6 +90,8 @@ Route::prefix('api')->group(function () {
         Route::get('notification-push/subscription', [WebPushSubscriptionController::class, 'show']);
         Route::post('notification-push/subscription', [WebPushSubscriptionController::class, 'store'])->middleware('throttle:20,1');
         Route::delete('notification-push/subscription', [WebPushSubscriptionController::class, 'destroy'])->middleware('throttle:20,1');
+        Route::get('ui/sales-stationery', [\App\Http\Controllers\SalesStationeryController::class, 'show']);
+        Route::put('ui/sales-stationery', [\App\Http\Controllers\SalesStationeryController::class, 'update'])->middleware('throttle:12,1,sales-stationery:');
         Route::get('ui/branding',[\App\Http\Controllers\R35BrandingController::class,'show']);
         Route::put('ui/branding',[\App\Http\Controllers\R35BrandingController::class,'update'])->middleware('throttle:12,1');
         Route::post('auth/logout',[AuthController::class,'logout']);
