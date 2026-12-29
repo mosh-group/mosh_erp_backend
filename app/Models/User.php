@@ -1,7 +1,8 @@
 <?php
 namespace App\Models;
 
-use App\Support\{AccountAccess, DepartmentManagers, SocialDepartments, SocialSubtaskFlow};
+use App\Services\R34\Hierarchy;
+use App\Support\{AccountAccess, DepartmentManagers, R19HrAccess, SocialDepartments, SocialSubtaskFlow};
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Foundation\Auth\User as LaravelUser;
@@ -231,6 +232,27 @@ class User extends LaravelUser implements Authenticatable
             && $this->allows('sales', 'view') && $this->allows('sales', 'edit') && $this->allows('sales', 'create');
     }
 
+    /** Private inventory and offers. The two positions come from the reporting hierarchy,
+     * never department management, acting assignments, role names or module grants. */
+    public function canManageSalesBoards(): bool
+    {
+        if ($this->primaryAdmin()) return true;
+        if (!$this->active || $this->must_change || !$this->employee_id) return false;
+
+        $employeeId = (string) $this->employee_id;
+        $hierarchy = Hierarchy::get();
+        if (!in_array($employeeId, [$hierarchy['generalManagerId'], $hierarchy['executiveId']], true)) {
+            return false;
+        }
+
+        // A missing or ambiguous link must not authorize any login for this position.
+        $account = Hierarchy::userFor($employeeId);
+        if (!$account || !$account->is($this) || $account->must_change) return false;
+        $employee = $account->employee;
+        return $employee && R19HrAccess::activeEmployee($employee)
+            && empty($employee->data['archivedAt']) && empty($employee->data['deletedAt']);
+    }
+
     public function completedPackageTasksOnly(): bool
     {
         return data_get($this->data, 'globalOverrides.completedPackageTasksOnly') === true;
@@ -316,6 +338,7 @@ class User extends LaravelUser implements Authenticatable
             'canCreateGeneralTask'=>$this->canCreateGeneralTask(),
             'generalTaskDefault'=>$this->generalTaskDefault(),
             'taskCreationDepartments'=>null, // Standard creation mode, including on older clients.
+            'canManageSalesBoards'=>$this->canManageSalesBoards(),
             'canBillSalesTasks'=>$this->canBillSalesTasks(),
             'canSetTaskPrice'=>\App\Support\TaskPricing::canPropose($this),
             'canApproveTaskPricing'=>\App\Support\TaskPricing::canApprove($this),

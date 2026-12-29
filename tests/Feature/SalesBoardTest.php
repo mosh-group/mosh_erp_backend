@@ -1,0 +1,274 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\{Employee, Setting, User};
+use App\Services\R34\Hierarchy;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\{Http, Schema};
+use Tests\TestCase;
+
+final class SalesBoardTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const API = '/api/sales/boards';
+    private const HOST = 'http://127.0.0.1:8765';
+
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->assertTrue(app()->environment('testing'));
+        $this->assertEmpty(config('database.connections.sqlite.url'));
+        $this->assertSame('sqlite', config('database.default'));
+        $this->assertSame(':memory:', config('database.connections.sqlite.database'));
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->seed();
+        config(['services.sales_boards.driver' => 'proxy', 'services.sales_boards.password' => '']);
+        Http::preventStrayRequests();
+    }
+
+    private function account(string $id, string $role = 'role_employee', string $department = 'الإدارة', array $data = []): User
+    {
+        Employee::create(['id' => $id, 'department' => $department, 'version' => 1,
+            'data' => ['name' => $id, 'department' => $department, 'active' => true]]);
+        return User::create(['id' => 'board-'.$id, 'employee_id' => $id, 'username' => $id,
+            'name' => $id, 'password' => 'Fixture-only12!', 'role_id' => $role, 'is_root' => $role === 'app_programmer',
+            'department' => $department, 'active' => true, 'must_change' => false,
+            'auth_version' => 1, 'version' => 1, 'data' => $data])->refresh();
+    }
+
+    private function login(User $user): void
+    {
+        $this->actingAs($user)->withSession(['auth_version' => 1, 'last_activity' => time()]);
+    }
+
+    private function appoint(?User $general, ?User $executive): void
+    {
+        Setting::updateOrCreate(['id' => Hierarchy::KEY], ['version' => 1, 'value' => [
+            'enabled' => true, 'generalManagerId' => $general?->employee_id ?? '',
+            'executiveId' => $executive?->employee_id ?? '',
+        ]]);
+    }
+
+    private function assertDenied(User $user): void
+    {
+        $this->login($user);
+        $this->assertFalse($user->canManageSalesBoards());
+        $this->assertFalse($user->document()['canManageSalesBoards']);
+        $this->getJson(self::API.'/state')->assertForbidden();
+        $this->putJson(self::API.'/state', ['revision' => 1])->assertForbidden();
+        $this->getJson(self::API.'/revision')->assertForbidden();
+        $this->postJson(self::API.'/media')->assertForbidden();
+        $this->getJson(self::API.'/media/'.str_repeat('a', 48))->assertForbidden();
+    }
+
+    public function test_only_the_three_designated_accounts_can_open_the_boards(): void
+    {
+        Http::fake([self::HOST.'/api/revision' => Http::response(['revision' => 4])]);
+        $admin = $this->account('mosh_admin', 'app_programmer');
+        $admin->update(['employee_id' => null]);
+        $general = $this->account('gm', 'role_admin');
+        $exec = $this->account('exec', 'role_employee', 'الإدارة',
+            ['moduleOverrides' => ['sales' => ['view' => false]]]);
+        $this->appoint($general, $exec);
+        foreach ([$admin, $general, $exec] as $user) {
+            $this->login($user);
+            $this->assertTrue($user->canManageSalesBoards());
+            $this->assertTrue($user->document()['canManageSalesBoards']);
+            $this->getJson(self::API.'/revision')->assertOk()->assertJsonPath('data.revision', 4);
+            foreach (['active' => false, 'must_change' => true] as $key => $value) {
+                $blocked = clone $user;
+                $blocked->$key = $value;
+                $this->assertFalse($blocked->canManageSalesBoards());
+            }
+        }
+        Http::assertSentCount(3);
+    }
+
+    public function test_guests_sales_managers_extra_admins_and_employees_are_denied_even_with_full_sales_rights(): void
+    {
+        Http::fake();
+        $this->getJson(self::API.'/state')->assertUnauthorized();
+        $this->appoint($this->account('gm', 'role_admin'), $this->account('exec'));
+        $manager = $this->account('manager', 'role_manager', 'المبيعات', [
+            'moduleOverrides' => ['sales' => array_fill_keys(['view','list','details','create','edit','delete','approve'], true)],
+            'canManageSalesBoards' => true,
+        ]);
+        Setting::updateOrCreate(['id' => 'department-managers'], [
+            'value' => ['المبيعات' => $manager->employee_id], 'version' => 1,
+        ]);
+        $this->assertTrue($manager->manages('المبيعات'));
+        $this->assertDenied($manager);
+        $this->assertDenied($this->account('other_root', 'app_programmer'));
+        $this->assertDenied($this->account('other_admin', 'role_admin'));
+        $this->assertDenied($this->account('staff', 'role_employee', 'المبيعات', ['taskScope' => 'mine']));
+        Http::assertNothingSent();
+    }
+
+    public function test_assignments_are_required_and_revoked_immediately(): void
+    {
+        Http::fake();
+        $gm = $this->account('gm', 'role_admin');
+        $exec = $this->account('exec');
+        $this->assertDenied($gm);
+        $this->assertDenied($exec);
+        $this->appoint($gm, $exec);
+        $this->assertTrue($gm->canManageSalesBoards());
+        $this->assertTrue($exec->canManageSalesBoards());
+        $this->appoint($this->account('next_gm'), $this->account('next_exec'));
+        $this->assertDenied($gm);
+        $this->assertDenied($exec);
+        Http::assertNothingSent();
+    }
+
+    public function test_inactive_or_archived_employees_cannot_use_an_active_login(): void
+    {
+        Http::fake();
+        $gm = $this->account('gm');
+        $exec = $this->account('exec');
+        $this->appoint($gm, $exec);
+        $gm->employee->update(['data' => ['active' => false]]);
+        $exec->employee->update(['data' => ['active' => true, 'archivedAt' => '2026-01-01']]);
+        $this->assertDenied($gm->fresh());
+        $this->assertDenied($exec->fresh());
+        $gm->employee->update(['data' => ['active' => true, 'deletedAt' => '2026-01-01']]);
+        $this->assertDenied($gm->fresh());
+        Http::assertNothingSent();
+    }
+
+    public function test_ambiguous_legacy_links_fail_closed_for_both_users(): void
+    {
+        Http::fake();
+        $exec = $this->account('exec');
+        $other = $this->account('other');
+        $this->appoint(null, $exec);
+        // Reproduce an inconsistent legacy import only in the isolated in-memory SQLite test transaction.
+        Schema::table('users', fn (Blueprint $table) => $table->dropUnique(['employee_id']));
+        $other->update(['employee_id' => $exec->employee_id]);
+        $this->assertDenied($exec);
+        $this->assertDenied($other);
+        Http::assertNothingSent();
+    }
+
+    public function test_state_read_and_lost_update_preserve_shape_and_origin(): void
+    {
+        $general = $this->account('gm', 'role_admin');
+        $this->appoint($general, null);
+        $this->login($general);
+        Http::fake([self::HOST.'/api/state' => Http::sequence()
+            ->push(['revision' => 3, 'map' => (object) [], 'boards' => []])
+            ->push(['error' => 'stale'], 409)]);
+        $response = $this->getJson(self::API.'/state')->assertOk()->assertJsonPath('data.revision', 3);
+        $this->assertIsObject(json_decode($response->getContent())->data->map);
+        $input = '{"revision":2,"map":{},"label":"  x  "}';
+        $this->call('PUT', self::API.'/state', [], [], [], ['CONTENT_TYPE' => 'application/json',
+            'HTTP_ACCEPT' => 'application/json'], $input)->assertConflict();
+        Http::assertSent(fn (Request $request) => $request->method() === 'PUT'
+            && $request->hasHeader('Origin', self::HOST) && !$request->hasHeader('X-Forwarded-For')
+            && !$request->hasHeader('Cookie') && $request->body() === $input);
+    }
+
+    public function test_media_upload_and_private_download_are_binary_and_bounded(): void
+    {
+        $executive = $this->account('exec');
+        $this->appoint(null, $executive);
+        $this->login($executive);
+        $jpg = "\xff\xd8\xff\x00\xff\xd9";
+        $path = '/media/'.str_repeat('a', 48);
+        Http::fake([self::HOST.'/api/media' => Http::response(['url' => $path]),
+            self::HOST.$path => Http::response($jpg, 200, ['Content-Type' => 'image/jpeg'])]);
+        $this->call('POST', self::API.'/media', [], [], [], ['CONTENT_TYPE' => 'application/octet-stream'],
+            $jpg)->assertOk()->assertJsonPath('data.url', $path);
+        Http::assertSent(fn (Request $request) => $request->hasHeader('Content-Type', 'image/jpeg')
+            && $request->body() === $jpg && $request->hasHeader('Origin', self::HOST));
+        $download = $this->get(self::API.$path)->assertOk()->assertHeader('Content-Type', 'image/jpeg');
+        $this->assertSame($jpg, $download->getContent());
+        $this->getJson(self::API.'/media/not-a-key')->assertNotFound();
+        Http::assertSentCount(2);
+    }
+
+    public function test_service_auth_failure_does_not_end_the_erp_session(): void
+    {
+        $this->login($this->account('mosh_admin', 'app_programmer'));
+        Http::fake([self::HOST.'/api/revision' => Http::response(['error' => 'sensitive'], 401)]);
+        $this->getJson(self::API.'/revision')->assertStatus(502)->assertDontSee('sensitive');
+        $this->assertAuthenticated();
+    }
+
+    public function test_unprivileged_requests_do_not_initialize_private_storage(): void
+    {
+        config(['services.sales_boards.driver' => 'embedded']);
+        $disk = \Illuminate\Support\Facades\Storage::fake('local');
+        $api = '/api/public/sales-boards/';
+        $token = str_repeat('4', 64);
+        $this->getJson($api.'ready')->assertExactJson(['ready' => true])->assertOk();
+        $this->postJson($api.'offer', ['token' => $token])->assertNotFound();
+        $this->postJson($api.'image', ['token' => $token, 'index' => 0])->assertNotFound();
+        $this->postJson($api.'submit', ['token' => $token, 'selected' => [0], 'itemCount' => 1])->assertNotFound();
+        $this->postJson($api.'offer?token='.$token, [])->assertNotFound();
+        $this->getJson(self::API.'/state')->assertUnauthorized();
+        $this->assertDenied($this->account('sales_lead', 'role_manager', 'المبيعات'));
+        $disk->assertMissing('sales-boards/mosh.sqlite3');
+    }
+
+    public function test_embedded_offers_are_scoped_and_preserve_selections_and_revisions(): void
+    {
+        config(['services.sales_boards.driver' => 'embedded']);
+        $disk = \Illuminate\Support\Facades\Storage::fake('local');
+        $api = '/api/public/sales-boards/';
+        $this->login($this->account('mosh_admin', 'app_programmer'));
+        $read = fn () => json_decode($this->getJson(self::API.'/state')->assertOk()->getContent())->data;
+        $state = $read();
+        $disk->assertExists('sales-boards/mosh.sqlite3');
+        $this->assertSame('erp', $state->publicBase);
+        $this->assertSame([], $state->boards);
+        $this->assertSame('mu', $state->companies[0]->id);
+        $this->assertSame(14, $state->companies[0]->days);
+        $this->assertIsObject($state->manual);
+        $jpg = "\xff\xd8\xff".str_repeat("test\0", 240000)."\xff\xd9";
+        $photo = $this->call('POST', self::API.'/media', [], [], [], [
+            'CONTENT_TYPE'=>'image/jpeg','HTTP_X_MOSH_ACCOUNT'=>'board-mosh_admin',
+        ], $jpg)->assertOk()->json('data.url');
+        $this->assertSame($jpg, $this->get(self::API.$photo)->assertOk()->getContent());
+        $state->boards = [['id' => 'demo', 'company' => 'mu', 'code' => 'TEST1', 'ref' => 'secret-ref',
+            'size' => '6 × 3', 'paired' => true, 'note' => 'private note', 'publicNote' => 'public note',
+            'faces' => [['id'=>'f1','label'=>'North','image'=>$photo],['id'=>'f2','label'=>'South']]]];
+        $token = str_repeat('a', 64);
+        $items = array_map(fn ($face) => ['face'=>$face,'start'=>'2027-01-01','end'=>'2027-01-14'], ['f1','f2']);
+        $state->offers = [['id'=>'demo-offer', 'client'=>'QA', 'token'=>$token, 'fields'=>['code','image','note','period'],
+            'selected'=>[], 'submitted'=>'', 'closed'=>false, 'items'=>$items]];
+        $save = fn ($state) => $this->call('PUT', self::API.'/state', [], [], [], [
+            'CONTENT_TYPE'=>'application/json', 'HTTP_X_MOSH_ACCOUNT'=>'board-mosh_admin',
+        ], json_encode($state, JSON_THROW_ON_ERROR));
+        $save($state)->assertOk()->assertJsonPath('data.revision', 1);
+        $save($state)->assertConflict();
+        $this->getJson(self::API.'/revision')->assertJsonPath('data.revision', 1);
+        $this->postJson($api.'offer', ['token'=>str_repeat('b',64)])->assertNotFound();
+        $this->postJson($api.'offer', compact('token'))->assertOk()->assertJsonPath('items.0.note','public note')
+            ->assertJsonPath('items.0.paired',true)->assertDontSee('private note')->assertDontSee('secret-ref')
+            ->assertDontSee('companies')->assertDontSee('quotes')->assertDontSee('bookings');
+        $this->postJson($api.'image', compact('token')+['index'=>1])->assertNotFound();
+        $this->postJson($api.'image', compact('token')+['index'=>-1])->assertNotFound();
+        $image = $this->postJson($api.'image', compact('token')+['index'=>0])->assertOk()->assertHeader('Content-Type','image/jpeg');
+        $this->assertSame($jpg, $image->getContent());
+        $this->postJson($api.'submit', compact('token')+['selected'=>[0],'itemCount'=>2])->assertBadRequest();
+        $submit = fn () => $this->postJson($api.'submit', ['token'=>$token]+['selected'=>[0,1],'itemCount'=>2]);
+        $submit()->assertOk();
+        $submit()->assertConflict();
+        $saved = $read();
+        $this->assertSame(2, $saved->revision);
+        $this->assertSame([0,1], $saved->offers[0]->selected);
+        $this->assertSame([], $saved->bookings);
+        $saved->offers[0]->closed = true;
+        $save($saved)->assertOk();
+        $this->postJson($api.'offer', compact('token'))->assertStatus(410);
+        $this->postJson($api.'image', compact('token')+['index'=>0])->assertStatus(410);
+        $submit()->assertStatus(410);
+    }
+}

@@ -5,6 +5,7 @@ use App\Http\Controllers\WebPushSubscriptionController;
 use App\Http\Controllers\PublishingCalendarController;
 use App\Http\Controllers\PublishingPaymentCardController;
 use App\Http\Controllers\PackagePromotionCardController;
+use App\Http\Controllers\SalesBoardController;
 use App\Http\Controllers\CompanyFollowupController;
 use App\Http\Controllers\CustomerPackageController;
 use App\Http\Controllers\CustomerContactController;
@@ -31,6 +32,13 @@ Route::prefix('api')->group(function () {
         require __DIR__.'/r34.php';
         require __DIR__.'/r34_facebook.php';
         require __DIR__.'/system_changes.php';
+        Route::prefix('sales/boards')->controller(SalesBoardController::class)->group(function () {
+            Route::get('state', 'state');
+            Route::put('state', 'save');
+            Route::get('revision', 'revision');
+            Route::post('media', 'upload');
+            Route::get('media/{id}', 'image')->where('id', '[a-f0-9]{48}');
+        });
         Route::prefix('company-followup')->controller(CompanyFollowupController::class)->group(function () {
             Route::get('periods', 'periods');
             $period = ['year' => '[0-9]{1,4}', 'month' => '[0-9]{1,2}'];

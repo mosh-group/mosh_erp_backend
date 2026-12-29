@@ -47,6 +47,11 @@ return [
         'secret' => env('SPARKPOST_SECRET'),
     ],
 
+    'sales_boards' => [
+        'driver' => env('MOSH_BOARDS_DRIVER', 'embedded'),
+        'password' => env('MOSH_STAFF_PASSWORD', ''),
+    ],
+
     'stripe' => [
         'model' => User::class,
         'key' => env('STRIPE_KEY'),

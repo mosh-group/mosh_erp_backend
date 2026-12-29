@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 EXPECTED = {
     'AccountAccessTest': 7,
+    'SalesBoardTest': 10,
     'PersistentAccountSessionTest': 3,
     'BackgroundNotificationSessionTest': 3,
     'BootstrapScopeTest': 1,
