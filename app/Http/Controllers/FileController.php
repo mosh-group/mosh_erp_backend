@@ -141,12 +141,20 @@ class FileController extends Controller
         $id = (string) Str::ulid();
         $directory = 'attachments/'.$user->id;
         $path = $directory.'/'.$id;
+        $directoryPath = $disk->path($directory);
+        // A provisioned directory may be writable by PHP without being owned by PHP.
+        if (!is_dir($directoryPath) && !@mkdir($directoryPath, 0700, true)) {
+            $failure = error_get_last();
+            clearstatcache(true, $directoryPath);
+            if (!is_dir($directoryPath)) {
+                throw new \RuntimeException($failure['message'] ?? 'Unable to create the attachment directory.');
+            }
+        }
         // The upload and published path usually share a volume. Publishing a
         // second name for the same file keeps the source available for retry.
-        abort_unless($disk->makeDirectory($directory),503,'تعذر إنشاء مجلد المرفقات.');
         try {
-            if (!@link($source,$disk->path($path))) {
-                $this->assertRoomForCopy($upload['size'],$disk->path($directory));
+            if (!function_exists('link') || !@link($source,$disk->path($path))) {
+                $this->assertRoomForCopy($upload['size'],$directoryPath);
                 abort_unless($file->storeAs($directory,$id,'local'),503,'تعذر حفظ الملف.');
             }
 

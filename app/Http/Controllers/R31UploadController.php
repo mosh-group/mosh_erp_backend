@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Services\R31\ChunkStorage;
 use App\Support\PrivateHrFiles;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
@@ -22,8 +23,18 @@ final class R31UploadController extends Controller
         } catch (\DomainException $e) {
             abort(422,$e->getMessage());
         } catch (\RuntimeException $e) {
+            if ($e instanceof HttpExceptionInterface && $e->getStatusCode() < 500) throw $e;
+            // SQL exception messages can contain bound values, including private filenames.
+            $details = $e instanceof \PDOException
+                ? ['sql_state' => $e->errorInfo[0] ?? $e->getCode(), 'driver_code' => $e->errorInfo[1] ?? null]
+                : ['reason' => $e->getMessage()];
+            Log::error('Attachment upload failed', [
+                'operation' => request()->route()?->getActionMethod(),
+                'upload_id' => request()->route('id'),
+                'exception_type' => $e::class,
+            ] + $details);
             if ($e instanceof HttpExceptionInterface) throw $e;
-            abort(503,'تعذر حفظ المرفق على الخادم؛ راجع مساحة التخزين وصلاحيات مجلد المرفقات.');
+            abort(503,'تعذر حفظ الملف.');
         }
     }
 
