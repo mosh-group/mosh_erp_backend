@@ -118,10 +118,13 @@ final class CustomerContactsTest extends TestCase
         $this->assertSame(1, $this->customer->fresh()->version);
     }
 
-    public function test_only_the_designated_sales_manager_can_create_name_only_or_toggle_privacy_even_for_root(): void
+    public function test_private_creation_keeps_the_existing_permissions_and_seals_initial_details(): void
     {
         $create = ['id' => 'private', 'name' => 'Private client', 'customerPrivate' => true,
-            'industry' => 'discard', 'industryBranches' => ['1-4'], 'phone' => 'discard'];
+            'industry' => 'sealed-industry', 'industryBranches' => ['1-4'], 'phone' => 'sealed-phone',
+            'address' => 'sealed-address', 'notes' => 'sealed-notes', 'taxNumber' => 'sealed-tax',
+            'secondaryContacts' => [['name' => 'sealed-contact', 'phone' => 'sealed-mobile']],
+            'marketingProfile' => ['surveyName' => 'sealed-survey'], 'archiveHistory' => [['note' => 'sealed-note']]];
         foreach ([$this->sales, $this->marketing, $this->account('other', 'المبيعات', 'role_manager'),
             $this->account('root', 'الإدارة', 'app_programmer'), $this->account('admin', 'الإدارة', 'role_admin')] as $user) {
             $this->login($user);
@@ -131,20 +134,73 @@ final class CustomerContactsTest extends TestCase
         $this->login($this->manager);
         $this->getJson('/api/bootstrap?section=sales')->assertOk()->assertJsonPath('data.user.canManageCustomerPrivacy', true)
             ->assertJsonPath('data.user.canUseCustomerContacts', true);
-        $this->postJson('/api/customers', $create)->assertCreated()->assertJsonPath('data.customerPrivate', true)
+        $key = ['Idempotency-Key' => 'private-create-key'];
+        $result = $this->postJson('/api/customers', $create, $key)->assertCreated()->assertJsonPath('data.customerPrivate', true)
             ->assertJsonMissingPath('data.phone')->assertJsonMissingPath('data.industryBranches');
+        $this->assertSame($result->json('data'), $this->postJson('/api/customers', $create, $key)->assertCreated()->json('data'));
+        $this->postJson('/api/customers', array_replace($create, ['phone' => 'changed']), $key)->assertConflict();
         $customer = Customer::findOrFail('private');
         $this->assertTrue(CustomerContacts::isPrivate($customer));
         $this->assertArrayNotHasKey('industry', $customer->data);
-        $this->getJson(self::API.'?customerId=private')->assertOk()->assertJsonPath('data.phone', '')
-            ->assertJsonMissingPath('data.privateDetails.industry');
-        $created = DB::table('transactions')->where('actor_id', 'manager')->first();
-        $this->assertStringNotContainsString('discard', $created->changes);
+        $this->getJson(self::API.'?customerId=private')->assertOk()->assertJsonPath('data.phone', 'sealed-phone')
+            ->assertJsonPath('data.secondaryContacts.0.phone', 'sealed-mobile')
+            ->assertJsonPath('data.privateDetails.industry', 'sealed-industry')
+            ->assertJsonPath('data.privateDetails.industryBranches.0', '1-4')
+            ->assertJsonPath('data.privateDetails.taxNumber', 'sealed-tax')
+            ->assertJsonMissingPath('data.privateDetails.marketingProfile')
+            ->assertJsonMissingPath('data.privateDetails.archiveHistory');
+        $created = DB::table('transactions')->where('idempotency_key', 'private-create-key')->sole();
+        $this->assertSame(1, $customer->version);
+        $this->login($this->marketing);
+        foreach ([
+            $result->getContent(), $created->changes, $created->response,
+            json_encode($customer->fresh()->data), json_encode(Setting::all()), json_encode(AuditEvent::all()),
+            $this->getJson('/api/bootstrap?section=marketing')->assertOk()->getContent(),
+            $this->getJson(self::API.'?customerId=private')->assertOk()->assertJsonMissingPath('data.phone')->getContent(),
+        ] as $projection) $this->assertStringNotContainsString('sealed-', $projection);
         $this->manager->update(['data' => ['globalOverrides' => ['editCustomers' => true]]]);
         $this->login($this->manager->fresh());
         $this->postJson('/api/transactions/'.$created->id.'/undo', [], ['Idempotency-Key' => 'private-undo'])
             ->assertConflict();
         $this->assertTrue(CustomerContacts::isPrivate($customer->fresh()));
+    }
+
+    public function test_private_name_only_creation_retains_its_defaults_and_private_details_are_validated(): void
+    {
+        $this->login($this->manager);
+        $input = ['id' => 'name-only', 'name' => 'Name only', 'customerPrivate' => true];
+        foreach ([['email' => 'invalid'], ['industryBranches' => ['not-a-code']],
+            ['secondaryContacts' => [['phone' => 'without name']]], ['phone' => ['invalid']]] as $invalid) {
+            $this->postJson('/api/customers', $input + $invalid)->assertUnprocessable();
+        }
+        $this->assertFalse(Customer::whereKey('name-only')->exists());
+        $this->postJson('/api/customers', $input + ['active' => false])->assertCreated()->assertJsonMissingPath('data.active');
+        $this->getJson(self::API.'?customerId=name-only')->assertOk()
+            ->assertJsonPath('data.canManageCustomerPrivacy', true)->assertJsonPath('data.phone', '')
+            ->assertJsonPath('data.privateDetails', []);
+        $this->assertNull(Setting::find('_customer_contacts:'.hash('sha256','name-only')));
+    }
+
+    public function test_private_batched_creation_rolls_back_the_protected_record_and_retries_safely(): void
+    {
+        $this->login($this->manager);
+        $input = ['name' => 'Batch customer', 'customerPrivate' => true, 'address' => 'sealed-batch-address'];
+        $create = ['resource' => 'customers', 'action' => 'create', 'id' => 'batch-client', 'data' => $input];
+        $key = ['Idempotency-Key' => 'private-create-batch'];
+        $setting = '_customer_contacts:'.hash('sha256','batch-client');
+        $this->postJson('/api/transactions', ['operations' => [$create, $create]], $key)->assertConflict();
+        $this->assertFalse(Customer::whereKey('batch-client')->exists());
+        $this->assertFalse(Setting::whereKey($setting)->exists());
+        $this->assertFalse(DB::table('transactions')->where('idempotency_key', 'private-create-batch')->exists());
+        $batch = ['operations' => [$create]];
+        $receipt = $this->postJson('/api/transactions', $batch, $key)->assertOk()->json('data');
+        $this->assertSame($receipt, $this->postJson('/api/transactions', $batch, $key)->assertOk()->json('data'));
+        $this->assertStringNotContainsString('sealed-batch-address', json_encode($receipt));
+        $this->assertSame(1, Setting::findOrFail($setting)->version);
+        $this->getJson(self::API.'?customerId=batch-client')->assertOk()->assertJsonPath('data.privateDetails.address', 'sealed-batch-address');
+        $this->postJson(self::API, ['customerId' => 'batch-client', '_version' => 1, 'customerPrivate' => false])
+            ->assertOk()->assertJsonPath('data.customerPrivate', false);
+        $this->assertSame('sealed-batch-address', Customer::findOrFail('batch-client')->data['address']);
     }
 
     public function test_hiding_moves_all_personal_data_out_of_bootstrap_and_restores_it_without_changing_marketing(): void

@@ -166,6 +166,9 @@ class Records
         }
         if ($resource === 'tasks') DelegatedTaskLog::observe($actor, $old, $new, $tx);
         $row??=new $class(['id'=>(string)$id,'version'=>0]);
+        if ($resource === 'customers' && $action === 'create' && ($new['customerPrivate'] ?? false)) {
+            $new = CustomerContacts::sealCreation($row, $new);
+        }
         $attrs=['data'=>$new,'version'=>$row->version+1,'department'=>$new['department']??$new['sourceDepartment']??null,
             'status'=>is_string($new['status']??null)?$new['status']:null];
         foreach (config('mosh.spec.relations.'.$resource,[]) as $column=>$related) {
