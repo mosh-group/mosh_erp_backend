@@ -1,9 +1,18 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\SalesBoardController;
 use App\Http\Controllers\ZktecoBridgeController;
 use App\Http\Controllers\MarketingSurveyController;
 
+
+// Public reads and selections accept only an offer token in a JSON body.
+Route::prefix('public/sales-boards')->controller(SalesBoardController::class)->group(function () {
+    Route::get('ready', 'ready')->middleware('throttle:6,1,board-ready');
+    Route::post('offer', 'customer')->defaults('operation', 'offer')->middleware('throttle:45,1,board-offer');
+    Route::post('submit', 'customer')->defaults('operation', 'submit')->middleware('throttle:12,1,board-submit');
+    Route::post('image', 'customer')->defaults('operation', 'image')->middleware('throttle:160,1,board-image');
+});
 
 // Stateless capability links. The secret is accepted only in a JSON request body.
 Route::post('public/marketing-survey', [MarketingSurveyController::class, 'preview'])
