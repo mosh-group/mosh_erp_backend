@@ -2,7 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\{AuditEvent, Customer, Employee, Setting, User};
+use App\Models\{AuditEvent, Customer, Employee, Quotation, Setting, User};
 use App\Support\{CustomerContacts, MarketingSurveyLock};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -271,6 +271,64 @@ final class CustomerContactsTest extends TestCase
         $this->change(['customerPrivate' => false], 3)->assertOk();
         $this->assertSame('Revised', $this->customer->fresh()->data['marketingProfile']['surveyName']);
         $this->assertSame('original-phone', $this->customer->fresh()->data['phone']);
+    }
+
+    public function test_private_profile_editor_changes_only_submitted_fields_and_propagates_the_public_name(): void
+    {
+        $this->manager->update(['data' => ['globalOverrides' => ['editCustomers' => true]]]);
+        $this->login($this->manager->fresh());
+        $this->change(['customerPrivate' => true])->assertOk()->assertJsonPath('data.canEditPrivateProfile', true);
+        $quotation = Quotation::create(['id' => 'quote', 'version' => 1, 'data' => ['customer' => 'Customer']]);
+        $patch = ['privateDetails' => ['name' => 'New display', 'address' => 'changed private address',
+            'industryBranches' => ['2-1'], 'deliveryAddress' => 'secret delivery'], 'phone' => 'private-phone'];
+        $this->change($patch, 2)->assertOk()->assertJsonPath('data._version', 3)
+            ->assertJsonPath('data.name', 'New display')->assertJsonPath('data.privateDetails.address', 'changed private address')
+            ->assertJsonPath('data.privateDetails.taxNumber', 'original-tax')->assertJsonPath('data.phone', 'private-phone');
+        $this->assertSame('New display', $quotation->fresh()->data['customer']);
+        $this->change($patch, 2)->assertConflict();
+        $this->change($patch, 3)->assertOk()->assertJsonPath('data._version', 3);
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.privateDetails.industryBranches', ['2-1'])
+            ->assertJsonPath('data.secondaryContacts.0.phone', 'original-mobile');
+        foreach ([$this->customer->fresh()->data, Setting::all(), AuditEvent::all()] as $projection) {
+            $this->assertStringNotContainsString('secret delivery', json_encode($projection));
+            $this->assertStringNotContainsString('private-phone', json_encode($projection));
+        }
+        Customer::create(['id' => 'second', 'version' => 1, 'data' => ['name' => 'Taken']]);
+        $this->change(['privateDetails' => ['name' => ' Taken ', 'address' => 'discarded']], 3)->assertUnprocessable();
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data._version', 3)
+            ->assertJsonPath('data.privateDetails.address', 'changed private address');
+        $this->change(['customerPrivate' => false], 3)->assertOk();
+        $restored = $this->customer->fresh()->data;
+        $this->assertSame('secret delivery', $restored['deliveryAddress']);
+        $this->assertSame('original-tax', $restored['taxNumber']);
+        $this->assertSame('New display', $restored['name']);
+    }
+
+    public function test_private_profile_updates_require_a_private_master_editor_and_reject_unrelated_fields(): void
+    {
+        $this->manager->update(['data' => ['globalOverrides' => ['editCustomers' => false]]]);
+        $this->login($this->manager->fresh());
+        $master = ['privateDetails' => ['address' => 'not-authorized']];
+        $this->change($master)->assertForbidden();
+        $this->change(['customerPrivate' => true])->assertOk()->assertJsonPath('data.canEditPrivateProfile', false);
+        $this->change($master, 2)->assertForbidden();
+        $this->change(['phone' => 'changed contact'], 2)->assertOk();
+        $this->login($this->account('admin_reader', 'الإدارة', 'role_admin'));
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.canViewPrivate', true)
+            ->assertJsonPath('data.canEditPrivateProfile', false)->assertJsonPath('data.phone', 'changed contact');
+        $this->change($master, 3)->assertForbidden();
+        $this->login($this->marketing);
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.canViewPrivate', false)->assertJsonMissingPath('data.privateDetails');
+        $this->change($master, 3)->assertForbidden();
+        $this->manager->update(['data' => ['globalOverrides' => ['editCustomers' => true]]]);
+        $this->login($this->manager->fresh());
+        $this->change($master + ['customerPrivate' => false], 3)->assertForbidden();
+        foreach ([['name' => '  '], ['active' => false], ['customerPrivate' => false], ['marketingProfile' => []],
+            ['industryBranches' => ['invalid']], ['address' => ['unexpected']]] as $invalid) {
+            $this->change(['privateDetails' => $invalid], 3)->assertUnprocessable();
+        }
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data._version', 3)
+            ->assertJsonPath('data.privateDetails.address', 'original-address');
     }
 
     public function test_old_receipts_and_audit_events_do_not_reveal_contact_data_once_hidden(): void

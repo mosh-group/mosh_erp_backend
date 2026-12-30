@@ -6,12 +6,18 @@ use App\Models\{Customer, Setting, User};
 use App\Services\R34\CommandContext;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\{Crypt, DB, Validator};
+use Illuminate\Support\Str;
 
 /** Sales and Marketing share a contact card independently from the customer's operational records. */
 final class CustomerContacts
 {
     private const CONTACT = ['contact', 'jobTitle', 'phone', 'alternatePhone', 'whatsapp', 'email', 'preferredContact'];
     private const OTHER = ['name', 'jobTitle', 'phone', 'whatsapp', 'email'];
+    public const PROFILE_FIELDS = [
+        'name', 'type', 'nameAr', 'nameEn', 'legalName', 'industry', 'industryBranches', 'website',
+        'country', 'city', 'address', 'billingAddress', 'deliveryAddress', 'taxNumber', 'commercialRegister',
+        'paymentTerms', 'currency', 'salesperson', 'source', 'notes',
+    ];
     private const SHARED = [
         'id', 'name', 'customerPrivate', 'marketingProfile', 'active', 'archiveHistory',
         'createdAt', 'createdBy', 'updatedAt', 'updatedBy',
@@ -157,6 +163,7 @@ final class CustomerContacts
             'customerPrivate' => $private, 'canViewPrivate' => $canView,
             'canManageCustomerPrivacy' => $manager,
         ];
+        if ($private) $base['canEditPrivateProfile'] = $manager && $user->customerPermission('edit');
         if ($private && !$canView) return $base;
         $secret ??= self::secret($customer);
         $data = $private ? $secret['details'] : $customer->data;
@@ -193,11 +200,21 @@ final class CustomerContacts
             $private = $input['customerPrivate'] ?? $wasPrivate;
             abort_if($private !== $wasPrivate && !$manager, 403, 'إخفاء معلومات العميل متاح لمدير المبيعات فقط.');
             abort_if($wasPrivate && !$manager, 403, 'تعديل معلومات العميل الخاص متاح لمدير المبيعات فقط.');
+            if (isset($input['privateDetails'])) {
+                abort_unless($wasPrivate && $private && $manager && $editor->customerPermission('edit'),
+                    403, 'لا تملك صلاحية تعديل بيانات العميل الخاصة.');
+            }
             abort_unless($customer->version === (int) $input['_version'], 409, 'تغيّر ملف العميل. حدّث البيانات قبل الحفظ.');
             $secret = self::secret($customer);
             $old = self::card($editor, $customer, $manager, $secret);
             $data = $customer->data + $secret['details'];
             $changed = $private !== $wasPrivate ? ['customerPrivate'] : [];
+            foreach ($input['privateDetails'] ?? [] as $field => $value) {
+                if ($field === 'name') $value = trim($value);
+                if (($data[$field] ?? '') === $value) continue;
+                $data[$field] = $value;
+                $changed[] = $field;
+            }
             foreach (Arr::only($input, self::CONTACT) as $field => $value) {
                 if ($value === $old[$field]) continue;
                 $data[$field] = $value;
@@ -220,11 +237,21 @@ final class CustomerContacts
             abort_if(strlen(json_encode($data, JSON_THROW_ON_ERROR)) > 2 * 1024 * 1024, 413, 'حجم السجل كبير جداً.');
             $details = $private ? Arr::except($data, self::SHARED) : [];
             self::store($customer, $private, $details, $opinion, $secret['_version']);
-            CommandContext::run(self::PRIVACY, (string) spl_object_id($customer), fn () => $customer->update([
-                'data' => $private ? Arr::only($data, self::SHARED) : $data, 'version' => $customer->version + 1,
-            ]));
+            $tx = null;
+            if (in_array('name', $changed, true)) {
+                // The public label uses the same duplicate checks and related-record updates as a normal rename.
+                $tx = (string) Str::ulid();
+                $changes = [Records::change($editor, ['resource' => 'customers', 'action' => 'update',
+                    'id' => $customer->id, 'version' => $customer->version, 'data' => ['name' => $data['name']]], $tx)];
+                BusinessRules::afterTransaction($editor, $changes, $tx);
+                $customer->refresh();
+            } else {
+                CommandContext::run(self::PRIVACY, (string) spl_object_id($customer), fn () => $customer->update([
+                    'data' => $private ? Arr::only($data, self::SHARED) : $data, 'version' => $customer->version + 1,
+                ]));
+            }
             Audit::record($editor, 'sales', 'customer-contacts', $customer->id, 'edit', null,
-                ['fields' => $changed, 'version' => $customer->version]);
+                ['fields' => $changed, 'version' => $customer->version], $tx);
             return self::card($editor, $customer, $manager);
         }, 3);
     }
