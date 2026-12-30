@@ -44,7 +44,7 @@ final class CustomerContacts
 
     public static function canManagePrivacy(User $user): bool
     {
-        if ($user->primaryAdmin()) return true;
+        if (self::canViewPrivate($user)) return $user->customerPermission('edit');
         return $user->active && !$user->must_change && $user->employee_id
             && (DepartmentManagers::coverage()['primary']['المبيعات'] ?? null) === $user->employee_id
             && DepartmentManagers::eligibleEmployee($user->employee) && empty($user->employee->data['deletedAt'])
@@ -54,7 +54,7 @@ final class CustomerContacts
     public static function canViewPrivate(User $user): bool
     {
         return $user->active && !$user->must_change
-            && ($user->root() || $user->role_id === 'role_admin' || self::canManagePrivacy($user));
+            && ($user->role_id === 'role_admin' || $user->primaryAdmin());
     }
 
     public static function isPrivate(Customer $customer): bool
@@ -69,7 +69,7 @@ final class CustomerContacts
         $private = $input['customerPrivate'];
         abort_unless(is_bool($private), 422, 'قيمة إخفاء معلومات العميل غير صالحة.');
         if ($old === null && $private) {
-            abort_unless(self::canManagePrivacy($user), 403, 'إخفاء معلومات العميل متاح لمدير المبيعات فقط.');
+            abort_unless(self::canManagePrivacy($user), 403, 'لا تملك صلاحية إخفاء معلومات العميل.');
             // Keep the existing public name-only creation; the ordinary validation and write also receive the private fields.
             $privateFields = array_diff(Records::spec('customers')['fields'], self::SHARED);
             $input = Arr::only($input, ['id', 'name', 'customerPrivate', ...$privateFields]);
@@ -83,7 +83,7 @@ final class CustomerContacts
             ])->validate();
             return $input;
         }
-        abort_if($private !== ($old['customerPrivate'] ?? false), 403, 'غيّر الخصوصية من بطاقة التواصل.');
+        abort_if($private !== ($old['customerPrivate'] ?? false), 403, 'غيّر الخصوصية من خيار إخفاء المعلومات في بطاقة العميل.');
         unset($input['customerPrivate']);
         return $input;
     }
@@ -102,7 +102,7 @@ final class CustomerContacts
         $wasPrivate = (bool) ($customer->getOriginal('data')['customerPrivate'] ?? false);
         $private = self::isPrivate($customer);
         abort_if($private !== $wasPrivate && !CommandContext::permits(self::PRIVACY, (string) spl_object_id($customer)),
-            403, 'غيّر الخصوصية من بطاقة التواصل.');
+            403, 'غيّر الخصوصية من خيار إخفاء المعلومات في بطاقة العميل.');
         abort_if($private && Arr::except($customer->data, self::SHARED), 403, 'لا يمكن تعديل معلومات عميل خاص من هنا.');
     }
 
@@ -152,18 +152,19 @@ final class CustomerContacts
         return $projected;
     }
 
-    private static function card(User $user, Customer $customer, bool $manager, ?array $secret = null): array
+    private static function card(User $user, Customer $customer, bool $managesPrivacy, ?array $secret = null): array
     {
         $private = self::isPrivate($customer);
-        $canView = $manager || $user->root() || $user->role_id === 'role_admin';
-        $editable = !$private || $manager;
+        $canView = self::canViewPrivate($user);
+        $canChangePrivacy = $managesPrivacy && (!$private || $canView);
+        $editable = !$private || $canChangePrivacy;
         $base = [
             'customerId' => $customer->id, 'name' => $customer->data['name'] ?? $customer->data['nameAr'] ?? '',
             '_version' => $customer->version, 'canEdit' => $editable, 'canEditOpinion' => $editable,
             'customerPrivate' => $private, 'canViewPrivate' => $canView,
-            'canManageCustomerPrivacy' => $manager,
+            'canManageCustomerPrivacy' => $canChangePrivacy,
         ];
-        if ($private) $base['canEditPrivateProfile'] = $manager && $user->customerPermission('edit');
+        if ($private) $base['canEditPrivateProfile'] = $canChangePrivacy;
         if ($private && !$canView) return $base;
         $secret ??= self::secret($customer);
         $data = $private ? $secret['details'] : $customer->data;
@@ -195,18 +196,18 @@ final class CustomerContacts
             abort_unless($editor && $editor->auth_version === $user->auth_version
                 && $editor->employee_id === $user->employee_id && self::allowed($editor), 403);
             $customer = self::customers()->lockForUpdate()->findOrFail($input['customerId']);
-            $manager = self::canManagePrivacy($editor);
+            $managesPrivacy = self::canManagePrivacy($editor);
             $wasPrivate = self::isPrivate($customer);
             $private = $input['customerPrivate'] ?? $wasPrivate;
-            abort_if($private !== $wasPrivate && !$manager, 403, 'إخفاء معلومات العميل متاح لمدير المبيعات فقط.');
-            abort_if($wasPrivate && !$manager, 403, 'تعديل معلومات العميل الخاص متاح لمدير المبيعات فقط.');
+            abort_if($wasPrivate && (!self::canViewPrivate($editor) || !$managesPrivacy), 403, 'تعديل بيانات العميل الخاص أو إظهاره يتطلب صلاحية أدمن مخوّل.');
+            abort_if($private !== $wasPrivate && !$managesPrivacy, 403, 'لا تملك صلاحية إخفاء معلومات العميل.');
             if (isset($input['privateDetails'])) {
-                abort_unless($wasPrivate && $private && $manager && $editor->customerPermission('edit'),
+                abort_unless($wasPrivate && $private,
                     403, 'لا تملك صلاحية تعديل بيانات العميل الخاصة.');
             }
             abort_unless($customer->version === (int) $input['_version'], 409, 'تغيّر ملف العميل. حدّث البيانات قبل الحفظ.');
             $secret = self::secret($customer);
-            $old = self::card($editor, $customer, $manager, $secret);
+            $old = self::card($editor, $customer, $managesPrivacy, $secret);
             $data = $customer->data + $secret['details'];
             $changed = $private !== $wasPrivate ? ['customerPrivate'] : [];
             foreach ($input['privateDetails'] ?? [] as $field => $value) {
@@ -252,7 +253,7 @@ final class CustomerContacts
             }
             Audit::record($editor, 'sales', 'customer-contacts', $customer->id, 'edit', null,
                 ['fields' => $changed, 'version' => $customer->version], $tx);
-            return self::card($editor, $customer, $manager);
+            return self::card($editor, $customer, $managesPrivacy);
         }, 3);
     }
 }
