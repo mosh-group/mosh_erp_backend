@@ -323,10 +323,11 @@ class User extends LaravelUser implements Authenticatable
     public function document(): array
     {
         $data = $this->data ?? [];
-        unset($data['globalOverrides']['personalTaskCreate'], $data['canUseCustomerContacts'], $data['canManageCustomerPrivacy']);
+        unset($data['globalOverrides']['personalTaskCreate'], $data['canUseCustomerContacts'], $data['canManageCustomerPrivacy'], $data['canViewPrivateCustomerDetails']);
         if (request()->user()?->id === $this->id) {
             $data['canUseCustomerContacts'] = \App\Support\CustomerContacts::allowed($this);
             $data['canManageCustomerPrivacy'] = \App\Support\CustomerContacts::canManagePrivacy($this);
+            $data['canViewPrivateCustomerDetails'] = \App\Support\CustomerContacts::canViewPrivate($this);
         }
         return array_merge($data, ['id'=>$this->id,'name'=>$this->name,'username'=>$this->username,
             'roleId'=>$this->role_id,'employeeId'=>$this->employee_id??'','department'=>$this->department,
