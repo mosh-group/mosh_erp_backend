@@ -14,6 +14,7 @@ final class R19Notifications
     private const CIRCULAR_PREFIX = 'r19-administrative-circular:';
     private const ROUTINE_TASK_NOTICE_SOURCE = 'task-transaction-v1';
     private const PACKAGE_DISTRIBUTION = 'customer-package-distribution';
+    private const PACKAGE_REDUCTION = 'customer-package-reduction';
     public const CLIENT_APPROVAL_REMINDER = 'key-account-client-approval';
     private const WORK_ENDING = 'work-delegation-ending';
 
@@ -595,6 +596,19 @@ final class R19Notifications
             }
         }
         $managed = self::managedDepartments($user);
+        foreach (CustomerPackages::pendingReductionReviews($user) as $package) {
+            $request = $package['latestReduction'];
+            $id = self::id(self::PACKAGE_REDUCTION.':'.$user->id.':'.$request['id']);
+            $kind = ['reel' => 'ريلز', 'post' => 'منشورات', 'story' => 'ستوري'][$request['kind']];
+            $result[$id] = [
+                'id' => $id, 'type' => self::PACKAGE_REDUCTION, 'recipientIds' => [$recipient],
+                'source' => $request['requestedBy'], 'sourceId' => $package['id'], 'taskId' => '',
+                'title' => 'طلب تخفيض محتوى الباقة: '.$package['name'],
+                'body' => $kind.' من '.$request['from'].' إلى '.$request['target'].' · '.$request['reason'],
+                'details' => ['number' => $package['number'], 'requestId' => $request['id']],
+                'urgent' => false, 'createdAt' => $request['requestedAt'],
+            ];
+        }
         if (self::canDistributePackages($user, $managed)) {
             // Use the batched progress projection. Once created, each deliverable
             // has its own assignment notice, even if execution is still pending.
@@ -761,6 +775,9 @@ final class R19Notifications
         if (($notice['type'] ?? '') === self::PACKAGE_DISTRIBUTION) {
             return self::addressed($user, $notice) && ($packageManager ?? self::canDistributePackages($user));
         }
+        if (($notice['type'] ?? '') === self::PACKAGE_REDUCTION) {
+            return self::addressed($user, $notice) && TaskPricing::canApprove($user);
+        }
         if (($notice['type'] ?? '') === self::CLIENT_APPROVAL_REMINDER) {
             return self::addressed($user, $notice) && KeyAccountTaskFlow::employee($user) !== null;
         }
@@ -844,7 +861,7 @@ final class R19Notifications
                 && ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE) {
                 $urgentHandoffs[$notice['taskId']] = TaskExecutionClock::epoch($notice['createdAt']);
             }
-            if (in_array($notice['type'] ?? '', [self::PACKAGE_DISTRIBUTION, self::WORK_ENDING], true)) {
+            if (in_array($notice['type'] ?? '', [self::PACKAGE_DISTRIBUTION, self::PACKAGE_REDUCTION, self::WORK_ENDING], true)) {
                 unset($items[$id]);
                 continue;
             }
