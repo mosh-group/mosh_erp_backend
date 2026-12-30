@@ -147,6 +147,9 @@ Route::prefix('api')->group(function () {
         Route::post('customer-packages/{id}/invoice-draft', [CustomerPackageController::class, 'invoiceDraft'])->whereUlid('id');
         Route::post('customer-packages/{id}/finish', [CustomerPackageController::class, 'finish'])->whereUlid('id');
         Route::post('customer-packages/{id}/archive', [CustomerPackageController::class, 'archive'])->whereUlid('id');
+        Route::post('customer-packages/{id}/reductions', [CustomerPackageController::class, 'requestReduction'])->whereUlid('id');
+        Route::post('customer-packages/{id}/reductions/{reductionId}/decision', [CustomerPackageController::class, 'reviewReduction'])
+            ->whereUlid(['id', 'reductionId']);
         Route::prefix('marketing')->controller(MarketingSurveyController::class)->group(function () {
             Route::post('surveys', 'issue')->middleware('throttle:20,1,marketing-surveys');
             Route::get('surveys/status', 'status');

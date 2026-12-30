@@ -41,6 +41,18 @@ final class CustomerPackageController extends Controller
             ->header('Cache-Control', 'private, no-store');
     }
 
+    public function requestReduction(Request $request, string $id): JsonResponse
+    {
+        return $this->ok(CustomerPackages::requestReduction($request->user(), $id, $request->all()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public function reviewReduction(Request $request, string $id, string $reductionId): JsonResponse
+    {
+        return $this->ok(CustomerPackages::reviewReduction($request->user(), $id, $reductionId, $request->all()))
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function pricing(Request $request, string $id): JsonResponse
     {
         return $this->ok(CustomerPackages::pricing($request->user(), $id, $request->all()))

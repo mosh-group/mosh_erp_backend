@@ -15,6 +15,7 @@ final class CustomerPackages
     use CustomerPackageBilling;
     use TaskCustomerCorrection;
     use CustomerPackageRevisions;
+    use CustomerPackageReductions;
 
     private const PREFIX = '_mosh_private_customer_package_';
     private const TYPES = ['post', 'reel', 'story'];
@@ -105,6 +106,7 @@ final class CustomerPackages
 
         return [
             'view' => $view || $canDistribute,
+            ...(TaskPricing::canApprove($actor) ? ['reviewReductions' => true] : []),
             'create' => $create,
             'link' => $canDistribute || (!$delegated && $view && ($actor->root() || (in_array($department, ['admin', 'marketing'], true)
                 && ($actor->legacyTaskCreationGrant() || $actor->allows($department, 'create'))))),
@@ -133,10 +135,13 @@ final class CustomerPackages
 
     public static function show(User $actor, string $id, bool $archived = false): array
     {
-        abort_unless(self::permissions($actor)['view'], 403);
-        return Setting::readOnlySnapshot(function () use ($actor, $id, $archived) {
+        $rights = self::permissions($actor);
+        abort_unless($rights['view'] || (!$archived && isset($rights['reviewReductions'])), 403);
+        return Setting::readOnlySnapshot(function () use ($actor, $id, $archived, $rights) {
             $package = self::find($id, $archived);
+            abort_unless($rights['view'] || isset($package['latestReduction']), 403);
             $detail = self::project([$package], $actor, true)[0];
+            if (!$archived) self::addReductionActions($actor, $package, $detail);
             if (!$archived) self::addRevisionActions($actor, $detail);
             if (!$archived && !isset($detail['finishedAt']) && self::allDelivered($detail['targets'], $detail['counts'])
                 && self::canFinish($actor)) {
@@ -585,7 +590,10 @@ final class CustomerPackages
                 $package['billingStatus'] = isset($package['pricing']) ? 'pending' : 'unpriced';
                 $package += $package['pricing'] ?? [];
             }
-            unset($package['_version'], $package['pricing']);
+            if (!isset($package['archive']) && ($package['latestReduction']['status'] ?? '') === 'pending') {
+                $package['pendingReduction'] = true;
+            }
+            unset($package['_version'], $package['pricing'], $package['latestReduction']);
             $package = array_replace($package, self::balance($package) ?? []);
             $package['customer'] = $customers[$package['customerId']] ?? '';
             $package['counts'] = array_fill_keys(self::TYPES, ['created' => 0, 'done' => 0]);

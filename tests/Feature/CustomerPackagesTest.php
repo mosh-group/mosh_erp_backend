@@ -4,7 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Invoice, Setting, Task, User};
 use App\Services\R34\Hierarchy;
-use App\Support\R19Store;
+use App\Support\{R19Notifications, R19Store};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -44,9 +44,9 @@ final class CustomerPackagesTest extends TestCase
         return $actor;
     }
 
-    private function createPackage(): string
+    private function createPackage(array $overrides = []): string
     {
-        return $this->postJson(self::API, self::PACKAGE)->assertCreated()->json('data.id');
+        return $this->postJson(self::API, $overrides + self::PACKAGE)->assertCreated()->json('data.id');
     }
 
     private function task(string $id, ?string $package = null, string $type = 'reel'): array
@@ -512,6 +512,176 @@ final class CustomerPackagesTest extends TestCase
             ['status' => 'posted'] + $old])->assertUnprocessable();
         $this->assertSame(1, Invoice::where('data->finance21->customerPackageId', $id)
             ->where('data->finance21->status', '!=', 'cancelled')->count());
+    }
+
+    private function reelReduction(int $target = 3): array
+    {
+        return [
+            'requestId' => 'reduction-request', 'version' => 1, 'kind' => 'reel', 'target' => $target,
+            'reason' => 'اتفق العميل مع المبيعات على تخفيض عدد الريلز.',
+        ];
+    }
+
+    private function reductionReviewers(): array
+    {
+        $executive = $this->login();
+        R19Store::put(Hierarchy::KEY, ['executiveId' => $executive->employee_id], 0);
+        $primary = $this->login('الإدارة', 'app_programmer');
+        $primary->update(['username' => 'mosh_admin']);
+        return [$executive, $primary];
+    }
+
+    private function loginReductionManager(string $department): User
+    {
+        $manager = $this->login($department, 'role_manager');
+        $setting = Setting::findOrFail('department-managers');
+        $setting->update(['value' => array_replace($setting->value, [$department => $manager->employee_id])]);
+        return $manager;
+    }
+
+    private function pendingReductionNotices(User $actor, string $packageId): array
+    {
+        return array_filter(R19Notifications::inbox($actor)['items'], static fn ($item) =>
+            $item['type'] === 'customer-package-reduction' && $item['sourceId'] === $packageId);
+    }
+
+    public function test_reduction_request_keeps_agreed_targets_until_review_and_requires_a_reason(): void
+    {
+        $this->reductionReviewers();
+        $sales = $this->loginReductionManager('المبيعات');
+        $url = self::API.'/'.$this->createPackage(['targets' => ['reel' => 5, 'post' => 6, 'story' => 0]]);
+        $input = $this->reelReduction();
+        foreach ([['reason' => '   '], ['target' => -1], ['target' => 5], ['target' => 6], ['kind' => 'video']] as $invalid) {
+            $this->postJson($url.'/reductions', $invalid + $input)->assertUnprocessable();
+        }
+        $this->postJson($url.'/reductions', ['version' => 9] + $input)->assertConflict();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.targets.reel', 5)
+            ->assertJsonPath('data.canRequestReduction', true);
+        $this->login('المحاسبة', 'role_employee');
+        $this->postJson($url.'/reductions', $input)->assertForbidden();
+        $this->actingAs($sales);
+        $result = $this->postJson($url.'/reductions', $input)->assertSuccessful()
+            ->assertJsonPath('data.latestReduction.kind', 'reel')->assertJsonPath('data.latestReduction.from', 5)
+            ->assertJsonPath('data.latestReduction.target', 3)->assertJsonPath('data.latestReduction.reason', $input['reason'])
+            ->assertJsonPath('data.latestReduction.status', 'pending')->assertJsonPath('data.targets.reel', 5)
+            ->assertJsonPath('data.targets.post', 6)->json('data');
+        $this->postJson($url.'/reductions', $input)->assertSuccessful()->assertJsonPath('data.latestReduction.id', $result['latestReduction']['id']);
+        $this->postJson($url.'/reductions', ['version' => $result['version'], 'requestId' => 'other-reduction'] + $input)
+            ->assertConflict();
+        $this->getJson(self::API)->assertOk()->assertJsonPath('data.items.0.pendingReduction', true);
+    }
+
+    public function test_only_appointed_sales_and_marketing_managers_can_submit_a_reduction(): void
+    {
+        [$executive, $primary] = $this->reductionReviewers();
+        $creator = $this->login('المبيعات', 'role_manager');
+        $url = self::API.'/'.$this->createPackage(['targets' => ['reel' => 5, 'post' => 6, 'story' => 0]]);
+        $sales = $this->loginReductionManager('المبيعات');
+        $marketing = $this->loginReductionManager('التسويق');
+        foreach ([$sales, $marketing] as $appointed) {
+            $this->actingAs($appointed)->getJson($url)->assertOk()->assertJsonPath('data.canRequestReduction', true);
+        }
+        $notAppointed = [$creator, $primary, $executive, $this->login('التسويق', 'role_manager')];
+        foreach (['المبيعات' => 'sales', 'التسويق' => 'marketing'] as $department => $module) {
+            $notAppointed[] = $this->login($department, 'role_employee', [
+                'globalOverrides' => ['createTasks' => true],
+                'moduleOverrides' => [$module => ['view' => true, 'list' => true, 'details' => true, 'create' => true]],
+            ]);
+        }
+        foreach ($notAppointed as $actor) {
+            $this->actingAs($actor)->getJson($url)->assertOk()->assertJsonMissingPath('data.canRequestReduction');
+            $this->postJson($url.'/reductions', $this->reelReduction())->assertForbidden();
+        }
+    }
+
+    public function test_either_reviewer_can_decide_once_and_only_an_approval_decreases_the_target(): void
+    {
+        [$executive, $primary] = $this->reductionReviewers();
+        $sales = $this->login('المبيعات', 'role_manager');
+        $packageId = $this->createPackage(['targets' => ['reel' => 5, 'post' => 6, 'story' => 0]]);
+        $url = self::API.'/'.$packageId;
+        $marketing = $this->loginReductionManager('التسويق');
+        $otherAdmin = $this->login();
+
+        foreach (['reject' => $primary, 'approve' => $executive] as $choice => $reviewer) {
+            $this->actingAs($marketing);
+            $version = $this->getJson($url)->assertOk()->json('data.reductionVersion');
+            $input = ['version' => $version, 'requestId' => 'submit-'.$choice] + $this->reelReduction();
+            $result = $this->postJson($url.'/reductions', $input)->assertSuccessful()
+                ->assertJsonPath('data.targets.reel', 5)->json('data');
+            $decisionUrl = $url.'/reductions/'.$result['latestReduction']['id'].'/decision';
+            $version = $this->actingAs($reviewer)->getJson($url)->assertOk()->json('data.reductionVersion');
+            $decision = ['version' => $version, 'decision' => $choice, 'requestId' => 'review-'.$choice];
+            foreach ([$marketing, $sales, $otherAdmin] as $unauthorized) {
+                $this->assertCount(0, $this->pendingReductionNotices($unauthorized, $packageId));
+                $this->actingAs($unauthorized)->postJson($decisionUrl, $decision)->assertForbidden();
+            }
+            foreach ([$primary, $executive] as $recipient) {
+                $this->assertCount(1, $this->pendingReductionNotices($recipient, $packageId));
+                $this->actingAs($recipient)->getJson($url)->assertOk()->assertJsonPath('data.canReviewReduction', true);
+            }
+            $expected = $choice === 'approve' ? 3 : 5;
+            $this->actingAs($reviewer)->postJson($decisionUrl, ['version' => $version + 1] + $decision)->assertConflict();
+            $this->actingAs($reviewer)->postJson($decisionUrl, $decision)->assertOk()
+                ->assertJsonPath('data.latestReduction.status', $choice === 'approve' ? 'approved' : 'rejected')
+                ->assertJsonPath('data.targets.reel', $expected)->assertJsonPath('data.targets.post', 6)
+                ->assertJsonPath('data.targets.story', 0);
+            $this->postJson($decisionUrl, $decision)->assertOk()->assertJsonPath('data.targets.reel', $expected);
+            foreach ([$primary, $executive] as $recipient) {
+                $this->assertCount(0, $this->pendingReductionNotices($recipient, $packageId));
+            }
+            $other = $reviewer->is($primary) ? $executive : $primary;
+            $this->actingAs($other)->postJson($decisionUrl, ['requestId' => 'second-'.$choice] + $decision)->assertConflict();
+        }
+    }
+
+    public function test_reduction_waits_for_excess_reel_tasks_to_be_cancelled_before_approval(): void
+    {
+        [$executive, $primary] = $this->reductionReviewers();
+        $this->loginReductionManager('المبيعات');
+        $id = $this->createPackage(['targets' => ['reel' => 5, 'post' => 6, 'story' => 0]]);
+        $url = self::API.'/'.$id;
+        $request = $this->postJson($url.'/reductions', $this->reelReduction())->assertSuccessful()->json('data.latestReduction');
+        $this->actingAs($primary);
+        $tasks = array_map(fn ($n) => $this->task('reel-'.$n, $id), range(1, 4));
+        $this->batch($tasks, 'four-reel-tasks')->assertOk();
+        $decisionUrl = $url.'/reductions/'.$request['id'].'/decision';
+        $version = $this->actingAs($executive)->getJson($url)->assertOk()->json('data.reductionVersion');
+        $decision = ['version' => $version, 'decision' => 'approve', 'requestId' => 'reduce-after-review'];
+        $this->postJson($decisionUrl, $decision)->assertConflict();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.targets.reel', 5)
+            ->assertJsonPath('data.counts.reel.created', 4)->assertJsonPath('data.latestReduction.status', 'pending');
+        $this->assertSame(0, Task::where('status', 'cancelled')->count());
+        $this->actingAs($primary)->postJson('/api/r34/cancelled-tasks/cancel', [
+            'taskId' => 'reel-4', 'reason' => 'ألغيت هذه المهمة بعد مراجعة الخطة', '_version' => 1,
+            'requestId' => 'cancel-extra-reel',
+        ])->assertOk();
+        $this->actingAs($executive)->postJson($decisionUrl, $decision)->assertOk()
+            ->assertJsonPath('data.targets.reel', 3)->assertJsonPath('data.counts.reel.created', 3)
+            ->assertJsonPath('data.targets.post', 6)->assertJsonPath('data.latestReduction.status', 'approved');
+        $this->actingAs($primary)->postJson('/api/tasks', $this->task('fourth-reel', $id))->assertConflict();
+        $this->assertSame('cancelled', Task::findOrFail('reel-4')->status);
+    }
+
+    public function test_reduction_cannot_be_applied_if_a_package_invoice_appears_while_waiting(): void
+    {
+        [$executive] = $this->reductionReviewers();
+        $this->loginReductionManager('المبيعات');
+        $id = $this->createPackage(['targets' => ['reel' => 5, 'post' => 6, 'story' => 0]]);
+        $url = self::API.'/'.$id;
+        $result = $this->postJson($url.'/reductions', $this->reelReduction())->assertSuccessful()->json('data');
+        $invoice = Invoice::create(['id' => 'reduction-draft', 'data' => [
+            'number' => 'INV-DRAFT', 'finance21' => ['customerPackageId' => $id, 'status' => 'draft'],
+        ]]);
+        $before = $invoice->data;
+        $decisionUrl = $url.'/reductions/'.$result['latestReduction']['id'].'/decision';
+        $version = $this->actingAs($executive)->getJson($url)->assertOk()->json('data.reductionVersion');
+        $this->postJson($decisionUrl, [
+            'version' => $version, 'decision' => 'approve', 'requestId' => 'invoice-conflict',
+        ])->assertConflict();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.targets.reel', 5)
+            ->assertJsonPath('data.latestReduction.status', 'pending');
+        $this->assertSame($before, $invoice->fresh()->data);
     }
 
     private function generalManager(): User
