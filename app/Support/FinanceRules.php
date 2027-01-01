@@ -51,8 +51,9 @@ class FinanceRules
                     self::need(empty($old['finance21']),'لا يمكن إزالة البيانات المالية.');
                     $source=\App\Models\Quotation::whereKey((string)($d['source']??''))->orWhere('data->number',(string)($d['source']??''))->first();
                     self::need($source&&($source->data['status']??'')==='order','بيانات finance21 أو عرض معتمد مطلوب.');
-                    $lines=[];foreach ($source->data['lines']??[] as $line) if (($line['type']??'product')==='product') $lines[]=array_merge($line,['name'=>$line['product']??'']);
-                    $date=now()->toDateString();$d['finance21']=['status'=>'draft','currency'=>$d['currency']??$source->data['currency']??'USD','date'=>$date,'dueDate'=>$date,'lines'=>$lines,'sourceId'=>$source->id];
+                    $currency = $d['currency'] ?? (QuotationAmounts::currency($source->data) ?: 'USD');
+                    $lines = QuotationAmounts::invoiceLines($source->data, $currency);
+                    $date=now()->toDateString();$d['finance21']=['status'=>'draft','currency'=>$currency,'date'=>$date,'dueDate'=>$date,'lines'=>$lines,'sourceId'=>$source->id];
                 }
                 if (!empty($d['source'])) {
                     $source=\App\Models\Quotation::whereKey((string)$d['source'])->orWhere('data->number',$d['source'])->first();
@@ -62,6 +63,7 @@ class FinanceRules
                 $f=array_merge($d['finance21'],['id'=>'INV:'.$d['id'],'kind'=>'customer','party'=>$d['customer'],'number'=>$d['number']??'']);
                 self::doc($u,$old['finance21']??null,$f);
                 $d['finance21']=$f; $d['currency']=$f['currency']; $d['total']=$f['total']/(10**($f['currency']==='JOD'?3:2));
+                SalesOrderBilling::guardInvoice($old, $d);
                 CustomerPackages::guardInvoice($old, $d);
                 TaskPricing::guardInvoice($old, $d);
             } else {self::need(in_array($d['kind']??'',['vendor','employee','expense'],true),'نوع مستند مالي غير صالح.');self::doc($u,$old,$d);}

@@ -103,6 +103,7 @@ final class DirectWorkBilling
         }
         if ($decision === 'approve') {
             $customer = Customer::find(Str::trim($input['customerId']));
+            abort_unless(SalesCustomerScope::assigned($actor, $input['customerId']), 403);
             abort_unless($customer && in_array($customer->data['active'] ?? true, [true, 1, '1'], true)
                 && empty($customer->data['deletedAt']) && empty($customer->data['archivedAt'])
                 && is_string($customer->data['name'] ?? null) && filled($customer->data['name']),

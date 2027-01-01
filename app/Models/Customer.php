@@ -23,6 +23,7 @@ class Customer extends DataRecord
             MarketingSurveyLock::forget($customer);
             MarketingSurveyHistory::forget($customer);
             CustomerContacts::forget($customer);
+            \App\Support\SalesCustomerAssignments::forget($customer);
             MarketingSurveys::customerChanged($customer, true);
         });
     }

@@ -97,12 +97,16 @@ class BackendAuditTest extends TestCase
     }
     public function test_b09_undo_is_actor_bound_and_replay_safe(): void {
         $u=$this->actor([],[],'all');$this->as($u);
+        Setting::findOrFail('department-managers')->update(['value'=>['المبيعات'=>$u->employee_id]]);
         $tx=$this->batch([['resource'=>'customers','action'=>'create','data'=>['id'=>'UNDO','name'=>'Undo']]])->assertOk()->json('data.transactionId');
         $this->as($this->root);$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertForbidden();
         // Undoing a creation requires permission to remove the customer.
+        Setting::findOrFail('department-managers')->update(['value'=>[]]);
         $this->as($u);$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-denied-123'])->assertForbidden();
         $this->assertDatabaseHas('customers',['id'=>'UNDO']);
         $u->update(['data'=>['globalOverrides'=>['editCustomers'=>true]]]);$this->as($u);
+        $this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-denied-override'])->assertForbidden();
+        Setting::findOrFail('department-managers')->update(['value'=>['المبيعات'=>$u->employee_id]]);
         $first=$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertOk()->json();
         $this->assertDatabaseMissing('customers',['id'=>'UNDO']);
         $second=$this->postJson('/api/transactions/'.$tx.'/undo',[],['Idempotency-Key'=>'undo-audit-123'])->assertOk()->json();$this->assertSame($first,$second);
@@ -148,10 +152,13 @@ class BackendAuditTest extends TestCase
         $this->change('customers','CLIENT',['currency'=>'EUR','paymentDays'=>30])->assertForbidden();
         $this->change('customers','CLIENT',['phone'=>'123'])->assertForbidden();
         $u->update(['data'=>['moduleOverrides'=>['accounting'=>['view'=>true,'list'=>true,'edit'=>true]]]]);$this->as($u);
-        $this->change('customers','CLIENT',['currency'=>'EUR','paymentDays'=>30])->assertOk();
+        $this->change('customers','CLIENT',['currency'=>'EUR','paymentDays'=>30])->assertForbidden();
         $this->change('customers','CLIENT',['phone'=>'123'])->assertForbidden();
         $this->change('customers','CLIENT',['paymentDays'=>60,'phone'=>'123'])->assertForbidden();
         $u->update(['data'=>['globalOverrides'=>['editCustomers'=>true]]]);$this->as($u);
+        $this->change('customers','CLIENT',['phone'=>'123'])->assertForbidden();
+        Setting::findOrFail('department-managers')->update(['value'=>['المبيعات'=>$u->employee_id]]);
+        $this->change('customers','CLIENT',['currency'=>'EUR','paymentDays'=>30])->assertOk();
         $this->change('customers','CLIENT',['phone'=>'123'])->assertOk();
         $client=Customer::findOrFail('CLIENT');
         $this->assertSame('123',$client->data['phone']);
@@ -178,14 +185,28 @@ class BackendAuditTest extends TestCase
         $base['lines'][0]+=['service'=>'Service','description'=>'Description'];$this->create('service-contracts',$base);
         $base['customer']='Unknown';$this->postJson('/api/service-contracts',$base)->assertUnprocessable();
     }
+    private function confirmSalesOrder(string $id): array
+    {
+        $manager = $this->actor(['sales' => ['view' => true, 'list' => true, 'details' => true,
+            'approve' => true]], ['department' => 'المبيعات']);
+        $this->setting('department-managers', ['المبيعات' => $manager->employee_id])->assertOk();
+        $this->as($manager);
+        $this->postJson('/api/sales/quotation-review', ['id' => $id,
+            'version' => Quotation::findOrFail($id)->version, 'action' => 'approve'])
+            ->assertOk()->assertJsonPath('data.quotation.salesReview.state', 'approved');
+        $this->as($this->root);
+        return $this->change('quotations', $id, ['status' => 'order'])->assertOk()->json('data');
+    }
+
     public function test_b20_quotation_lines_authorship_and_linked_deletion(): void {
-        $base=['id'=>'Q1','customer'=>'Client','lines'=>[['type'=>'product','product'=>'Work','qty'=>1,'price'=>5,'cost'=>-1]]];
+        $base=['id'=>'Q1','customer'=>'Client','quoteBuilder'=>['currency'=>'USD'],'lines'=>[['type'=>'product','product'=>'Work','qty'=>1,'price'=>5,'cost'=>-1]]];
         $this->postJson('/api/quotations',$base)->assertUnprocessable();$base['lines'][0]['cost']=1;
         $base['followupNotes']=[['id'=>'NOTE','text'=>'Follow up','kind'=>'sales','by'=>'Forged','time'=>'2000-01-01']];
         $q=$this->create('quotations',$base);$this->assertSame('Admin',$q['followupNotes'][0]['by']);
         $this->change('quotations','Q1',['optional'=>[['qty'=>1,'price'=>1]]])->assertUnprocessable();
-        $this->change('quotations','Q1',['status'=>'order'])->assertOk();
-        $this->deleteJson('/api/quotations/Q1',['_version'=>2])->assertOk();
+        $this->change('quotations','Q1',['status'=>'order'])->assertForbidden();
+        $order=$this->confirmSalesOrder('Q1');
+        $this->deleteJson('/api/quotations/Q1',['_version'=>$order['_version']])->assertOk();
     }
     public function test_b21_tasks_validate_assignment_worker_transitions_and_shared_roots(): void {
         $u=$this->actor(['design'=>['status'=>true,'list'=>true,'details'=>true]]);$this->employee('OTHER');
@@ -301,7 +322,9 @@ class BackendAuditTest extends TestCase
         $this->create('reservations',$this->reservation($wh));
     }
     public function test_b38_legacy_invoice_recalculates_and_enforces_source_uniqueness(): void {
-        $this->create('quotations',['id'=>'Q','number'=>'Q-1','customer'=>'Client','status'=>'order','lines'=>[['product'=>'Work','qty'=>2,'price'=>10.25]]]);
+        // This historical order predates the manager review fields.
+        Quotation::create(['id'=>'Q','customer_id'=>'CLIENT','status'=>'order','version'=>1,
+            'data'=>['id'=>'Q','number'=>'Q-1','customer'=>'Client','status'=>'order','lines'=>[['product'=>'Work','qty'=>2,'price'=>10.25]]]]);
         $i=$this->create('invoices',['id'=>'I','customer'=>'Client','source'=>'Q-1','total'=>1,'currency'=>'USD']);$this->assertSame(2050,$i['finance21']['total']);
         $this->postJson('/api/invoices',['customer'=>'Client','source'=>'Q-1','total'=>1,'currency'=>'USD'])->assertUnprocessable();
         $this->postJson('/api/invoices',['customer'=>'Client','total'=>9999])->assertUnprocessable();
@@ -373,8 +396,15 @@ class BackendAuditTest extends TestCase
         $this->batch([['resource'=>'customers','action'=>'create']])->assertUnprocessable();
     }
     public function test_b20_linked_order_cannot_be_deleted_and_nonproduct_lines_are_validated(): void {
-        $q=$this->create('quotations',['id'=>'ORDER','number'=>'ORDER-1','customer'=>'Client','status'=>'order','lines'=>[['product'=>'Work','qty'=>1,'price'=>1]]]);
-        $this->create('invoices',['customer'=>'Client','source'=>'ORDER-1','currency'=>'USD']);
+        $this->create('quotations',['id'=>'ORDER','number'=>'ORDER-1','customer'=>'Client','quoteBuilder'=>['currency'=>'USD'],'lines'=>[['product'=>'Work','qty'=>1,'price'=>1]]]);
+        $q=$this->confirmSalesOrder('ORDER');
+        $this->postJson('/api/invoices',['customer'=>'Client','source'=>'ORDER-1','currency'=>'USD'])->assertConflict();
+        $this->postJson('/api/sales/order-work', ['id'=>'ORDER','version'=>0,'withoutTasks'=>true])
+            ->assertOk()->assertJsonPath('data.stage','ready');
+        $key = $this->getJson('/api/sales/outlook')->assertOk()->assertJsonPath('data.items.0.id','ORDER')
+            ->json('data.items.0.reviewKey');
+        $this->postJson('/api/sales/order-invoice-draft', ['id'=>'ORDER','reviewKey'=>$key])->assertCreated();
+        $this->assertDatabaseHas('invoices',['quotation_id'=>'ORDER']);
         $this->deleteJson('/api/quotations/ORDER',['_version'=>$q['_version']])->assertConflict();
         $this->postJson('/api/quotations',['customer'=>'Client','lines'=>[['type'=>'note','description'=>'']]])->assertUnprocessable();
     }

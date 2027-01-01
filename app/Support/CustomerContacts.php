@@ -8,7 +8,7 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\{Crypt, DB, Validator};
 use Illuminate\Support\Str;
 
-/** Sales and Marketing share a contact card independently from the customer's operational records. */
+/** Contact details follow master permissions. Staff may add a separate internal opinion. */
 final class CustomerContacts
 {
     private const CONTACT = ['contact', 'jobTitle', 'phone', 'alternatePhone', 'whatsapp', 'email', 'preferredContact'];
@@ -27,7 +27,7 @@ final class CustomerContacts
     public static function allowed(User $user): bool
     {
         if (!$user->active || $user->must_change) return false;
-        if ($user->root() || $user->role_id === 'role_admin') return true;
+        if (SalesCustomerAssignments::canManage($user)) return true;
         $employee = $user->employee;
         if (!DepartmentManagers::eligibleEmployee($employee) || !empty($employee->data['deletedAt'])) return false;
         $sales = ($employee->data['department'] ?? $employee->department) === 'المبيعات';
@@ -44,7 +44,12 @@ final class CustomerContacts
 
     public static function canManagePrivacy(User $user): bool
     {
-        if (self::canViewPrivate($user)) return $user->customerPermission('edit');
+        // Managing the public directory does not grant permission to reveal sealed data.
+        if ($user->primaryAdmin()) return true;
+        if (self::canViewPrivate($user)) {
+            $override = data_get($user->data, 'globalOverrides.editCustomers');
+            return is_bool($override) ? $override : data_get($user->role?->data, 'globals.editCustomers') === true;
+        }
         return $user->active && !$user->must_change && $user->employee_id
             && (DepartmentManagers::coverage()['primary']['المبيعات'] ?? null) === $user->employee_id
             && DepartmentManagers::eligibleEmployee($user->employee) && empty($user->employee->data['deletedAt'])
@@ -157,10 +162,10 @@ final class CustomerContacts
         $private = self::isPrivate($customer);
         $canView = self::canViewPrivate($user);
         $canChangePrivacy = $managesPrivacy && (!$private || $canView);
-        $editable = !$private || $canChangePrivacy;
+        $editable = (!$private || $canChangePrivacy) && SalesCustomerAssignments::canManage($user);
         $base = [
             'customerId' => $customer->id, 'name' => $customer->data['name'] ?? $customer->data['nameAr'] ?? '',
-            '_version' => $customer->version, 'canEdit' => $editable, 'canEditOpinion' => $editable,
+            '_version' => $customer->version, 'canEdit' => $editable, 'canEditOpinion' => !$private || $canChangePrivacy,
             'customerPrivate' => $private, 'canViewPrivate' => $canView,
             'canManageCustomerPrivacy' => $canChangePrivacy,
         ];
@@ -179,8 +184,10 @@ final class CustomerContacts
     public static function read(User $user, ?string $id): array
     {
         abort_unless(self::allowed($user), 403);
-        if ($id !== null) return self::card($user, self::customers()->findOrFail($id), self::canManagePrivacy($user));
-        $customers = self::customers()->orderBy('data->name')->orderBy('id')
+        $query = self::customers();
+        if (SalesCustomerAssignments::restricted($user)) $query->whereKey(SalesCustomerAssignments::ids($user));
+        if ($id !== null) return self::card($user, $query->findOrFail($id), self::canManagePrivacy($user));
+        $customers = $query->orderBy('data->name')->orderBy('id')
             ->get(['id', 'data->name as name', 'data->nameAr as nameAr', 'data->customerPrivate as privateFlag'])
             ->map(fn (Customer $customer) => ['id' => $customer->id, 'name' => $customer->name ?? $customer->nameAr ?? '',
                 'customerPrivate' => in_array($customer->privateFlag, [true, 1, '1', 'true'], true)]);
@@ -196,6 +203,7 @@ final class CustomerContacts
             abort_unless($editor && $editor->auth_version === $user->auth_version
                 && $editor->employee_id === $user->employee_id && self::allowed($editor), 403);
             $customer = self::customers()->lockForUpdate()->findOrFail($input['customerId']);
+            abort_unless(SalesCustomerScope::assigned($editor, $customer->id), 403);
             $managesPrivacy = self::canManagePrivacy($editor);
             $wasPrivate = self::isPrivate($customer);
             $private = $input['customerPrivate'] ?? $wasPrivate;
@@ -228,6 +236,7 @@ final class CustomerContacts
                     $changed[] = 'secondaryContacts';
                 }
             }
+            abort_if($changed && !$old['canEdit'], 403, 'تعديل بيانات العميل متاح للإدارة ومدير المبيعات فقط.');
             $opinion = $input['salesOpinion'] ?? $old['salesOpinion'];
             if ($opinion !== $old['salesOpinion']) $changed[] = 'salesOpinion';
             if (!$changed) return $old;

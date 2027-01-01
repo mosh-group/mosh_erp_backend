@@ -247,6 +247,8 @@
         "lines",
         "optional",
         "notes",
+        "discountMode",
+        "discountTotal",
         "quoteBuilder",
         "quoteFollowup",
         "salesFollowup",
@@ -278,7 +280,7 @@
         "optional": [],
         "notes": ""
       },
-      "behavior": "Stages: draft/sent/order/cancel. Product rows require qty > 0, price/cost ≥ 0, discount/tax 0–100; section/note rows require description. Displayed quote totals are calculated from persisted product lines; invoice totals are independently recalculated on the server. Order confirmation is an authorized status operation; linked orders cannot be deleted while tasks/invoices exist. Optional rows require product, positive qty and nonnegative price. Chatter is stored with the quotation; all mutations also receive an independent authenticated server audit event.",
+      "behavior": "Stages: draft/sent/order/cancel. Product rows require qty > 0, price/cost ≥ 0, discount/tax 0–100; section/note rows require description. Displayed quote totals are calculated from persisted product lines; invoice totals are independently recalculated on the server. For fixed pre-tax discounts choose discountMode line with discountAmount per product or total with discountTotal. The server calculates the equivalent discount percentage. Omitting discountMode preserves legacy percentages. Send id, version and action to POST /sales/quotation-review to submit, approve, return with a note or authorize-output. The server owns salesReview. Only the sales manager approves, and commercial edits require renewed approval. Customer acceptance is a separate status change to order; linked orders cannot be deleted while tasks/invoices exist. Optional rows require product, positive qty and nonnegative price. Chatter is stored with the quotation; all mutations also receive an independent authenticated server audit event.",
       "source": "02,19,24",
       "mode": "array",
       "delete": true

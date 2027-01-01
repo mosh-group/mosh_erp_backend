@@ -71,7 +71,8 @@ final class Approvals
         foreach(R19Store::prefixed(self::DAMAGE)as$d){$v=self::damageView($a,$d);if($v)$damages[]=$v;}
         return ['hr'=>$hr,'damage'=>$damages,'canRequestDamage'=>Hierarchy::get()['enabled']&&self::canStock($a),
             'stockOptions'=>Hierarchy::get()['enabled']&&self::canStock($a)?['warehouses'=>Warehouse::all()->filter(fn($w)=>($w->data['active']??true)&&self::canStock($a,(string)$w->id))->map(fn($w)=>['id'=>(string)$w->id,'name'=>$w->data['name']??''])->values()->all(),'items'=>StockItem::all()->filter(fn($i)=>($i->data['active']??true))->map(fn($i)=>['id'=>(string)$i->id,'name'=>$i->data['name']??''])->values()->all()]:null,
-            'pendingCount'=>count(array_filter($hr,fn($x)=>$x['canDecide']))+count(array_filter($damages,fn($x)=>$x['canDecide']))];
+            'pendingCount'=>count(array_filter($hr,fn($x)=>$x['canDecide']))+count(array_filter($damages,fn($x)=>$x['canDecide']))
+                +count(\App\Support\OperationsFinance::inbox($a))];
     }
     public static function decideHr(User $a,string $resource,string $id,array $in): array
     {

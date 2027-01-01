@@ -284,10 +284,21 @@ class DomainTest extends TestCase
         $this->putJson('/api/users/'.$u['id'].'/permissions',['_version'=>1,'globalOverrides'=>['manageUsers'=>true],'moduleOverrides'=>[]])->assertForbidden();
     }
     public function test_email_submission_is_idempotent_without_sending_live_mail(): void {
-        Mail::fake();$this->postJson('/api/quotations',['id'=>'Q1','customer'=>'Client','status'=>'draft'])->assertCreated();
-        $body=['to'=>'customer@example.com','subject'=>'Quote','body'=>'Quotation details'];
+        Mail::spy();
+        $this->employee('SALES1','المبيعات');
+        $this->user('SALES1','role_manager');
+        $this->putJson('/api/settings/department-managers',['_version'=>1,'value'=>['المبيعات'=>'SALES1']])->assertOk();
+        $this->login('SALES1');
+        $this->postJson('/api/quotations',['id'=>'Q1','customer'=>'Client','status'=>'draft',
+            'quoteBuilder'=>['currency'=>'USD'],'lines'=>[['product'=>'Work','qty'=>1,'price'=>5]]])->assertCreated();
+        $approved=$this->postJson('/api/sales/quotation-review',['id'=>'Q1','action'=>'approve','version'=>1])
+            ->assertOk()->assertJsonPath('data.quotation.salesReview.state','approved')->json('data.quotation');
+        $body=['to'=>'customer@example.com','subject'=>'Quote','body'=>'Quotation details','_version'=>$approved['_version']];
+        $this->postJson('/api/quotations/Q1/email',['_version'=>1]+$body,['Idempotency-Key'=>'stale-email-key'])->assertConflict();
         $a=$this->withHeader('Idempotency-Key','email-test-key')->postJson('/api/quotations/Q1/email',$body)->assertOk()->json();
         $b=$this->withHeader('Idempotency-Key','email-test-key')->postJson('/api/quotations/Q1/email',$body)->assertOk()->json();$this->assertSame($a,$b);
+        $this->assertSame('sent',$a['data']['quotation']['status']);
+        Mail::shouldHaveReceived('raw')->once();
     }
     public function test_department_manager_does_not_inherit_private_contract_access(): void {
         $this->employee('MANAGER');$this->employee('WORKER');$this->user('MANAGER','role_manager');

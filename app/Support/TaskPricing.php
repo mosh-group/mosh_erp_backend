@@ -52,7 +52,8 @@ final class TaskPricing
 
     private static function standalone(array $task): bool
     {
-        return empty($task['customerPackageId']) && empty($task['parentTaskId'])
+        return ($task['pricingStatus'] ?? '') !== SalesOrderWork::PRICING
+            && empty($task['customerPackageId']) && empty($task['parentTaskId'])
             && empty($task['sharedDistributionChild']) && empty($task['sharedTeamContainer'])
             && empty($task['sharedRootTaskId']) && !PersonalTask::matches($task);
     }

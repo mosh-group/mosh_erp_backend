@@ -92,7 +92,14 @@ class ReportController extends Controller
             foreach ($quote['lines']??[] as $line) if (($line['type']??'product')==='product') {
                 $base=($line['qty']??0)*($line['price']??0)*(1-($line['discount']??0)/100);$subtotal+=$base;$tax+=$base*($line['tax']??0)/100;$cost+=($line['qty']??0)*($line['cost']??0);
             }
-            $quote['subtotal']=$subtotal;$quote['tax']=$tax;$quote['total']=$subtotal+$tax;$quote['margin']=$subtotal-$cost;$quote['currency']=$quote['currency']??'USD';
+            $quote['currency'] = \App\Support\QuotationAmounts::currency($quote) ?: 'USD';
+            if (isset($quote['discountMode'])) {
+                $parts = \App\Support\QuotationAmounts::normalize($quote);
+                $scale = $quote['currency'] === 'JOD' ? 1000 : 100;
+                $subtotal = array_sum(array_column($parts, 'net')) / $scale;
+                $tax = array_sum(array_column($parts, 'tax')) / $scale;
+            }
+            $quote['subtotal']=$subtotal;$quote['tax']=$tax;$quote['total']=$subtotal+$tax;$quote['margin']=$subtotal-$cost;
         }unset($quote);
         $rows=$this->filtered($r,$rows);
         if ($report==='inventory') foreach ($rows as &$item) { $item['balances']=[];foreach (ResourceController::rows($r,'warehouses') as $w) $item['balances'][$w['id']]=StockRules::balance((string)$item['id'],(string)$w['id']); } unset($item);
@@ -161,14 +168,21 @@ class ReportController extends Controller
         abort_unless($r->user()->globalPermission('viewArchive'),403);$e=AuditEvent::findOrFail($id);$row=$this->auditRow($r,$e);abort_unless($row,404);return $this->ok($row);
     }
     public function email(Request $r,string $id) {
-        $q=Quotation::findOrFail($id);abort_unless($r->user()->allows('sales','edit')&&RecordAccess::readable($r->user(),'quotations',$q->document()),403);
-        $v=$r->validate(['to'=>'required|email:rfc|max:254','subject'=>'required|string|max:250','body'=>'required|string|max:100000']);
+        $q=Quotation::findOrFail($id);
+        \App\Support\SalesQuotationReview::output($r->user(), $q->document());
+        $v=$r->validate(['_version'=>'required|integer:strict|min:1','to'=>'required|email:rfc|max:254','subject'=>'required|string|max:250','body'=>'required|string|max:100000']);
         $key=$r->header('Idempotency-Key');abort_unless(is_string($key)&&strlen($key)>=8&&strlen($key)<=180,422);
         abort_if(in_array(config('mail.default'),['log','array'],true)&&!app()->environment('testing'),503,'اضبط خدمة البريد SMTP قبل الإرسال.');
         return DB::transaction(function ()use($r,$q,$v,$key) {
             DB::table('app_locks')->where('id','business')->increment('revision');
+            $q = Quotation::findOrFail($q->id);
+            $actor = $r->user()->fresh();
+            abort_unless($actor && $actor->auth_version === $r->user()->auth_version
+                && ($actor->allows('sales','edit') || \App\Support\SalesCustomerScope::canWork($actor, 'edit')), 403);
+            \App\Support\SalesQuotationReview::output($actor, $q->document());
             $key='mail:'.$key;$hash=hash('sha256',json_encode([$q->id,$v]));$previous=DB::table('transactions')->where('actor_id',$r->user()->id)->where('idempotency_key',$key)->first();
             if ($previous) { abort_unless($previous->request_hash===$hash,409);return $this->ok(json_decode($previous->response,true)); }
+            abort_unless($q->version === $v['_version'], 409, 'تغيّر العرض. حدّثه قبل الإرسال.');
             try { Mail::raw($v['body'],fn($m)=>$m->to($v['to'])->subject($v['subject'])); } catch (\Throwable $e) { report($e);abort(503,'تعذر تسليم الرسالة لخدمة البريد.'); }
             $old=$q->document();$d=$q->data;if (($d['status']??'draft')==='draft') $d['status']='sent';$d['sentAt']=now()->toIso8601String();$q->update(['data'=>$d,'version'=>$q->version+1]);
             $tx=(string)Str::ulid();Audit::record($r->user(),'sales','quotations',$q->id,'email',$old,$q->document(),$tx);

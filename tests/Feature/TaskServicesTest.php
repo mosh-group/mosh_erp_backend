@@ -8,7 +8,7 @@ use Tests\TestCase;
 
 final class TaskServicesTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, \Tests\Concerns\AssignsSalesCustomers;
 
     private const API = '/api/r34/task-services';
 
@@ -60,6 +60,7 @@ final class TaskServicesTest extends TestCase
     {
         $actor = $this->signInAs('SCOPED-SALES', 'EMP/00496', 'المبيعات', 'role_manager');
         Customer::create(['id' => 'client-1', 'data' => ['name' => 'شركة تجريبية']]);
+        $this->assignSalesCustomer($actor, 'client-1');
         $this->postJson('/api/tasks', [
             'id' => 'OWN-NEW', 'title' => 'New design task', 'department' => 'التصميم',
             'customerId' => 'client-1',

@@ -39,7 +39,9 @@ final class SalesTaskBilling
 
     private static function canSeeBillingTask(User $actor, Task $task): bool
     {
-        return RecordAccess::taskDepartmentAccess($actor, $task->data['department'] ?? null, 'details') !== 'none';
+        return RecordAccess::taskDepartmentAccess($actor, $task->data['department'] ?? null, 'details') !== 'none'
+            && \App\Support\SalesCustomerScope::permits($actor, 'invoices',
+                ['customerId' => self::taskCustomerId($task), 'customer' => $task->data['customer'] ?? '']);
     }
 
     public static function listing(User $actor, int $page, int $perPage, bool $approved = false): array
@@ -306,14 +308,8 @@ final class SalesTaskBilling
             abort_unless($quoteCustomerId === '' || $quoteCustomerId === $customerId, 422, 'عرض المبيعات مرتبط بسجل عميل آخر.');
             abort_unless(($quote->data['customer'] ?? '') === $customer, 422, 'عميل عرض المبيعات مختلف عن عميل المهمة.');
             $sourceNo = (string) ($quote->data['number'] ?? $quote->id);
-            $currency = (string) ($quote->data['currency'] ?? '');
-            $lines = [];
-            foreach ($quote->data['lines'] ?? [] as $line) {
-                if (($line['type'] ?? 'product') !== 'product') continue;
-                $lines[] = ['name' => ($line['product'] ?? '') ?: ($line['description'] ?? ''),
-                    'description' => $line['description'] ?? '', 'qty' => $line['qty'] ?? '',
-                    'price' => $line['price'] ?? '', 'discount' => $line['discount'] ?? 0, 'tax' => $line['tax'] ?? 0];
-            }
+            $currency = \App\Support\QuotationAmounts::currency($quote->data);
+            $lines = \App\Support\QuotationAmounts::invoiceLines($quote->data, $currency);
         } else {
             $services = $data['taskServices'] ?? [];
             abort_if(!$services, 422, 'أضف الخدمات والأسعار قبل إعداد الفاتورة أو اربط عرض مبيعات معتمداً.');

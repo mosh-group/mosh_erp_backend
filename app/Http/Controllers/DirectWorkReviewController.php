@@ -21,6 +21,9 @@ final class DirectWorkReviewController extends Controller
         abort_unless(DirectWorkBilling::count($request->user()) > 0, 403);
         $term = $request->validate(['q'=>'required|string|min:2|max:200'])['q'];
         $query = Customer::query();
+        if (\App\Support\SalesCustomerAssignments::restricted($request->user())) {
+            $query->whereKey(\App\Support\SalesCustomerAssignments::ids($request->user()));
+        }
         $name = $query->getQuery()->getGrammar()->wrap('data->name');
         $literal = strtr(trim($term), ['!'=>'!!', '%'=>'!%', '_'=>'!_']);
         $customers = $query->whereRaw("lower($name) like ? escape '!'", ['%'.mb_strtolower($literal).'%'])

@@ -4,11 +4,12 @@ namespace Tests\Feature;
 
 use App\Models\{Customer, Employee, Quotation, Task, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\AssignsSalesCustomers;
 use Tests\TestCase;
 
 final class SalesTaskCreationScopeTest extends TestCase
 {
-    use RefreshDatabase;
+    use AssignsSalesCustomers, RefreshDatabase;
 
     protected function setUp(): void
     {
@@ -41,6 +42,7 @@ final class SalesTaskCreationScopeTest extends TestCase
             'data' => [],
         ]);
 
+        if ($department === 'المبيعات') $this->assignSalesCustomer($actor, 'client-1');
         $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => time()]);
         return $actor;
     }

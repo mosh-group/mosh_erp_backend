@@ -1,7 +1,7 @@
 <?php
 namespace App\Support;
 
-use App\Models\{Announcement, AdminDecision, Customer, Setting, SupportRequest, Task, User};
+use App\Models\{Announcement, AdminDecision, Customer, Quotation, Setting, SupportRequest, Task, User};
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\{DB, Validator};
 use Illuminate\Support\Str;
@@ -17,6 +17,7 @@ final class R19Notifications
     private const PACKAGE_REDUCTION = 'customer-package-reduction';
     public const CLIENT_APPROVAL_REMINDER = 'key-account-client-approval';
     private const WORK_ENDING = 'work-delegation-ending';
+    private const QUOTE_REVIEW = 'sales-quotation-review';
 
     public static function publishCircular(User $actor, array $input): array
     {
@@ -94,6 +95,54 @@ final class R19Notifications
     private static function keyForAccount(string $accountId): string
     {
         return 'r19-notifications:'.hash('sha256', $accountId);
+    }
+
+    /** Service requests share the bell, dashboard and explicit read receipts.
+     * Replace only the earlier alert for this request. Keep the actual history
+     * on the request. A stale "read all" cannot acknowledge a newer update. */
+    public static function operation(User $actor, string $accountId, array $r, string $message, bool $released = false): void
+    {
+        $key = self::keyForAccount($accountId);
+        $box = R19Store::get($key) ?? ['items'=>[], '_version'=>0];
+        foreach ($box['items'] as $id=>$notice) {
+            if (($notice['type'] ?? '') === 'operation' && $notice['sourceId'] === $r['id']) {
+                unset($box['items'][$id]);
+            }
+        }
+        $approval = $r['type']==='purchase' && ($r['financeStatus']??'')==='pending'
+            && $accountId !== $r['ownerId'] && $message === $r['stage'];
+        $id = self::id('operation:'.$r['id'].':'.$accountId.':'.Str::ulid());
+        $box['items'][$id] = [
+            'id'=>$id, 'type'=>'operation','sourceId'=>$r['id'], 'taskId'=>'',
+            'title'=>$released ? $r['requestNo'].' · إلغاء التعيين' : $r['requestNo'].' · '.$r['title'], 'source'=>$actor->name,
+            'body'=>$released ? 'أُلغي تكليفك بهذا الطلب قبل بدء التنفيذ.' : $message, 'urgent'=>false, 'recipientIds'=>[$accountId],
+            'details'=>['approval'=>$approval,'released'=>$released], 'createdAt'=>now()->toIso8601String(),
+        ];
+        R19Store::put($key,$box,$box['_version']);
+    }
+
+    public static function operationUnread(User $actor): array
+    {
+        $unread = [];
+        foreach (R19Store::get(self::key($actor))['items'] ?? [] as $notice) {
+            if (($notice['type'] ?? '')==='operation' && empty($notice['readAt'])) {
+                $unread[$notice['sourceId']] = true;
+            }
+        }
+        return $unread;
+    }
+
+    public static function readOperation(User $actor, string $requestId): void
+    {
+        $key = self::key($actor);
+        $box = R19Store::get($key);
+        foreach ($box['items'] ?? [] as $id=>$notice) {
+            if (($notice['type'] ?? '')==='operation' && $notice['sourceId']===$requestId && empty($notice['readAt'])) {
+                $box['items'][$id]['readAt'] = now()->toIso8601String();
+                R19Store::put($key,$box,$box['_version']);
+                return;
+            }
+        }
     }
 
     public static function version(User $user): int
@@ -500,9 +549,57 @@ final class R19Notifications
         return self::id('task:'.$task['id'].':'.self::owner($user).':approval:'.$cycle);
     }
 
+    /** Recheck even replayed receipts, sharing one lookup across a read snapshot. */
+    private static function quotationReviews(User $user): array
+    {
+        return Setting::memoizedRead('@r19-quotation-reviews:'.$user->id, fn () => self::loadQuotationReviews($user));
+    }
+
+    /** Project only current reviews. No prices, notes or client details enter the inbox. */
+    private static function loadQuotationReviews(User $user): array
+    {
+        if ($user->must_change || !$user->allows('sales', 'view')
+            || (!$user->allows('sales', 'details') && !SalesCustomerScope::canWork($user, 'details'))) return [];
+
+        $manager = SalesQuotationReview::manager($user);
+        $account = (string) $user->id;
+        $rows = Quotation::query()
+            ->where(function ($query) use ($account, $manager) {
+                $query->where('data->salesReview->submittedBy', $account)
+                    ->whereIn('data->salesReview->state', ['approved', 'returned']);
+                if ($manager) $query->orWhere('data->salesReview->state', 'pending');
+            })
+            ->where(fn ($query) => $query->whereIn('data->status', ['draft', 'sent'])->orWhereNull('data->status'))
+            ->get(['id', 'customer_id', 'data->customerId as customer_ref', 'data->department as department',
+                'data->number as quote_number', 'data->status as quote_status', 'data->salesReview->state as review_state',
+                'data->salesReview->submittedBy as submitted_by', 'data->salesReview->revision as review_revision',
+                'data->salesReview->at as reviewed_at']);
+        $titles = ['pending' => 'عرض سعر بانتظار اعتمادك', 'approved' => 'اعتمد مدير المبيعات عرض السعر',
+            'returned' => 'أعاد مدير المبيعات عرض السعر للتعديل'];
+        $result = [];
+        foreach ($rows as $row) {
+            $state = $row->review_state;
+            if (!isset($titles[$state]) || ($state === 'pending' ? !$manager : $row->submitted_by !== $account)) continue;
+            if ($state === 'approved' && $row->quote_status === 'sent') continue;
+            if (!RecordAccess::readable($user, 'quotations', [
+                'id' => $row->id, 'customerId' => $row->customer_id ?: $row->customer_ref, 'department' => $row->department,
+            ], 'details')) continue;
+            $number = preg_match('/^S[0-9]{1,20}$/D', (string) $row->quote_number) ? $row->quote_number : '';
+            // An edit during review keeps the receipt. A new submission has its own revision.
+            $id = self::id(implode(':', [self::QUOTE_REVIEW, $account, $row->id, $state, $row->review_revision]));
+            $result[$id] = [
+                'id' => $id, 'type' => self::QUOTE_REVIEW, 'sourceId' => $row->id,
+                'title' => $titles[$state].($number !== '' ? ' · '.$number : ''), 'body' => '',
+                'source' => 'المبيعات', 'taskId' => '', 'recipientIds' => [$account], 'urgent' => false,
+                'details' => ['state' => $state, 'number' => $number], 'createdAt' => $row->reviewed_at,
+            ];
+        }
+        return $result;
+    }
+
     private static function sourceRows(User $user, array $waiting): array
     {
-        $result = [];
+        $result = self::quotationReviews($user);
         $recipient = self::owner($user);
         foreach (DepartmentManagers::workCoverage()['manual'] as $department => $grant) {
             if (!in_array((string)$user->id, [$grant['delegateUserId'], $grant['managerUserId']], true)) continue;
@@ -759,11 +856,28 @@ final class R19Notifications
     }
 
     /** Authorization is checked again for retained delivery snapshots. */
-    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null, ?bool $packageManager = null): bool
+    private static function visible(User $user, array $notice, ?Collection $taskSnapshots = null, ?array $boards = null, ?bool $packageManager = null, ?array $requests = null): bool
     {
         if (!$user->active) return false;
+        if (($notice['type'] ?? '') === 'operation') {
+            if (!in_array((string)$user->id, $notice['recipientIds']??[],true)) return false;
+            // A cancellation receipt contains only the reference and a fixed message.
+            // The former worker no longer has access to the request or its files.
+            if (!empty($notice['details']['released'])) return true;
+            if (!empty($notice['details']['approval'])) {
+                $pending = Setting::memoizedRead('@operation-approvals:'.$user->id, fn()=>
+                    array_column(OperationsFinance::inbox($user),'id'));
+                return in_array($notice['sourceId'],$pending,true);
+            }
+            $requests ??= OperationsRequests::getMany([$notice['sourceId']]);
+            $request = $requests[$notice['sourceId']] ?? null;
+            return $request && OperationsRequests::readable($user,$request);
+        }
         if (($notice['type'] ?? '') === LongPrimaryReminder::TYPE) {
             return LongPrimaryReminder::visible($user, $notice);
+        }
+        if (($notice['type'] ?? '') === self::QUOTE_REVIEW) {
+            return isset(self::quotationReviews($user)[$notice['id']]);
         }
         if (($notice['type'] ?? '') === self::WORK_ENDING) {
             foreach (DepartmentManagers::workCoverage()['manual'] as $grant) {
@@ -776,7 +890,11 @@ final class R19Notifications
             return self::addressed($user, $notice) && ($packageManager ?? self::canDistributePackages($user));
         }
         if (($notice['type'] ?? '') === self::PACKAGE_REDUCTION) {
-            return self::addressed($user, $notice) && TaskPricing::canApprove($user);
+            if (!self::addressed($user, $notice) || !TaskPricing::canApprove($user)) return false;
+            if (!SalesCustomerAssignments::restricted($user)) return true;
+            $pending = Setting::memoizedRead('@package-review-ids:'.$user->id, fn () =>
+                array_fill_keys(array_column(CustomerPackages::pendingReductionReviews($user), 'id'), true));
+            return isset($pending[$notice['sourceId']]);
         }
         if (($notice['type'] ?? '') === self::CLIENT_APPROVAL_REMINDER) {
             return self::addressed($user, $notice) && KeyAccountTaskFlow::employee($user) !== null;
@@ -861,7 +979,7 @@ final class R19Notifications
                 && ($notice['eventSource'] ?? '') === self::ROUTINE_TASK_NOTICE_SOURCE) {
                 $urgentHandoffs[$notice['taskId']] = TaskExecutionClock::epoch($notice['createdAt']);
             }
-            if (in_array($notice['type'] ?? '', [self::PACKAGE_DISTRIBUTION, self::PACKAGE_REDUCTION, self::WORK_ENDING], true)) {
+            if (in_array($notice['type'] ?? '', [self::PACKAGE_DISTRIBUTION, self::PACKAGE_REDUCTION, self::WORK_ENDING, self::QUOTE_REVIEW], true)) {
                 unset($items[$id]);
                 continue;
             }
@@ -928,7 +1046,10 @@ final class R19Notifications
             ? self::distributionDepartments($user, self::managedDepartments($user)) : [];
         $packageManager = in_array(self::PACKAGE_DISTRIBUTION, array_column($items, 'type'), true)
             && self::canDistributePackages($user);
-        $stored = array_filter($items, fn (array $notice) => self::visible($user, $notice, $taskSnapshots, $boards, $packageManager));
+        $operationIds = array_column(array_filter($items,fn($n)=>($n['type']??'')==='operation'
+            && empty($n['details']['approval'])), 'sourceId');
+        $requests = OperationsRequests::getMany($operationIds);
+        $stored = array_filter($items, fn (array $notice) => self::visible($user,$notice,$taskSnapshots,$boards,$packageManager,$requests));
         return [$stored, $taskSnapshots];
     }
 
