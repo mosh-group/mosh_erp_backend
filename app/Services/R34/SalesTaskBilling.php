@@ -23,7 +23,7 @@ final class SalesTaskBilling
     private static function ownedTasks(User $actor, bool $approved): Builder
     {
         if ($approved) {
-            return Task::query()->whereNull('parent_id')->where('department', 'المحاسبة')
+            return Task::query()->with('parent')->where('department', 'المحاسبة')
                 ->where('status', 'awaiting_invoice')->whereIn('data->pricingStatus', ['approved', 'free']);
         }
         $legacy = AuditEvent::where('actor_id', $actor->id)->where('resource', 'tasks')
@@ -123,10 +123,23 @@ final class SalesTaskBilling
         }, 3);
     }
 
+    /** The parent's own work and its other children can remain open. Its identity,
+     * customer and billing scope are still authoritative for this deliverable. */
+    public static function eligibleSubtask(Task $task): bool
+    {
+        $data = $task->data;
+        return $task->parent_id !== null && $task->parent_id === (string) ($data['parentTaskId'] ?? '')
+            && in_array($data['pricingStatus'] ?? '', ['approved','free'], true)
+            && !$task->quotation_id && $task->parent
+            && self::taskCustomerId($task) !== '' && self::taskCustomerId($task) === self::taskCustomerId($task->parent)
+            && TaskPricing::independentChild($data, $task->parent);
+    }
+
     private static function ready(Task $task): bool
     {
         $data = $task->data;
-        if (PersonalTask::matches($data) || !empty($data['customerPackageId']) || !empty($data['deletedAt']) || !empty($data['parentTaskId']) || !empty($data['sharedDistributionChild'])
+        if (($task->parent_id !== null || filled($data['parentTaskId'] ?? null)) && !self::eligibleSubtask($task)) return false;
+        if (PersonalTask::matches($data) || !empty($data['customerPackageId']) || !empty($data['deletedAt']) || !empty($data['sharedDistributionChild'])
             || !in_array($data['status'] ?? '', [...self::COMPLETED, 'in_progress'], true)) {
             return false;
         }
@@ -151,7 +164,9 @@ final class SalesTaskBilling
         return $children->every(static function (Task $child): bool {
             if (!empty($child->data['sharedTeamContainer'])) return self::childrenCompleted($child, true);
 
-            return in_array($child->data['status'] ?? '', self::COMPLETED, true)
+            $freeArchive = ($child->data['status'] ?? '') === 'archived_no_invoice'
+                && ($child->data['pricingStatus'] ?? '') === 'free';
+            return ($freeArchive || in_array($child->data['status'] ?? '', self::COMPLETED, true))
                 && self::childrenCompleted($child, false);
         });
     }
@@ -166,7 +181,9 @@ final class SalesTaskBilling
 
     private static function pricedInvoice(Task $task, Invoice $invoice): bool
     {
-        return (string) ($invoice->data['finance21']['pricedTaskId'] ?? '') === (string) $task->id;
+        $finance = $invoice->data['finance21'] ?? [];
+        return (string) ($finance['pricedTaskId'] ?? '') === (string) $task->id
+            && ($task->parent_id === null || (string)($finance['partyId'] ?? '') === self::taskCustomerId($task));
     }
 
     private static function invoice(Task $task, ?Quotation $quote): ?Invoice
@@ -190,6 +207,13 @@ final class SalesTaskBilling
                 if (!empty($quote->data['number'])) $rows->orWhere('data->source', (string) $quote->data['number']);
             }
         });
+
+        // A historical child link blocks duplicates even if a different party
+        // or display status was recorded. Only expose a signed matching invoice.
+        if ($task->parent_id !== null) {
+            return $query->where(fn (Builder $rows) => $rows->whereNull('data->finance21->status')
+                ->orWhere('data->finance21->status', '<>', 'cancelled'))->first();
+        }
 
         $customerId = self::taskCustomerId($task);
         if ($customerId !== '') {
@@ -217,10 +241,16 @@ final class SalesTaskBilling
             'title' => $data['title'] ?? '', 'customer' => $data['customer'] ?? '', 'sourceNo' => $quote?->data['number'] ?? '',
             'billingState' => 'ready', 'billingMessage' => '', 'invoice' => $invoice ? self::invoiceSummary($invoice) : null,
             'currency' => '', 'lines' => [], 'total' => null];
+        if ($task->parent_id !== null) {
+            $parent = $task->parent->data;
+            $item['parentTaskNo'] = ($parent['taskNo'] ?? '') ?: ($parent['number'] ?? $task->parent_id);
+            $item['parentTaskTitle'] = $parent['title'] ?? '';
+        }
         if (in_array($data['pricingStatus'] ?? '', ['approved', 'free'], true)) {
             $decision = TaskPricing::decision((string) $task->id);
             $item['pricing'] = $decision;
             if ($invoice && !self::pricedInvoice($task, $invoice)) {
+                if ($task->parent_id !== null) $item['invoice'] = null;
                 return array_replace($item, ['billingState' => 'needs_details', 'billingMessage' => self::REVIEW_INVOICE]);
             }
             if ($data['pricingStatus'] === 'free') {

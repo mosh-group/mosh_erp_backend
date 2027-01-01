@@ -316,10 +316,15 @@ class BusinessRules
         if (!$old && empty($d['parentTaskId']) && empty($d['customerPackageId']) && !PersonalTask::matches($d)) {
             self::bindTaskCustomer($a, $d);
         }
+        $directParent = null;
         if (!empty($d['parentTaskId'])) {
             self::need((string)$d['id']!==(string)$d['parentTaskId'],'المهمة لا تكون فرعاً من نفسها.');
             $parent=Task::find($d['parentTaskId']); $seen=[(string)$d['id']];
-            if (!$old && $parent) SalesOrderWork::inherit($parent, $d);
+            $directParent = $parent;
+            if (!$old && $parent) {
+                SalesOrderWork::inherit($parent, $d);
+                TaskPricing::inheritCustomer($a, $parent, $d);
+            }
             if ($parent && ($old['parentTaskId'] ?? null) !== $d['parentTaskId']) {
                 abort_if($old && ($parent->data['pricingStatus'] ?? '') === SalesOrderWork::PRICING, 409,
                     'أنشئ المهمة من أمر البيع أو من مهماته المرتبطة.');
@@ -459,7 +464,7 @@ class BusinessRules
             }
         }
         SalesOrderWork::guard($a, $old, $d);
-        TaskPricing::observe($a, $old, $d);
+        TaskPricing::observe($a, $old, $d, $directParent);
         TaskExecutionClock::recordApprovedExecution($old, $d);
         // Credit the actual delivery before returning the task to Marketing for confirmation.
         PostPublication::observe($a, $old, $d);
@@ -469,7 +474,8 @@ class BusinessRules
     {
         return ($task['pricingStatus'] ?? '') !== SalesOrderWork::PRICING
             && empty($task['customerPackageId']) && (!empty($task['sharedDistributionRoot'])
-            || Task::where('parent_id', (string)$task['id'])->count() >= 2);
+            || (Task::where('parent_id', (string)$task['id'])->count() >= 2
+                && !TaskPricing::hasIndependentChildren((string)$task['id'])));
     }
 
     public static function requireTaskChildrenFinished(array $task): void
@@ -771,7 +777,8 @@ class BusinessRules
             $parent = Task::find($parentId)?->document();
             if (!$parent || $parent['status']!=='in_progress' || !empty($parent['parentTaskId'])
                 || !empty($parent['customerPackageId']) || !empty($parent['sharedDistributionRoot']) || !empty($parent['packageReady'])
-                || Task::where('parent_id',$parentId)->whereNotIn('status',$done)->exists()) continue;
+                || Task::where('parent_id',$parentId)->whereNotIn('status',$done)->exists()
+                || TaskPricing::hasIndependentChildren($parentId)) continue;
             $next = $parent;
             $next['packageReady'] = true;
             $next['packageReadyAt'] = now()->toIso8601String();

@@ -83,6 +83,34 @@ final class TaskPricingTest extends TestCase
             ['confirmSale'=>true,'approved'=>true]+$input);
     }
 
+    public function test_executive_sees_actual_cost_even_if_someone_else_approved_and_must_review_late_purchases(): void
+    {
+        $this->finish('90.00');
+        $empty = $this->asUser('ceo')->getJson(self::QUEUE)->assertOk()
+            ->assertJsonMissingPath('data.items.0.purchaseCosts')->json('data.items.0.purchaseRevision');
+        $purchase = (string) Str::ulid();
+        Setting::create(['id'=>'_ops_request:'.$purchase, 'value'=>[
+            'id'=>$purchase, 'taskId'=>self::ID, 'ownerId'=>'buyer', 'orderNo'=>'PR-01',
+            'type'=>'purchase', 'status'=>'done', 'financeStatus'=>'purchased',
+        ]]);
+        Setting::create(['id'=>'_ops_finance:'.$purchase,'value'=>[
+            'id'=>$purchase, 'officerId'=>'buyer', 'approvedById'=>'u-other', 'status'=>'purchased',
+            'currency'=>'SYP','chosen'=>1,'quotes'=>[['amount'=>'99'],['supplier'=>'private-supplier','amount'=>'300000']],
+        ]]);
+        $this->decide(['amount'=>'90','purchaseRevision'=>$empty])->assertConflict();
+        $this->decide(['amount'=>'90'])->assertConflict();
+        $this->asUser('other')->getJson(self::QUEUE)->assertForbidden();
+        $new = $this->asUser('ceo')->getJson(self::QUEUE)->assertOk()
+            ->assertDontSee('private-supplier')->assertJsonMissingPath('data.items.0.quotes')
+            ->assertJsonPath('data.items.0.purchaseCosts.references.0','PR-01')
+            ->assertJsonPath('data.items.0.purchaseCosts.totals.0.amount','300000.00')
+            ->assertJsonPath('data.items.0.purchaseCosts.totals.0.currency','SYP')
+            ->json('data.items.0.purchaseRevision');
+        $this->assertNotSame($empty, $new);
+        $this->decide(['amount'=>'90','purchaseRevision'=>$new])->assertOk();
+        $this->assertStringNotContainsString('300000',json_encode(Task::findOrFail(self::ID)->data));
+    }
+
     public function test_new_unpriced_work_cannot_be_added_to_a_manual_invoice_or_marked_approved_in_a_patch(): void
     {
         $this->createTask(null);

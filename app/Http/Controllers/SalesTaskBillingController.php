@@ -20,6 +20,7 @@ final class SalesTaskBillingController extends Controller
         $input = $request->validate([
             'version' => 'required|integer|min:1', 'requestId' => 'required|string|min:8|max:128',
             'amount' => 'required', 'currency' => 'required|string|size:3', 'reason' => 'nullable|string|max:1000',
+            'purchaseRevision' => 'sometimes|string|size:64',
         ]);
         return $this->ok(TaskPricing::approve($request->user(), $task, $input));
     }

@@ -3,7 +3,7 @@
 namespace App\Support;
 
 use App\Models\{Customer, Invoice, Task, User};
-use App\Services\R34\CommandContext;
+use App\Services\R34\{CommandContext, SalesTaskBilling};
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
@@ -228,6 +228,21 @@ trait CustomerPackageBilling
         }
         $ids = $after['taskIds'] ?? [];
         if (isset($after['salesOrderId']) && CommandContext::permits(SalesOrderBilling::DRAFT, (string)$invoice['id'])) return;
+        // Only the signed, single-child invoice may cross an ordinary parent's
+        // independent price. Keep the full ancestor check for manual selections.
+        $priced = $after['pricedTaskId'] ?? null;
+        if (is_string($priced) && $ids === [$priced] && ($after['status'] ?? '') !== 'cancelled'
+            && (($old && ($before['pricedTaskId'] ?? '') === $priced)
+                || (!$old && CommandContext::permits(SalesTaskBilling::DRAFT_CONTEXT, (string)$invoice['id'])))) {
+            $task = Task::findOrFail($priced);
+            if ($task->parent_id !== null || filled($task->data['parentTaskId'] ?? null)) {
+                abort_unless(SalesTaskBilling::eligibleSubtask($task)
+                    && ($task->data['pricingStatus'] ?? '') === 'approved'
+                    && (string)($after['partyId'] ?? '') === (string)($task->customer_id ?: ($task->data['customerId'] ?? '')),
+                    409, 'راجع ارتباط المهمة الفرعية بعميلها ومهمتها الأساسية.');
+                return;
+            }
+        }
         if (!$ids || $ids === ($before['taskIds'] ?? [])) return;
         abort_unless(is_array($ids) && array_is_list($ids) && count(array_filter($ids, 'is_scalar')) === count($ids),
             422, 'تحقق من معرّفات المهام.');

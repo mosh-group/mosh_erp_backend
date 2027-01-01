@@ -208,6 +208,25 @@ final class SalesOrderWorkflowTest extends TestCase
         $this->assertSame('sales_order',Task::findOrFail('ongoing')->data['pricingStatus']);
     }
 
+    public function test_link_cannot_sweep_an_independently_priced_child_into_an_order(): void
+    {
+        $this->login('rep1')->standalone('project');
+        $this->login('lead')->standalone('delivery',['parentTaskId'=>'project']);
+        $this->finishWork('delivery',true);
+        $this->approve();
+        $this->confirm();
+        $input = $this->login('rep1')->linkRequest('project');
+        User::create(['id'=>'account-admin','name'=>'Admin','username'=>'mosh_admin','is_root'=>true,'role_id'=>'app_programmer',
+            'auth_version'=>1,'active'=>true,'must_change'=>false,'data'=>[],'password'=>'Fixture-only12!']);
+        $this->login('admin')->postJson('/api/r34/tasks/delivery/approve-pricing',[
+            'requestId'=>'approve-order-child', 'version'=>4, 'amount'=>'47.50', 'currency'=>'USD',
+        ])->assertOk();
+        $this->login('rep1')->getJson(self::CANDIDATES)->assertOk()->assertJsonCount(0,'data.items');
+        $this->postJson(self::LINK,$input)->assertConflict();
+        $this->assertNull(Task::findOrFail('project')->quotation_id);
+        $this->assertSame('approved', Task::findOrFail('delivery')->data['pricingStatus']);
+    }
+
     public function test_link_is_rechecked_after_reassignment_or_without_tasks_choice(): void
     {
         $this->login('rep1')->standalone('own');
