@@ -362,8 +362,8 @@ final class OperationsRequests
                     }
                 } else {
                     abort_if(!empty($r['workerId']),409,'يُنهي الموظف المكلّف طلبه من لوحة التنفيذ.');
-                    abort_if($action==='done' && $r['type']==='purchase' && !in_array($r['financeStatus'],['approved','purchased'],true),
-                        422,'بانتظار الموافقة المالية على الشراء.');
+                    abort_if($action==='done' && $r['type']==='purchase' && $r['financeStatus']!=='purchased',
+                        422,'سجّل الشراء بعد الموافقة المالية قبل تأكيد التسليم.');
                     abort_if($action==='fail' && !$note,422,'اكتب سبب التعذّر.');
                     $r['status']=$action==='done'?'done':'failed';
                     $r['stage']=$action==='done'?'تم التنفيذ':'تعذّر التنفيذ';

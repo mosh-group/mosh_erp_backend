@@ -105,6 +105,7 @@ final class SalesOrderLink
                     $owner = $owners[$parent] ?? null;
                     if ($owner === null || isset($invalid[$owner])) continue;
                     if (isset($billed[$row->id]) || !empty($data['finance21InvoiceId']) || !empty($data['finance21ExternalInvoice'])
+                        || in_array($data['pricingStatus'] ?? '', ['approved','free'], true)
                         || (filled($data['parentTaskId'] ?? null) && (string)$data['parentTaskId'] !== $parent)) {
                         $invalid[$owner] = true;
                         continue;

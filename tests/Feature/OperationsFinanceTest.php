@@ -128,6 +128,8 @@ final class OperationsFinanceTest extends TestCase
             ->assertJsonMissingPath('data.record.history')->assertJsonMissingPath('data.record.reason');
         $this->asAccount('buyer');
         $this->getJson($this->url)->assertJsonPath('data.record.approvedById','ops-high');
+        $this->postJson(self::REQUESTS.'/'.$this->id, ['requestId'=>'approved-only','action'=>'done','version'=>5])
+            ->assertUnprocessable();
         $this->postJson($this->url.'/decision', $this->decision(5, 'purchased'))->assertJsonPath('data.status','purchased');
         $this->assertSame('تم الشراء وبانتظار التسليم', $this->notification('requester')['body']);
         $this->postJson(self::REQUESTS.'/'.$this->id, ['requestId'=>'request-completed','action'=>'done','version'=>6])->assertOk();
