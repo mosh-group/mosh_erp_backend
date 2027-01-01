@@ -42,6 +42,8 @@ trait CustomerPackageReductions
         if (!TaskPricing::canApprove($actor)) return [];
         return Setting::whereRaw('substr(id, 1, ?) = ?', [strlen(self::PREFIX), self::PREFIX])
             ->whereNull('value->archive')->where('value->latestReduction->status', 'pending')
+            ->when(SalesCustomerAssignments::restricted($actor), fn ($query) =>
+                $query->whereIn('value->customerId', SalesCustomerAssignments::ids($actor)))
             ->get(['value->id as packageId', 'value->number as packageNumber', 'value->name as packageName',
                 'value->latestReduction as reduction'])
             ->map(static fn ($row) => ['id' => $row->packageId, 'number' => $row->packageNumber,
@@ -68,6 +70,7 @@ trait CustomerPackageReductions
         R19Store::commit($actor, 'customer-packages:reduce:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
             abort_unless(self::canSubmitReduction($actor), 403);
             $package = self::find($id);
+            abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
             abort_unless($package['_version'] === (int) $values['version'], 409, 'تغيّرت الباقة. حدّث التفاصيل قبل إرسال الطلب.');
             self::requireOpenAgreement($package);
             abort_if(($package['latestReduction']['status'] ?? '') === 'pending', 409, 'يوجد طلب تخفيض بانتظار الموافقة.');
@@ -75,7 +78,8 @@ trait CustomerPackageReductions
             abort_unless($values['target'] < $from && array_sum($package['targets']) - $from + $values['target'] > 0,
                 422, 'اختر عدداً أقل وأبقِ بنداً واحداً على الأقل ضمن الباقة.');
             $principal = User::where('username', 'mosh_admin')->first();
-            abort_unless($principal?->primaryAdmin() || TaskPricing::executive(), 409, 'لا يوجد حساب موافقة متاح حالياً.');
+            abort_unless($principal?->primaryAdmin() || (($executive = TaskPricing::executive())
+                && SalesCustomerScope::assigned($executive, $package['customerId'])), 409, 'لا يوجد حساب موافقة متاح حالياً.');
             $request = [
                 'id' => (string) Str::ulid(), 'status' => 'pending', 'kind' => $values['kind'], 'from' => $from,
                 'target' => $values['target'], 'reason' => $values['reason'], 'requestedById' => (string) $actor->id,
@@ -99,6 +103,7 @@ trait CustomerPackageReductions
             function (string $tx) use ($actor, $id, $reductionId, $values) {
                 abort_unless(TaskPricing::canApprove($actor), 403);
                 $package = self::find($id);
+                abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
                 $request = $package['latestReduction'] ?? [];
                 abort_unless(($request['id'] ?? '') === $reductionId && $request['status'] === 'pending',
                     409, 'صدر قرار على الطلب أو تغيّر. حدّث تفاصيل الباقة.');

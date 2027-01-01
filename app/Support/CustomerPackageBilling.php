@@ -2,7 +2,7 @@
 
 namespace App\Support;
 
-use App\Models\{Invoice, Task, User};
+use App\Models\{Customer, Invoice, Task, User};
 use App\Services\R34\CommandContext;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
@@ -39,6 +39,7 @@ trait CustomerPackageBilling
         R19Store::commit($actor, 'customer-packages:price:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
             abort_unless(self::permissions($actor)['price'], 403);
             $package = self::find($id);
+            abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
             abort_if(self::invoices([$id]), 409, 'ألغِ الفاتورة المرتبطة قبل تغيير سعر الباقة.');
             $prior = $package['pricing'] ?? null;
             $package['pricing'] = self::prices($package, $values);
@@ -64,6 +65,79 @@ trait CustomerPackageBilling
         return $linked;
     }
 
+    /** Accounting sees one agreement, including finished work still awaiting invoicing. */
+    public static function salesOutlook(User $actor): array
+    {
+        if (!TaskPricing::canBill($actor) || !self::permissions($actor)['bill']) return [];
+        $packages = self::index($actor)['items'];
+        if (!$packages) return [];
+
+        $active = Customer::whereIn('id', array_unique(array_column($packages, 'customerId')))
+            ->get(['id', 'data->active as active', 'data->deletedAt as deletedAt'])
+            ->filter(fn (Customer $customer) => !$customer->deletedAt && filter_var($customer->active ?? true, FILTER_VALIDATE_BOOLEAN))
+            ->keyBy('id');
+        $conflicts = in_array('ready', array_column($packages, 'billingStatus'), true)
+            ? self::legacyTaskInvoicePackages() : [];
+        $rows = [];
+        foreach ($packages as $package) {
+            $counts = $package['counts'];
+            $created = array_sum(array_column($counts, 'created'));
+            $done = array_sum(array_column($counts, 'done'));
+            $stage = $package['billingStatus'];
+            $currency = $package['currency'] ?? '';
+            // These are the exact two fees used by invoiceDraft. Never substitute budget or spend.
+            $total = $package['customerTotal'] ?? null;
+            if (!in_array($currency, explode(',', self::CURRENCIES), true)
+                || !is_string($total) || !preg_match('/^[0-9]{1,12}\.\d{2}$/D', $total)
+                || bccomp($total, '0', 2) <= 0) $total = null;
+            $reason = null;
+            if (!isset($package['invoice'])) {
+                if ($total === null) $reason = 'يلزم تحديد سعر الباقة وعملتها.';
+                elseif (!isset($active[$package['customerId']]) || blank($package['customer'])) $reason = 'راجع حساب عميل الباقة.';
+                elseif (($stage === 'ready' && isset($conflicts[$package['id']])) || ($stage === 'pending' && self::allDelivered($package['targets'], $counts))) {
+                    $reason = 'راجع ارتباط مهام الباقة بفواتير سابقة.';
+                }
+                $stage = $reason ? 'review' : ($stage === 'ready' ? 'ready' : ($created ? 'in_progress' : 'waiting'));
+            }
+            $rows[] = [
+                'kind' => 'package', 'id' => $package['id'], 'number' => $package['number'], 'title' => $package['name'],
+                'customer' => $package['customer'], 'currency' => $currency, 'total' => $total, 'stage' => $stage,
+                'completed' => $done, 'count' => array_sum($package['targets']),
+                ...($reason ? ['reason' => $reason] : []),
+                ...(isset($package['invoice']) ? ['invoice' => $package['invoice']] : []),
+            ];
+        }
+        return $rows;
+    }
+
+    /** Old manual invoices can reference a deliverable or its child without a package ID.
+     * Walk their parent IDs in batches instead of loading each package tree and its history. */
+    private static function legacyTaskInvoicePackages(): array
+    {
+        $ids = $seen = $blocked = [];
+        $manual = Invoice::whereNull('data->finance21->customerPackageId')->whereNotNull('data->finance21->taskIds')
+            ->where(fn ($query) => $query->whereNull('data->finance21->status')->orWhere('data->finance21->status', '!=', 'cancelled'))
+            ->select(['data->finance21->taskIds as refs'])->withCasts(['refs' => 'array'])->cursor();
+        foreach ($manual as $invoice) {
+            foreach ((array) $invoice->refs as $id) if (is_scalar($id)) $ids[(string) $id] = true;
+        }
+        while ($ids) {
+            $seen += $ids;
+            $next = [];
+            foreach (array_chunk(array_keys($ids), 400) as $chunk) {
+                $tasks = Task::whereIn('id', array_map('strval', $chunk))->whereNotIn('status', ['cancelled', 'canceled'])
+                    ->get(['parent_id', 'data->customerPackageId as packageId', 'data->deletedAt as deletedAt']);
+                foreach ($tasks as $task) {
+                    if ($task->deletedAt) continue;
+                    if ($task->packageId) $blocked[$task->packageId] = true;
+                    elseif ($task->parent_id && !isset($seen[$task->parent_id])) $next[$task->parent_id] = true;
+                }
+            }
+            $ids = $next;
+        }
+        return $blocked;
+    }
+
     public static function invoiceDraft(User $actor, string $id, array $input): array
     {
         abort_unless(self::permissions($actor)['bill'], 403);
@@ -71,6 +145,7 @@ trait CustomerPackageBilling
         $receipt = R19Store::commit($actor, 'customer-packages:invoice:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
             abort_unless(self::permissions($actor)['bill'], 403);
             $package = self::find($id);
+            abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
             $projected = self::project([$package], $actor, true)[0];
             if (isset($projected['invoice'])) return ['invoiceId' => $projected['invoice']['id'], 'created' => false];
             abort_unless($package['_version'] === (int) $values['version'], 409, 'تغيّرت الباقة. راجع سعرها قبل الفوترة.');
@@ -152,6 +227,7 @@ trait CustomerPackageBilling
             return;
         }
         $ids = $after['taskIds'] ?? [];
+        if (isset($after['salesOrderId']) && CommandContext::permits(SalesOrderBilling::DRAFT, (string)$invoice['id'])) return;
         if (!$ids || $ids === ($before['taskIds'] ?? [])) return;
         abort_unless(is_array($ids) && array_is_list($ids) && count(array_filter($ids, 'is_scalar')) === count($ids),
             422, 'تحقق من معرّفات المهام.');

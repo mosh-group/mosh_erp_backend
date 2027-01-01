@@ -10,6 +10,9 @@ use Illuminate\Support\Facades\DB;
 class ResourceController extends Controller
 {
     public static function rows(Request $r,string $resource): array {
+        return Setting::readOnlySnapshot(fn () => self::projectRows($r, $resource));
+    }
+    private static function projectRows(Request $r, string $resource): array {
         if ($resource==='tasks') {
             $tasks = TaskReadQuery::forDatabase();
             return Setting::readOnlySnapshot(fn() => $tasks->documents($r->user(),

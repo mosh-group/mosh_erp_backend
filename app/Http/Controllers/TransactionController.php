@@ -28,6 +28,11 @@ class TransactionController extends Controller
                 // An idempotency receipt can predate a sales manager hiding this account.
                 // Never replay its old contact fields to an ordinary employee.
                 foreach ($response['changes'] as $i => $item) {
+                    if (!empty($item['data']) && !\App\Support\SalesCustomerScope::permits(
+                        $r->user(), $item['resource'], $item['data'])) {
+                        $response['changes'][$i]['data'] = null;
+                        continue;
+                    }
                     if ($item['resource'] !== 'customers' || empty($item['data'])) continue;
                     $current = Customer::find($item['id']);
                     if (!$current || !RecordAccess::readable($r->user(), 'customers', $current->document())) {

@@ -43,6 +43,9 @@ final class CustomerContactsTest extends TestCase
         $this->admin->update(['data' => ['globalOverrides' => ['editCustomers' => true]]]);
         Setting::findOrFail('department-managers')->update(['value' => ['المبيعات' => 'manager']]);
         $this->customer = Customer::create(['id' => 'client', 'version' => 1, 'data' => self::ORIGINAL]);
+        \App\Support\SalesCustomerAssignments::save($this->manager, [
+            'customerId' => 'client', 'employeeIds' => ['sales'], 'version' => 0,
+        ]);
         $this->login($this->sales);
     }
 
@@ -69,13 +72,16 @@ final class CustomerContactsTest extends TestCase
         return $this->postJson(self::API, $input + ['customerId' => 'client', '_version' => $version]);
     }
 
-    public function test_sales_and_marketing_share_only_the_contact_fields_and_internal_opinion_even_when_the_survey_is_locked(): void
+    public function test_only_management_edits_contacts_while_staff_can_still_share_an_opinion_on_a_locked_survey(): void
     {
         MarketingSurveyLock::completeSubmission($this->customer);
         $this->assertFalse($this->sales->customerPermission('edit'));
         $this->getJson(self::API)->assertOk()->assertJsonPath('data.customers.0.name', 'Customer')
             ->assertJsonMissingPath('data.customers.0.phone');
         $revision = DB::table('app_locks')->where('id', 'business')->value('revision');
+        $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.canEdit', false);
+        $this->change(['phone' => 'not-authorized'])->assertForbidden();
+        $this->login($this->manager);
         $this->change(['contact' => 'Contact', 'phone' => '12345', 'email' => 'contact@example.net',
             'secondaryContacts' => [['name' => 'Deputy', 'whatsapp' => '65432']],
             'salesOpinion' => 'Private sales opinion'])->assertOk()->assertJsonPath('data._version', 2);
@@ -86,10 +92,11 @@ final class CustomerContactsTest extends TestCase
             ->assertJsonPath('data.secondaryContacts.0.name', 'Deputy')
             ->assertJsonMissingPath('data.marketingProfile')->assertJsonMissingPath('data.taxNumber');
         $this->change(['phone' => 'stale'])->assertConflict();
-        $this->change(['salesOpinion' => 'Second opinion', 'email' => ''], 2)->assertOk()->assertJsonPath('data._version', 3);
+        $this->change(['salesOpinion' => 'Second opinion', 'email' => ''], 2)->assertForbidden();
+        $this->change(['salesOpinion' => 'Second opinion'], 2)->assertOk()->assertJsonPath('data._version', 3);
         $this->login($this->sales);
         $this->getJson(self::CARD)->assertOk()->assertJsonPath('data.salesOpinion', 'Second opinion')
-            ->assertJsonPath('data.email', '')->assertJsonPath('data.contact', 'Contact');
+            ->assertJsonPath('data.email', 'contact@example.net')->assertJsonPath('data.contact', 'Contact');
         $row = $this->customer->fresh();
         $this->assertTrue(MarketingSurveyLock::locked($row));
         $this->assertSame(self::PROFILE, $row->data['marketingProfile']);

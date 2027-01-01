@@ -83,6 +83,11 @@ class BootstrapController extends Controller
         );
         return $this->ok(['state'=>$state,'settings'=>$settings,'reportingHierarchy'=>$reportingHierarchy,
             'directWorkEnabled'=>DirectWork::enabled($u),
+            'operationsRequests'=>[
+                'enabled'=>!$u->must_change,
+                'worker'=>!$u->must_change && \App\Support\OperationsDispatch::worker($u),
+                'configure'=>\App\Support\OperationsFinance::configure($u),
+            ],
             'departmentManagerCoverage'=>$u->must_change?null:\App\Support\DepartmentManagers::view($u),'loadedResources'=>$loaded,'user'=>$u->document(),'roles'=>$roles->map(fn($x)=>$x->document())->values(),
             'users'=>$users->map(fn($x)=>$x->document())->values(),'security'=>$u->root()?SessionIdle::policy(Setting::valueOf('security')):Arr::only(Setting::valueOf('security'),['minLength']),
             'revision'=>DB::table('app_locks')->where('id','business')->value('revision'),'csrfToken'=>csrf_token(),

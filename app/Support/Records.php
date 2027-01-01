@@ -37,6 +37,8 @@ class Records
         if ($action==='delete') {
             abort_unless($spec['delete'],405);
             RecordAccess::write($actor,$resource,'delete',$old,[]);
+            if ($resource === 'quotations') abort_if(($old['salesReview']['state'] ?? '') === 'pending',
+                409, 'العرض عند مدير المبيعات للمراجعة.');
             BusinessRules::deleting($actor,$resource,$old);
             if ($resource==='announcements') {
                 $data=$row->data;$data['active']=false;$data['deletedAt']=now()->toIso8601String();$data['deletedBy']=$actor->name;
@@ -52,6 +54,7 @@ class Records
             return ['resource'=>$resource,'id'=>$id,'before'=>$old,'after'=>null];
         }
         $input=$op['data']??[];
+        if ($resource === 'quotations') abort_if(array_key_exists('salesReview', $input), 403, 'قرار اعتماد العرض يصدر من مدير المبيعات.');
         if ($resource==='tasks') unset($input['participatingDepartments'],$input['creatorId'],$input['purchaseExecutiveReview'],$input['reviewExecutive'],$input['canReviewPurchaseTask'],$input['legacySocialStage'],$input['pendingManagerDistribution']);
         $allowed=array_merge($spec['fields'],['id','_version','createdAt','createdBy','updatedAt','updatedBy']);
         if ($resource === 'customers') $input = CustomerContacts::masterInput($actor, $old, $input);
@@ -86,6 +89,10 @@ class Records
         if ($unknown) throw ValidationException::withMessages(['data'=>'حقول غير معروفة: '.implode(', ',$unknown)]);
         unset($input['_version']);
         $new=array_merge($old??[],$input,['id'=>$old['id']??$id]); unset($new['_version']);
+        // A legacy editor can switch customer by name without echoing its ID.
+        if ($old && in_array($resource, ['quotations', 'service-contracts'], true)
+            && isset($input['customer']) && $input['customer'] !== ($old['customer'] ?? null)
+            && !array_key_exists('customerId', $input)) unset($new['customerId']);
         $retainedInvoiceCustomer = $resource === 'invoices' && $row?->customer_id
             && ($old['customer'] ?? '') === ($new['customer'] ?? '')
             && (string) ($old['finance21']['partyId'] ?? '') === (string) $row->customer_id
@@ -182,8 +189,12 @@ class Records
                 && empty($old['parentTaskId']) && !array_key_exists('parentTaskId', $input)) {
                 $value = $row->parent_id;
             }
+            if ($resource === 'invoices' && $column === 'quotation_id' && isset($new['finance21']['salesOrderId'])) {
+                $value = $new['finance21']['salesOrderId'];
+            }
             if ($resource === 'invoices' && $column === 'customer_id') {
                 if (\App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $id)
+                    || \App\Services\R34\CommandContext::permits(SalesOrderBilling::DRAFT, (string) $id)
                     || \App\Services\R34\CommandContext::permits(CustomerPackages::DRAFT_CONTEXT, (string) $id)) {
                     $value = $new['finance21']['partyId'];
                 } elseif ($retainedInvoiceCustomer) {
@@ -200,6 +211,9 @@ class Records
             $attrs[$column]=$value;
         }
         if ($resource === 'tasks' && $action === 'create') TaskIdReservations::registerCreate($actor, (string)$id);
+        if ($action === 'create' && in_array($resource, ['quotations', 'service-contracts'], true)) {
+            SalesDocumentNumbers::registerCreate($actor, $resource, $new);
+        }
         $row->fill($attrs)->save();
         if($resource==='payroll-hours') \App\Services\R29\PayrollAdjustments::afterHours($row->document(),$old);
         if ($resource==='employees' && config('zkteco.enabled')) app(\App\Services\ZKTeco\ZktecoService::class)->syncPrimaryMapping($row,$old);

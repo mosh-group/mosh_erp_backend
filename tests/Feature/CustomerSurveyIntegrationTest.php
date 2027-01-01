@@ -2,13 +2,14 @@
 
 namespace Tests\Feature;
 
-use App\Models\{AuditEvent, Customer, Employee, User};
+use App\Models\{AuditEvent, Customer, Employee, Setting, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\AssignsSalesCustomers;
 use Tests\TestCase;
 
 final class CustomerSurveyIntegrationTest extends TestCase
 {
-    use RefreshDatabase;
+    use AssignsSalesCustomers, RefreshDatabase;
 
     protected function beforeRefreshingDatabase(): void
     {
@@ -27,11 +28,14 @@ final class CustomerSurveyIntegrationTest extends TestCase
             'auth_version'=>1,'password'=>'Fixture-only-Strong1!','active'=>true,'must_change'=>false,
             'data'=>['globalOverrides'=>['createCustomers'=>$manager,'viewArchive'=>$manager],
                 'moduleOverrides'=>[$module=>$access]]]);
+        if ($manager && $department === 'المبيعات') {
+            Setting::findOrFail('department-managers')->update(['value' => ['المبيعات' => $key]]);
+        }
         $this->actingAs($actor)->withSession(['auth_version'=>1,'last_activity'=>time()]);
         return $actor;
     }
 
-    public function test_sales_can_choose_a_sector_without_writing_the_marketing_profile(): void
+    public function test_primary_sales_manager_can_choose_a_sector_without_writing_the_marketing_profile(): void
     {
         $this->seed();
         $this->login('seller','المبيعات',true);
@@ -48,7 +52,7 @@ final class CustomerSurveyIntegrationTest extends TestCase
     public function test_previously_readable_details_do_not_reappear_through_archive_or_retry(): void
     {
         $this->seed();
-        $this->login('seller','المبيعات',true);
+        $seller = $this->login('seller','المبيعات',true);
         $fields=['id'=>'new-client','name'=>'دار الألوان','phone'=>'private-phone','address'=>'private-address',
             'industry'=>'private-sector','industryBranches'=>['1-3','2-2']];
         $headers=['Idempotency-Key'=>'customer-create-001'];
@@ -56,6 +60,10 @@ final class CustomerSurveyIntegrationTest extends TestCase
         $event=AuditEvent::where('resource','customers')->where('record_id','new-client')->firstOrFail();
         $this->getJson('/api/audit-events/'.$event->id)->assertOk()->assertJsonPath('data.after.phone','private-phone');
 
+        // The original seller is now an assigned employee without the manager's privacy rights.
+        Setting::findOrFail('department-managers')->update(['value' => []]);
+        $this->assignSalesCustomer($seller, 'new-client');
+        $this->assertFalse($seller->customerPermission('create'));
         // Model the committed, name-only record after the manager's privacy change.
         Customer::whereKey('new-client')->update(['version'=>2,'data'=>json_encode([
             'name'=>'دار الألوان','customerPrivate'=>true,'active'=>true,

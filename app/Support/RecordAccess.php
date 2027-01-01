@@ -23,6 +23,11 @@ class RecordAccess
     }
     public static function readable(User $u,string $resource,array $d,string $action='list'): bool {
         if (!$u->active) return false;
+        if (!SalesCustomerScope::permits($u, $resource, $d)) return false;
+        if (in_array($resource, ['customers','quotations','service-contracts'], true)
+            && in_array($action, ['list','details'], true) && SalesCustomerAssignments::restricted($u)) {
+            return SalesCustomerScope::canWork($u, $action);
+        }
         if ($resource === 'hr-requests' && ProfilePhotoChange::isRequest($d)) {
             return ProfilePhotoChange::canReadRequest($u, $d);
         }
@@ -44,6 +49,7 @@ class RecordAccess
         }
         // Customers are shared: denying Sales must not cancel a Marketing grant.
         if ($resource==='customers') {
+            if (SalesCustomerAssignments::canManage($u)) return true;
             foreach (['sales','marketing','accounting'] as $customerModule) {
                 if ($u->allows($customerModule,'view') && $u->allows($customerModule,$action)) return true;
             }
@@ -248,11 +254,14 @@ class RecordAccess
         $transferTargets = null;
         $transfers = [];
         $approved = [];
+        $salesOrders = [];
         foreach ($documents as $index => &$document) {
             $roster = $document['executionRoster'] ?? null;
             unset($document['executionRoster'], $document['followUpEmployees'], $document['transferEmployees']);
             unset($document['approvedInvoiceId'], $document['pendingPublication']);
             if (($document['pricingStatus'] ?? '') === 'approved') $approved[] = $document['id'];
+            if (($document['pricingStatus'] ?? '') === SalesOrderWork::PRICING && empty($document['parentTaskId'])
+                && ($document['status'] ?? '') === 'awaiting_invoice') $salesOrders[$index] = $document['salesOrderId'];
             unset($document['handoffAvailable'], $document['managerRoutingAvailable']);
             if (ManagerTaskRouting::available($u, $document)) $document['managerRoutingAvailable'] = true;
             if (TaskHandoff::available($u, $document)) $document['handoffAvailable'] = true;
@@ -305,6 +314,13 @@ class RecordAccess
             }
             if ($people) $documents[$index]['followUpEmployees'] = $people;
         }
+        if ($salesOrders && TaskPricing::canBill($u)) {
+            $posted = \App\Models\Invoice::whereIn('quotation_id', array_values(array_unique($salesOrders)))
+                ->where('data->finance21->status', 'posted')->pluck('id','quotation_id');
+            foreach ($salesOrders as $index => $orderId) {
+                if (isset($posted[$orderId])) $documents[$index]['approvedInvoiceId'] = 'INV:'.$posted[$orderId];
+            }
+        }
         if ($approved && TaskPricing::canBill($u)) {
             $posted = TaskPricing::postedInvoices($approved);
             foreach ($documents as &$document) {
@@ -341,6 +357,12 @@ class RecordAccess
         return $documents;
     }
     public static function write(User $u,string $resource,string $action,?array $old,array $new): void {
+        SalesCustomerScope::guardWrite($u, $resource, $old, $new);
+        if (in_array($resource, ['quotations', 'service-contracts'], true)
+            && in_array($action, ['create', 'edit'], true) && SalesCustomerAssignments::restricted($u)) {
+            abort_unless(SalesCustomerScope::canWork($u, $action), 403);
+            return;
+        }
         if ($resource === 'invoices' && $action === 'create'
             && ($new['finance21']['status'] ?? '') === 'draft'
             && \App\Services\R34\CommandContext::permits(\App\Services\R34\SalesTaskBilling::DRAFT_CONTEXT, (string) $new['id'])) return;
@@ -379,9 +401,6 @@ class RecordAccess
                 abort_unless($u->allows('marketing', 'edit') || $u->customerPermission('edit'), 403);
                 return;
             }
-            // Accounting keeps its ability to update only accounting-owned fields.
-            if ($action === 'edit' && !array_diff($changed, ['currency','paymentDays','taxNumber','accountCode22'])
-                && $u->allows('accounting', 'edit')) return;
             abort_unless($u->customerPermission('edit'), 403, 'تعديل بيانات العميل محصور بالحسابات المخولة.');
             return;
         }
@@ -411,7 +430,8 @@ class RecordAccess
                 // A destination department's create permission alone cannot start a standalone task.
                 $linkedWork = !empty($d['parentTaskId']) || !empty($d['customerPackageId']);
                 abort_unless($linkedWork || filled($d['salesOrderId'] ?? null)
-                    ? $u->legacyTaskCreationGrant() || ($linkedWork ? $u->allowsWork($module, 'create') : $u->allows($module, 'create'))
+                    ? $u->legacyTaskCreationGrant() || ($linkedWork ? $u->allowsWork($module, 'create')
+                        : $u->allows($module, 'create') || $u->canCreateGeneralTask())
                     : $u->canCreateGeneralTask(), 403, 'لا تملك صلاحية إنشاء هذه المهمة.');
                 return;
             }

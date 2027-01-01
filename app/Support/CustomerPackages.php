@@ -120,8 +120,11 @@ final class CustomerPackages
     public static function index(User $actor, bool $archived = false): array
     {
         abort_unless(self::permissions($actor)['view'], 403);
+        $allowed = SalesCustomerAssignments::restricted($actor)
+            ? array_fill_keys(SalesCustomerAssignments::ids($actor), true) : null;
         $packages = array_filter(R19Store::prefixed(self::PREFIX),
-            static fn (array $pkg) => isset($pkg['archive']) === $archived);
+            static fn (array $pkg) => isset($pkg['archive']) === $archived
+                && ($allowed === null || isset($allowed[$pkg['customerId'] ?? ''])));
 
         return ['items' => self::project(array_reverse($packages), $actor)];
     }
@@ -139,6 +142,7 @@ final class CustomerPackages
         abort_unless($rights['view'] || (!$archived && isset($rights['reviewReductions'])), 403);
         return Setting::readOnlySnapshot(function () use ($actor, $id, $archived, $rights) {
             $package = self::find($id, $archived);
+            abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
             abort_unless($rights['view'] || isset($package['latestReduction']), 403);
             $detail = self::project([$package], $actor, true)[0];
             if (!$archived) self::addReductionActions($actor, $package, $detail);
@@ -170,6 +174,7 @@ final class CustomerPackages
         R19Store::commit($actor, 'customer-packages:finish:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
             abort_unless(self::canFinish($actor), 403);
             $package = self::find($id);
+            abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
             abort_if(isset($package['finishedAt']) || $package['_version'] !== (int) $values['version'],
                 409, 'تغيّرت الباقة. حدّث التفاصيل قبل الإنهاء.');
             ['counts' => $counts] = self::progress([$id]);
@@ -267,6 +272,7 @@ final class CustomerPackages
         return R19Store::commit($actor, 'customer-packages:archive:'.$id, $values, function (string $tx) use ($actor, $id, $values) {
             abort_unless(self::permissions($actor)['view'] && Cancellation::canArchive($actor), 403);
             $package = self::find($id);
+            abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 404);
             $admin = TaskQueueTransfer::canManageStore($actor);
             $tasks = self::taskTree($id, $admin);
             $preview = self::preview($actor, $package, $tasks);
@@ -470,6 +476,7 @@ final class CustomerPackages
         }
         $package = R19Store::get(self::PREFIX.$id);
         abort_unless($package && $package['id'] === $id, 422, 'الباقة غير موجودة.');
+        abort_unless(SalesCustomerScope::assigned($actor, $package['customerId']), 403);
         abort_if(isset($package['archive']), 409, 'الباقة مؤرشفة ولا يمكن إضافة مهمة إليها أو استعادتها منفردة.');
         abort_unless(($task['customerId'] ?? null) === $package['customerId'], 422, 'عميل المهمة مختلف عن عميل الباقة.');
         $customer = self::activeCustomer($package['customerId']);

@@ -1,0 +1,380 @@
+<?php
+
+namespace App\Support;
+
+use App\Models\{Setting, Task, User};
+use Illuminate\Support\Str;
+
+/**
+ * A service request is not a task or a legacy purchasing order. Only the
+ * operational envelope is shared. Financial and trip documents stay private.
+ * Mutations, version checks and receipts run under R19Store's business lock.
+ */
+final class OperationsRequests
+{
+    private const PREFIX = '_ops_request:';
+    private const FILE = '_ops_public_file:';
+    private const DEPARTMENTS = [
+        'purchase' => ['المشتريات'],
+        'logistics' => ['الخدمات الإدارية', 'اللوجستيات'],
+    ];
+
+    public static function today(): string
+    {
+        return now('Asia/Damascus')->toDateString();
+    }
+
+    public static function manager(User $actor, string $type): bool
+    {
+        foreach (self::DEPARTMENTS[$type] ?? [] as $department) {
+            if ($actor->manages($department)) return true;
+        }
+        return false;
+    }
+
+    private static function enabled(User $user): bool
+    {
+        return $user->active && !$user->must_change && ($user->root() || ($user->employee
+            && R19HrAccess::activeEmployee($user->employee) && empty($user->employee->data['archivedAt'])
+            && empty($user->employee->data['deletedAt'])));
+    }
+
+    public static function member(User $u, string $type): bool
+    {
+        if (!isset(self::DEPARTMENTS[$type]) || !self::enabled($u)) return false;
+        if (self::manager($u, $type)) return true;
+        if (!in_array(AccountAccess::department($u), self::DEPARTMENTS[$type], true)) return false;
+        // A driver/technician gets only assignments, never the coordinator's queue.
+        if ($type === 'logistics' && OperationsDispatch::worker($u)) return false;
+        return $u->allows($type === 'purchase' ? 'purchases' : 'logistics', 'view');
+    }
+
+    private static function person(User $u): array
+    {
+        return ['id'=>(string)$u->id, 'name'=>(string)$u->name, 'department'=>AccountAccess::department($u)];
+    }
+
+    private static function directory()
+    {
+        return User::where('active',true)->where('must_change',false)->whereNotNull('employee_id')
+            ->with(['employee','role'])->orderBy('name')->get()
+            ->filter(fn ($u) => self::enabled($u) && trim(AccountAccess::department($u)) !== '');
+    }
+
+    public static function people(User $u): array
+    {
+        return self::directory()->reject(fn ($other) => $other->is($u))
+            ->map(self::person(...))->values()->all();
+    }
+
+    private static function recipient(string $id): User
+    {
+        $u = User::find($id);
+        abort_unless($u && self::enabled($u), 422, 'اختر حساباً فعالاً.');
+        return $u;
+    }
+
+    private static function task(User $actor, string $id): array
+    {
+        $doc = Task::findOrFail($id)->document();
+        abort_unless(RecordAccess::readable($actor, 'tasks', $doc, 'details'), 404);
+        return ['id'=>$id, 'taskNo'=>($doc['taskNo'] ?? '') ?: ($doc['number'] ?? $id),
+            'title'=>$doc['title'] ?? $doc['service'] ?? '', 'customer'=>$doc['customer'] ?? ''];
+    }
+
+    public static function get(string $id): array
+    {
+        $r = R19Store::get(self::PREFIX.$id);
+        abort_unless($r && $r['id'] === $id, 404);
+        return $r;
+    }
+
+    private static function canTake(User $u, array $r): bool
+    {
+        return $r['status']==='new' && self::member($u,$r['type']);
+    }
+
+    private static function canAct(User $u, array $r): bool
+    {
+        if ($r['status'] !== 'active') return false;
+        if (self::manager($u, $r['type'])) return true;
+        return $r['ownerId'] === (string)$u->id
+            && ($r['type'] === 'employee' || self::member($u,$r['type']));
+    }
+
+    public static function readable(User $u, array $r): bool
+    {
+        $uid = (string)$u->id;
+        return $u->active && ($uid === $r['creatorId'] || self::canTake($u, $r)
+            || self::manager($u,$r['type']) || $uid === ($r['workerId'] ?? '')
+            || ($uid === $r['ownerId'] && ($r['type']==='employee' || self::member($u,$r['type']))));
+    }
+
+    public static function getMany(array $ids): array
+    {
+        $records = [];
+        foreach (array_chunk(array_unique($ids),300) as $part) {
+            $keys = array_map(fn ($id)=>self::PREFIX.$id,$part);
+            foreach (Setting::whereIn('id',$keys)->get(['id','value','version']) as $row) {
+                $records[$row->value['id']] = $row->value + ['_version'=>$row->version];
+            }
+        }
+        return $records;
+    }
+
+    private static function project(User $u, array $r, array $unread, bool $linked): ?array
+    {
+        $full = self::readable($u,$r);
+        if (!$full && !$linked) return null;
+        $operator = $full && (self::manager($u,$r['type']) || self::canTake($u,$r)
+            || $r['ownerId'] === (string)$u->id || ($r['workerId'] ?? '') === (string)$u->id);
+        unset($r['transferSnapshot']);
+        $r['unread'] = isset($unread[$r['id']]);
+        $r['canTake'] = $full && self::canTake($u,$r);
+        $r['canAct'] = $full && self::canAct($u,$r);
+        $r['canFinance'] = $operator && $r['type']==='purchase' && OperationsFinance::officer($u,$r);
+        $r['updatedToday'] = substr($r['updatedAt'],0,10) === self::today();
+        if (!$operator) {
+            unset($r['financeStatus']);
+            if ($r['type']==='purchase' && $r['status']==='active') $r['stage']='قيد التنفيذ';
+            $r['history'] = array_values(array_filter($r['history'], fn ($event)=>empty($event['internal'])));
+        }
+        if (!$full) {
+            // Task access alone allows following progress, not reading another person's correspondence.
+            $r['history'] = $r['files'] = [];
+            $r['lastUpdate'] = $r['details'] = $r['result'] = $r['destination'] = '';
+            $r['linkedOnly'] = true;
+        }
+        return $r;
+    }
+
+    public static function listing(User $u, string $taskId): array
+    {
+        $task = $taskId !== '' ? self::task($u,$taskId) : null;
+        $userId = (string)$u->id;
+        $owners = $manager = $member = $items = [];
+        $directory = null;
+        foreach (array_keys(self::DEPARTMENTS) as $type) {
+            $manager[$type] = self::manager($u,$type);
+            $member[$type] = self::member($u,$type);
+            $owners[$type] = [];
+            if ($manager[$type] && !$task) {
+                $directory ??= self::directory();
+                $owners[$type] = $directory->filter(fn ($other)=>self::member($other,$type))
+                    ->map(self::person(...))->values()->all();
+            }
+        }
+        $unread = R19Notifications::operationUnread($u);
+        $query = Setting::whereBetween('id',[self::PREFIX.'0', self::PREFIX.'Z']);
+        if ($task) $query->where('value->taskId', $taskId);
+        else $query->where(function ($q) use ($userId, $manager, $member) {
+            $q->where('value->creatorId',$userId)->orWhere('value->ownerId',$userId)
+                ->orWhere('value->workerId',$userId)->orWhere('value->transferSnapshot->ownerId',$userId);
+            if ($manager['logistics']) $q->orWhereNotNull('value->transferSnapshot->ownerId');
+            foreach ($manager as $type=>$all) {
+                if ($all) $q->orWhere('value->type',$type);
+                elseif ($member[$type]) $q->orWhere(fn ($new)=>$new->where('value->type',$type)->where('value->status','new'));
+            }
+        });
+        foreach ($query->orderByDesc('updated_at')->orderByDesc('id')->get() as $doc) {
+            $r = $doc->value;
+            $r['_version'] = $doc->version;
+            $public = self::project($u,$r,$unread,(bool)$task);
+            if ($public) $items[] = $public;
+            if (!$task && isset($r['transferSnapshot']) && $member['logistics']
+                && ($manager['logistics'] || $r['transferSnapshot']['ownerId'] === $userId)) {
+                $snapshot = $r['transferSnapshot'];
+                $snapshot['id'] = 'transferred-'.$r['id'];
+                $snapshot['files'] = [];
+                $items[] = $snapshot + ['canTake'=>false,'canAct'=>false,'canFinance'=>false,'unread'=>false];
+            }
+        }
+        return compact('task','items','userId','manager','member','owners') + [
+            'today'=>self::today(), 'canPurchase'=>!!$task || $u->allows('purchases','create') || $member['purchase'],
+            'canConfigure'=>OperationsFinance::configure($u), 'worker'=>OperationsDispatch::worker($u),
+            'approvals'=>$task ? [] : OperationsFinance::inbox($u), 'accounting'=>OperationsFinance::accountant($u),
+        ];
+    }
+
+    public static function store(User $actor, array $r, string $historyText, array $notifyAccountIds = []): array
+    {
+        $r['updatedAt'] = now('Asia/Damascus')->toIso8601String();
+        $r['history'][] = ['at'=>$r['updatedAt'], 'text'=>$historyText, 'by'=>$actor->name,
+            'internal'=>($r['type']==='purchase' && !empty($r['financeStatus'])
+                && !in_array($r['creatorId'], $notifyAccountIds, true))];
+        $r = R19Store::put(self::PREFIX.$r['id'], $r, (int)$r['_version']);
+        foreach (array_unique($notifyAccountIds) as $recipient) {
+            $recipient = (string)$recipient;
+            if ($recipient === '' || $recipient === (string)$actor->id) continue;
+            R19Notifications::operation($actor,$recipient,$r,$historyText);
+        }
+        return $r;
+    }
+
+    private static function routeToDepartment(string $type): array
+    {
+        $ids = [];
+        foreach (self::DEPARTMENTS[$type] as $department) {
+            $id = DepartmentManagers::effective()[$department] ?? null;
+            if ($id) $ids[] = $id;
+        }
+        return User::where('active',true)->whereIn('employee_id',$ids)->pluck('id')->all();
+    }
+
+    private static function attach(array $files): array
+    {
+        $result = [];
+        foreach ($files as $f) {
+            $name = trim($f['name']);
+            abort_if(preg_match('~[\\x00-\\x1f/\\\\]~u',$name),422,'اسم الملف غير صالح.');
+            $parts = explode(',', $f['content'], 2);
+            $bytes = isset($parts[1]) ? base64_decode($parts[1],true) : false;
+            $types = ['pdf'=>'application/pdf','png'=>'image/png','jpg'=>'image/jpeg','jpeg'=>'image/jpeg'];
+            $mime = $types[strtolower(pathinfo($name,PATHINFO_EXTENSION))] ?? '';
+            abort_unless($bytes && strlen($bytes) <= 2097152 && $mime !== '' && $parts[0] === 'data:'.$mime.';base64'
+                && (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes) === $mime,422,'أرفق صورة JPG أو PNG أو ملف PDF بحد أقصى 2 ميغابايت.');
+            $key = (string) Str::ulid();
+            R19Store::put(self::FILE.$key,['data'=>base64_encode($bytes),'mime'=>$mime],0);
+            $result[] = compact('key','name');
+        }
+        return $result;
+    }
+
+    public static function file(User $u, string $id, string $key)
+    {
+        $r = self::get($id);
+        abort_unless(self::readable($u,$r),404);
+        $meta = collect($r['files'])->firstWhere('key',$key);
+        abort_unless($meta && ($file = R19Store::get(self::FILE.$key)),404);
+        $disposition = \Symfony\Component\HttpFoundation\HeaderUtils::makeDisposition('attachment',$meta['name'],'request-file');
+        return response(base64_decode($file['data'],true),200,['Content-Type'=>$file['mime'],
+            'Content-Disposition'=>$disposition,'X-Content-Type-Options'=>'nosniff','Cache-Control'=>'private, no-store']);
+    }
+
+    private static function assign(User $actor, array &$r, string $ownerId, string $due): void
+    {
+        $type = $r['type'];
+        $isSelf = $ownerId === '' || $ownerId === (string)$actor->id;
+        abort_unless(self::member($actor,$type) && ($isSelf || self::manager($actor,$type)),403);
+        $owner = $isSelf ? $actor : self::recipient($ownerId);
+        abort_unless(self::member($owner,$type),422,'اختر مسؤولاً من القسم نفسه.');
+        abort_if($due !== '' && $due < self::today(),422,'تاريخ التسليم لا يمكن أن يكون بالماضي.');
+        $r['status']='active';
+        $r['stage']=$type==='purchase'?'بانتظار عروض الأسعار':'قيد التنفيذ';
+        $r['ownerId']=(string)$owner->id;
+        $r['ownerName']=$owner->name;
+        $r['due']=$due;
+        if ($type==='purchase') $r['orderNo']=self::number('PR');
+    }
+
+    private static function number(string $prefix): string
+    {
+        $key = '_ops_seq:'.$prefix;
+        $seq = R19Store::get($key) ?? ['n'=>0,'_version'=>0];
+        $seq['n']++;
+        R19Store::put($key,$seq,$seq['_version']);
+        return $prefix.'-'.str_pad((string)$seq['n'],5,'0',STR_PAD_LEFT);
+    }
+
+    public static function create(User $actor, array $v): array
+    {
+        return R19Store::commit($actor,'operations.create',$v,function () use ($actor,$v) {
+            $type = $v['type'];
+            $task = ($v['taskId'] ?? '') !== '' ? self::task($actor,$v['taskId']) : null;
+            $direct = !empty($v['direct']);
+            $employee = $type==='employee';
+            abort_if($employee && (!$task || $direct),422,'يجب ربط طلب الموظف بمهمة.');
+            abort_if($type==='purchase' && !$task && !$actor->allows('purchases','create')
+                && !self::member($actor,'purchase'),403,'صلاحية طلب الشراء غير مفعّلة.');
+            abort_if(!$direct && (!empty($v['ownerId']) || !empty($v['due'])),422);
+            $id=(string)Str::ulid();
+            $r=['id'=>$id,'_version'=>0,'type'=>$type,'requestNo'=>self::number('REQ'),
+                'title'=>trim($v['title']), 'details'=>trim($v['details']??''), 'destination'=>trim($v['destination']??''),
+                'creatorId'=>(string)$actor->id,'creatorName'=>$actor->name,'department'=>AccountAccess::department($actor),
+                'taskId'=>$task['id']??'', 'taskNo'=>$task['taskNo']??'', 'taskTitle'=>$task['title']??'',
+                'neededDate'=>$v['neededDate']??'', 'neededTime'=>$v['neededTime']??'',
+                'ownerId'=>'','ownerName'=>'','workerId'=>'','workerName'=>'','status'=>'new','stage'=>'طلب جديد',
+                'due'=>'','createdAt'=>now('Asia/Damascus')->toIso8601String(),'lastUpdate'=>'','result'=>'',
+                'financeStatus'=>'','transferred'=>false,'history'=>[],'files'=>self::attach($v['files']??[])];
+            if ($employee) {
+                $to=self::recipient($v['recipientId']??'');
+                abort_if($to->is($actor) || !$to->employee_id,422,'اختر موظفاً آخر.');
+                $r['ownerId']=(string)$to->id;
+                $r['ownerName']=$to->name;
+                $r['status']='active';
+                $r['stage']='بانتظار التنفيذ';
+                $notify=[$r['ownerId']];
+            } elseif ($direct) {
+                self::assign($actor,$r,$v['ownerId']??'',$v['due']??'');
+                $notify=[$r['ownerId']];
+            } else {
+                $notify=self::routeToDepartment($type);
+            }
+            self::store($actor,$r,$direct?'إنشاء طلب مباشر وإسناده إلى '.$r['ownerName']:'طلب جديد · '.$r['title'],$notify);
+            return ['id'=>$id];
+        });
+    }
+
+    public static function change(User $actor, string $id, array $v): array
+    {
+        return R19Store::commit($actor,'operations.'.$id,$v,function () use ($actor,$id,$v) {
+            $r=self::get($id);
+            $action=$v['action'];
+            abort_unless(self::readable($actor,$r),404);
+            abort_unless($r['_version']===$v['version'],409,'تغيّر الطلب. حدّث القائمة وجرّب مجدداً.');
+            if ($action==='read') {
+                R19Notifications::readOperation($actor,$id);
+                return ['id'=>$id];
+            }
+            $note=trim($v['note']??'');
+            $reason=trim($v['reason']??'');
+            $due=array_key_exists('due',$v) ? ($v['due']??'') : $r['due'];
+            $notify=[$r['creatorId']];
+            $canAct=self::canAct($actor,$r);
+            if ($action==='take') {
+                abort_unless(self::canTake($actor,$r),403);
+                self::assign($actor,$r,$v['ownerId']??'',$due);
+                $message=($r['type']==='purchase'?'إنشاء طلب الشراء '.$r['orderNo']:'استلام الطلب').' · '.$r['ownerName'];
+                $notify[]=$r['ownerId'];
+            } elseif ($action==='transfer') {
+                abort_unless($r['type']==='logistics' && ($canAct || self::canTake($actor,$r)) && !$r['workerId'],403);
+                $message='تحويل إلى المشتريات'.($reason?' · '.$reason:'');
+                $r['transferSnapshot']=array_replace($r, ['status'=>'transferred','stage'=>'محوّل للمشتريات',
+                    'ownerId'=>$r['ownerId'] ?: (string)$actor->id, 'ownerName'=>$r['ownerName'] ?: $actor->name,
+                    'transferred'=>true,'updatedAt'=>now('Asia/Damascus')->toIso8601String(),'result'=>$message]);
+                $r['transferSnapshot']['history'][]=['at'=>$r['transferSnapshot']['updatedAt'],'by'=>$actor->name,'text'=>$message];
+                $r['type']='purchase';
+                $r['status']='new';
+                $r['stage']='بانتظار المشتريات';
+                $r['transferred']=true;
+                $r['ownerId']=$r['ownerName']=$r['due']='';
+                $notify=array_merge($notify,self::routeToDepartment('purchase'));
+            } else {
+                abort_unless($canAct,403);
+                if ($action==='update') {
+                    abort_if($due===$r['due'] && $note==='',422,'اكتب تحديثاً أو حدّد موعداً.');
+                    abort_if($due!==$r['due'] && $due!=='' && $due < self::today(),422,'اختر موعداً من اليوم أو لاحقاً.');
+                    $message=$note;
+                    if ($due!==$r['due']) {
+                        abort_if($r['due']!=='' && $reason==='',422,'اكتب سبب تعديل الموعد.');
+                        $message=trim($message.' '.($r['due']?'تغيير الموعد من '.$r['due'].' إلى ':'موعد التسليم ').($due?:'بدون موعد').($reason?' · '.$reason:''));
+                        $r['due']=$due;
+                    }
+                } else {
+                    abort_if(!empty($r['workerId']),409,'يُنهي الموظف المكلّف طلبه من لوحة التنفيذ.');
+                    abort_if($action==='done' && $r['type']==='purchase' && !in_array($r['financeStatus'],['approved','purchased'],true),
+                        422,'بانتظار الموافقة المالية على الشراء.');
+                    abort_if($action==='fail' && !$note,422,'اكتب سبب التعذّر.');
+                    $r['status']=$action==='done'?'done':'failed';
+                    $r['stage']=$action==='done'?'تم التنفيذ':'تعذّر التنفيذ';
+                    $r['result']=$note ?: $r['stage'];
+                    $message=$r['stage'].($note?' · '.$note:'');
+                }
+            }
+            if ($note && $action==='take') $message.=' · '.$note;
+            $r['lastUpdate']=$message;
+            self::store($actor,$r,$message,$notify);
+            return ['id'=>$id];
+        });
+    }
+}

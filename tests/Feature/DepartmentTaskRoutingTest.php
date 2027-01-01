@@ -9,7 +9,7 @@ use Tests\TestCase;
 
 final class DepartmentTaskRoutingTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, \Tests\Concerns\AssignsSalesCustomers;
 
     protected function setUp(): void
     {
@@ -323,6 +323,7 @@ final class DepartmentTaskRoutingTest extends TestCase
 
         $this->employee('sales', 'المبيعات');
         $this->signIn('sales', 'المبيعات');
+        $this->assignSalesCustomer(auth()->user(), 'client-1');
         $id = $this->postJson('/api/customer-packages', [
             'name' => 'باقة واحدة', 'customerId' => 'client-1', 'budget' => '50.00', 'currency' => 'USD',
             'targets' => ['post' => 1, 'reel' => 0, 'story' => 0], 'requestId' => (string) Str::uuid(),

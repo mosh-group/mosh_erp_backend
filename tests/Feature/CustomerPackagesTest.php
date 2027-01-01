@@ -6,11 +6,12 @@ use App\Models\{Customer, Employee, Invoice, Setting, Task, User};
 use App\Services\R34\Hierarchy;
 use App\Support\{R19Notifications, R19Store};
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\AssignsSalesCustomers;
 use Tests\TestCase;
 
 final class CustomerPackagesTest extends TestCase
 {
-    use RefreshDatabase;
+    use AssignsSalesCustomers, RefreshDatabase;
 
     private const API = '/api/customer-packages';
     private const PACKAGE = [
@@ -27,7 +28,7 @@ final class CustomerPackagesTest extends TestCase
         Customer::create(['id' => 'client-2', 'data' => ['name' => 'شركة أخرى', 'active' => true]]);
     }
 
-    private function login(string $department = 'الإدارة', string $role = 'role_admin', array $data = []): User
+    private function login(string $department = 'الإدارة', string $role = 'role_admin', array $data = [], bool $assignCustomer = true): User
     {
         $id = 'user-'.User::count();
         $employee = Employee::create([
@@ -40,6 +41,7 @@ final class CustomerPackagesTest extends TestCase
             'auth_version' => 1, 'active' => true, 'must_change' => false, 'is_root' => $role === 'app_programmer',
             'data' => $data,
         ]);
+        if ($assignCustomer && $department === 'المبيعات') $this->assignSalesCustomer($actor, 'client-1');
         $this->actingAs($actor)->withSession(['auth_version' => 1, 'last_activity' => time()]);
         return $actor;
     }
@@ -533,7 +535,7 @@ final class CustomerPackagesTest extends TestCase
 
     private function loginReductionManager(string $department): User
     {
-        $manager = $this->login($department, 'role_manager');
+        $manager = $this->login($department, 'role_manager', assignCustomer: false);
         $setting = Setting::findOrFail('department-managers');
         $setting->update(['value' => array_replace($setting->value, [$department => $manager->employee_id])]);
         return $manager;
@@ -633,6 +635,53 @@ final class CustomerPackagesTest extends TestCase
             $other = $reviewer->is($primary) ? $executive : $primary;
             $this->actingAs($other)->postJson($decisionUrl, ['requestId' => 'second-'.$choice] + $decision)->assertConflict();
         }
+    }
+
+    public function test_a_second_appointment_does_not_bypass_the_sales_portfolio_for_reductions(): void
+    {
+        $primary = $this->login('الإدارة', 'app_programmer');
+        $primary->update(['username' => 'mosh_admin']);
+        $id = $this->createPackage(['customerId' => 'client-2', 'targets' => ['reel' => 5, 'post' => 0, 'story' => 0]]);
+        $url = self::API.'/'.$id;
+        $other = $this->login('المبيعات', 'role_manager');
+        Setting::findOrFail('department-managers')->update(['value' => ['التسويق' => $other->employee_id]]);
+        R19Store::put(Hierarchy::KEY, ['executiveId' => $other->employee_id], 0);
+        $this->postJson($url.'/reductions', $this->reelReduction())->assertNotFound();
+        $this->loginReductionManager('المبيعات');
+        $request = $this->postJson($url.'/reductions', $this->reelReduction())
+            ->assertSuccessful()->json('data.latestReduction.id');
+        $this->assertCount(0, $this->pendingReductionNotices($other, $id));
+        $this->actingAs($other)->postJson($url.'/reductions/'.$request.'/decision',
+            ['version' => 2, 'decision' => 'approve', 'requestId' => 'outside-portfolio'])->assertNotFound();
+        $this->actingAs($primary)->getJson($url)->assertOk()->assertJsonPath('data.latestReduction.status', 'pending')
+            ->assertJsonPath('data.targets.reel', 5);
+    }
+
+    public function test_only_approved_reduction_releases_the_agreed_total_for_billing(): void
+    {
+        [$executive, $primary] = $this->reductionReviewers();
+        $sales = $this->loginReductionManager('المبيعات');
+        $id = $this->createPackage(['targets' => ['reel' => 2, 'post' => 0, 'story' => 0],
+            'serviceFee' => '500.25', 'adFee' => '300']);
+        $url = self::API.'/'.$id;
+        $this->actingAs($primary)->postJson('/api/tasks', $this->task('reel-1', $id))->assertCreated();
+        $this->patchJson('/api/tasks/reel-1', ['_version' => 1, 'status' => 'completed'])->assertOk();
+        $request = $this->actingAs($sales)->postJson($url.'/reductions', $this->reelReduction(1))
+            ->assertSuccessful()->json('data.latestReduction.id');
+        $accountant = $this->login('المحاسبة', 'role_manager');
+        $outlook = fn () => $this->actingAs($accountant)->getJson('/api/sales/outlook')->assertOk()
+            ->assertJsonCount(1, 'data.items')->assertJsonPath('data.items.0.id', $id)
+            ->assertJsonPath('data.items.0.completed', 1)->assertJsonPath('data.items.0.total', '800.25');
+        $outlook()->assertJsonPath('data.items.0.count', 2)->assertJsonPath('data.items.0.stage', 'in_progress');
+        $this->postJson($url.'/invoice-draft', ['requestId' => 'draft-too-early', 'version' => 2])->assertConflict();
+        $this->actingAs($executive)->postJson($url.'/reductions/'.$request.'/decision',
+            ['version' => 2, 'decision' => 'approve', 'requestId' => 'approve-reduced-scope'])->assertOk();
+        $outlook()->assertJsonPath('data.items.0.count', 1)->assertJsonPath('data.items.0.stage', 'ready');
+        $this->assertDatabaseCount('invoices', 0);
+        $invoice = $this->postJson($url.'/invoice-draft', ['requestId' => 'draft-reduced-scope', 'version' => 3])
+            ->assertOk()->assertJsonPath('data.created', true)->json('data.invoice.id');
+        $this->assertSame(80025, Invoice::findOrFail($invoice)->data['finance21']['total']);
+        $outlook()->assertJsonPath('data.items.0.stage', 'draft')->assertJsonPath('data.items.0.invoice.id', $invoice);
     }
 
     public function test_reduction_waits_for_excess_reel_tasks_to_be_cancelled_before_approval(): void

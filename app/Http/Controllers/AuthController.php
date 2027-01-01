@@ -30,7 +30,11 @@ class AuthController extends Controller
             'authenticated' => $authenticated,
             'accountId' => $authenticated ? $account->id : null,
             'frozen' => $account !== null && !$account->active,
-            ...($r->query('idle') === '1' ? ['idleSeconds' => $idleSeconds] : []),
+            ...($r->query('idle') === '1' ? [
+                'idleSeconds' => $idleSeconds,
+                'salesCustomerRevision' => $authenticated
+                    ? (\App\Support\SalesCustomerAssignments::revision($account) ?: null) : null,
+            ] : []),
         ])->header('Cache-Control', 'private, no-store');
     }
 

@@ -74,7 +74,9 @@ class BusinessRules
                     'blocks.*.gap'=>'numeric|between:0,100','blocks.*.size'=>['numeric',fn($k,$v,$fail)=>((float)$v===0.0||($v>=8&&$v<=48))?null:$fail('حجم الخط صفر أو من 8 إلى 48.')]])->validate();
                 self::need($d['width']>2*$d['margin']+70,'مساحة الورقة غير كافية.'); break;
             case 'quotations':
-                Validator::make($d,['status'=>'sometimes|in:draft,sent,order,cancel'])->validate();
+                Validator::make($d,['status'=>'sometimes|in:draft,sent,order,cancel',
+                    'lines'=>'sometimes|array|list','lines.*'=>'array','quoteBuilder'=>'sometimes|array',
+                    'quoteBuilder.currency'=>'nullable|string|max:3','number'=>'sometimes|string|max:190'])->validate();
                 foreach ($d['lines']??[] as $line) {
                     Validator::make($line,['type'=>'sometimes|in:product,section,note'])->validate();
                     Validator::make($line,($line['type']??'product')==='product'?['product'=>'required|string|max:500','qty'=>'required|numeric|gt:0','price'=>'required|numeric|min:0','cost'=>'sometimes|numeric|min:0','discount'=>'numeric|between:0,100','tax'=>'numeric|between:0,100']:['description'=>'required|string|max:20000'])->validate();
@@ -88,7 +90,7 @@ class BusinessRules
                         else {$note['by']=$actor->name;$note['time']=now()->toIso8601String();}
                     }unset($note);
                 }
-                if (($old['status']??'')==='order' && ($d['lines']??[])!==($old['lines']??[])) self::need(!Invoice::where('data->source',$old['number']??'')->exists(),'العرض مرتبط بفاتورة.');
+                SalesQuotationReview::guard($actor, $old, $d);
                 break;
         }
         if (in_array($resource,['warehouses','stock-items','stock-movements','reservations','support-requests','suppliers'],true)) StockRules::validate($actor,$resource,$old,$d);
@@ -317,7 +319,10 @@ class BusinessRules
         if (!empty($d['parentTaskId'])) {
             self::need((string)$d['id']!==(string)$d['parentTaskId'],'المهمة لا تكون فرعاً من نفسها.');
             $parent=Task::find($d['parentTaskId']); $seen=[(string)$d['id']];
+            if (!$old && $parent) SalesOrderWork::inherit($parent, $d);
             if ($parent && ($old['parentTaskId'] ?? null) !== $d['parentTaskId']) {
+                abort_if($old && ($parent->data['pricingStatus'] ?? '') === SalesOrderWork::PRICING, 409,
+                    'أنشئ المهمة من أمر البيع أو من مهماته المرتبطة.');
                 abort_if(PersonalTask::matches($parent->data ?? []), 403, 'لا تُربط مهام فرعية بالمهمة الشخصية.');
                 abort_if(\App\Services\R34\Cancellation::cancelled($parent->document()), 409, 'استعد المهمة الأم قبل ربط مهمة فرعية بها.');
             }
@@ -453,6 +458,7 @@ class BusinessRules
                 } else self::need(!empty($d['finance21Reason']),'اكتب سبب عدم الفوترة.');
             }
         }
+        SalesOrderWork::guard($a, $old, $d);
         TaskPricing::observe($a, $old, $d);
         TaskExecutionClock::recordApprovedExecution($old, $d);
         // Credit the actual delivery before returning the task to Marketing for confirmation.
@@ -461,7 +467,8 @@ class BusinessRules
     // Distributing one deliverable does not turn it into another billable package.
     public static function legacyAccountingPackage(array $task): bool
     {
-        return empty($task['customerPackageId']) && (!empty($task['sharedDistributionRoot'])
+        return ($task['pricingStatus'] ?? '') !== SalesOrderWork::PRICING
+            && empty($task['customerPackageId']) && (!empty($task['sharedDistributionRoot'])
             || Task::where('parent_id', (string)$task['id'])->count() >= 2);
     }
 
@@ -682,7 +689,7 @@ class BusinessRules
         if ($resource==='employment-contracts') self::need(empty($d['signatures']),'العقد الموقّع يؤرشف ولا يحذف.');
         if ($resource==='tasks') abort(403,'لا تُحذف المهام نهائياً؛ استخدم إلغاء المهمة بمصادقة التنفيذي للحفاظ على سجلها.');
         if ($resource==='employees') self::need(!User::where('employee_id',(string)$d['id'])->exists(),'الموظف مرتبط بحساب دخول.');
-        if ($resource==='quotations') abort_if(Invoice::where('data->finance21->sourceId',(string)$d['id'])->exists()||(!empty($d['number'])&&Invoice::where('data->source',$d['number'])->exists())||Task::where('quotation_id',(string)$d['id'])->exists(),409,'العرض مرتبط بسجل آخر.');
+        if ($resource==='quotations') abort_if(Invoice::where('data->finance21->sourceId',(string)$d['id'])->exists()||(!empty($d['number'])&&Invoice::where('data->source',$d['number'])->exists())||Task::where('quotation_id',(string)$d['id'])->exists()||SalesOrderWork::withoutTasks((string)$d['id']),409,'العرض مرتبط بسجل آخر.');
     }
     public static function afterTransaction(User $a,array &$changes,string $tx): void {
         foreach (array_values($changes) as $change) if ($change['resource']==='customers'&&$change['before']&&$change['after']&&$change['before']['name']!==$change['after']['name']) {
@@ -691,7 +698,8 @@ class BusinessRules
                 foreach ($class::where('data->customer',$change['before']['name'])->get() as $record) {
                     $data=$record->document();
                     if ($resource === 'invoices' && ($data['finance21']['status'] ?? '') === 'cancelled') continue;
-                    if ($resource === 'invoices' && (isset($data['finance21']['pricedTaskId']) || isset($data['finance21']['customerPackageId']))) {
+                    if ($resource === 'invoices' && (isset($data['finance21']['pricedTaskId']) || isset($data['finance21']['customerPackageId'])
+                        || isset($data['finance21']['salesOrderId']))) {
                         if ((string) $data['finance21']['partyId'] !== (string) $change['id']) continue;
                         $data['finance21']['party'] = $change['after']['name'];
                     }

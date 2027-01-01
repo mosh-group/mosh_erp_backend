@@ -83,6 +83,7 @@ class User extends LaravelUser implements Authenticatable
     {
         if (!$this->active || $key === 'personalTaskCreate') return false;
         if ($key === 'createTasks' || $key === 'createGeneralTasks') return $this->canCreateGeneralTask();
+        if ($key === 'createCustomers' || $key === 'editCustomers') return $this->customerPermission($key === 'createCustomers' ? 'create' : 'edit');
         $personalTaskPermission = in_array($key, self::PERSONAL_TASK_PERMISSIONS, true);
         if ($personalTaskPermission && ($this->must_change || !$this->employee_id)) return false;
         if ($this->root()) return true;
@@ -149,19 +150,11 @@ class User extends LaravelUser implements Authenticatable
         }
         return false;
     }
-    /** Customer creation/editing are separate permissions, independent of access to Sales screens. */
+    /** Old role and per-user toggles cannot grant rights over the customer master. */
     public function customerPermission(string $action): bool
     {
-        if (!$this->active) return false;
-        if ($this->root()) return true;
-        $key = $action === 'edit' ? 'editCustomers' : 'createCustomers';
-        $override = data_get($this->data, 'globalOverrides.'.$key);
-        if (is_bool($override)) return $override;
-        $roleValue = data_get($this->role?->data, 'globals.'.$key);
-        if ($roleValue === true) return true;
-        if ($action === 'edit') return false;
-        // Preserve the existing Sales/Marketing create rights until an explicit override is set.
-        return $this->allows('sales', 'create') || $this->allows('marketing', 'create');
+        return in_array($action, ['create', 'edit'], true)
+            && \App\Support\SalesCustomerAssignments::canManage($this);
     }
 
     /** Separate the standalone board from department management and task actions. */
@@ -324,7 +317,17 @@ class User extends LaravelUser implements Authenticatable
     {
         $data = $this->data ?? [];
         unset($data['globalOverrides']['personalTaskCreate'], $data['canUseCustomerContacts'], $data['canManageCustomerPrivacy'], $data['canViewPrivateCustomerDetails']);
+        unset($data['canManageCustomerRecords'], $data['canManageCustomerAssignments'], $data['salesCustomerRevision'], $data['salesCustomerActions'], $data['canReviewSalesQuotes']);
         if (request()->user()?->id === $this->id) {
+            $data['canReviewSalesQuotes'] = \App\Support\SalesQuotationReview::manager($this);
+            $data['canManageCustomerRecords'] = $data['canManageCustomerAssignments'] =
+                \App\Support\SalesCustomerAssignments::canManage($this);
+            $data['salesCustomerRevision'] = \App\Support\SalesCustomerAssignments::revision($this) ?: null;
+            if ($data['salesCustomerRevision']) {
+                $data['salesCustomerActions'] = \App\Models\Setting::readOnlySnapshot(fn () =>
+                    array_values(array_filter(['list', 'details', 'create', 'edit'],
+                        fn ($action) => \App\Support\SalesCustomerScope::canWork($this, $action))));
+            }
             $data['canUseCustomerContacts'] = \App\Support\CustomerContacts::allowed($this);
             $data['canManageCustomerPrivacy'] = \App\Support\CustomerContacts::canManagePrivacy($this);
             $data['canViewPrivateCustomerDetails'] = \App\Support\CustomerContacts::canViewPrivate($this);

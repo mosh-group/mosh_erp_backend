@@ -6,6 +6,8 @@ use App\Http\Controllers\PublishingCalendarController;
 use App\Http\Controllers\PublishingPaymentCardController;
 use App\Http\Controllers\PackagePromotionCardController;
 use App\Http\Controllers\SalesBoardController;
+use App\Http\Controllers\SalesCustomerAssignmentController;
+use App\Http\Controllers\SalesDocumentNumberController;
 use App\Http\Controllers\CompanyFollowupController;
 use App\Http\Controllers\CustomerPackageController;
 use App\Http\Controllers\CustomerContactController;
@@ -32,6 +34,25 @@ Route::prefix('api')->group(function () {
         require __DIR__.'/r34.php';
         require __DIR__.'/r34_facebook.php';
         require __DIR__.'/system_changes.php';
+        require __DIR__.'/operations_finance.php';
+        require __DIR__.'/operations_dispatch.php';
+        Route::prefix('operations')->controller(\App\Http\Controllers\OperationsRequestController::class)->group(function () {
+            Route::get('people','people');
+            Route::get('requests','index');
+            Route::post('requests','create');
+            Route::post('requests/{id}','update')->whereUlid('id');
+            Route::get('requests/{id}/files/{key}','file')->whereUlid('id')->whereUlid('key');
+        });
+        Route::get('sales/customer-assignments', [SalesCustomerAssignmentController::class, 'index']);
+        Route::post('sales/customer-assignments', [SalesCustomerAssignmentController::class, 'save']);
+        Route::post('sales/document-number', SalesDocumentNumberController::class);
+        Route::post('sales/quotation-review', \App\Http\Controllers\SalesQuotationReviewController::class);
+        Route::get('sales/order-work', [\App\Http\Controllers\SalesOrderController::class, 'work']);
+        Route::post('sales/order-work', [\App\Http\Controllers\SalesOrderController::class, 'choose']);
+        Route::get('sales/order-link', [\App\Http\Controllers\SalesOrderController::class, 'candidates']);
+        Route::post('sales/order-link', [\App\Http\Controllers\SalesOrderController::class, 'link']);
+        Route::get('sales/outlook', [\App\Http\Controllers\SalesOrderController::class, 'outlook']);
+        Route::post('sales/order-invoice-draft', [\App\Http\Controllers\SalesOrderController::class, 'draft']);
         Route::prefix('sales/boards')->controller(SalesBoardController::class)->group(function () {
             Route::get('state', 'state');
             Route::put('state', 'save');

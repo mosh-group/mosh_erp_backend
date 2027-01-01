@@ -5,11 +5,12 @@ namespace Tests\Feature;
 use App\Models\{Customer, Employee, Invoice, Quotation, Task, User};
 use App\Support\Audit;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\AssignsSalesCustomers;
 use Tests\TestCase;
 
 final class SalesTaskBillingTest extends TestCase
 {
-    use RefreshDatabase;
+    use AssignsSalesCustomers, RefreshDatabase;
 
     private const API = '/api/r34/sales-task-billing';
 
@@ -28,6 +29,7 @@ final class SalesTaskBillingTest extends TestCase
             'password' => 'Fixture-password-only12!', 'role_id' => 'role_manager', 'employee_id' => $employeeId,
             'department' => 'المبيعات', 'active' => true, 'is_root' => false, 'must_change' => false,
             'auth_version' => 1, 'version' => 1, 'data' => []]);
+        $this->assignSalesCustomer($user, 'SALE-CUSTOMER');
         $this->actingAs($user)->withSession(['auth_version' => 1, 'last_activity' => time()]);
         return $user;
     }
@@ -134,8 +136,9 @@ final class SalesTaskBillingTest extends TestCase
 
     public function test_task_and_order_cannot_share_a_name_with_different_customer_records(): void
     {
-        $this->signInAsSales('DELEGATED-SALES', 'EMP/00496');
+        $seller = $this->signInAsSales('DELEGATED-SALES', 'EMP/00496');
         Customer::create(['id' => 'A-OTHER-CUSTOMER', 'version' => 1, 'data' => ['name' => 'Sale customer']]);
+        $this->assignSalesCustomer($seller, 'A-OTHER-CUSTOMER');
         Quotation::create(['id' => 'OTHER-CUSTOMER-ORDER', 'customer_id' => 'A-OTHER-CUSTOMER',
             'status' => 'order', 'version' => 1, 'data' => ['number' => 'SO-46', 'customer' => 'Sale customer',
                 'status' => 'order', 'currency' => 'USD', 'lines' => $this->approvedLines()]]);
