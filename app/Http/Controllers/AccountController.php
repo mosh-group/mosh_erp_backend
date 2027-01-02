@@ -158,7 +158,8 @@ class AccountController extends Controller
         $this->authorizeTarget($r->user(),$u);
         $v=$r->validate(['globalOverrides'=>'present|array','globalOverrides.*'=>'boolean',
             'globalOverrides.createGeneralTasks'=>'sometimes|nullable|boolean:strict',
-            'moduleOverrides'=>'present|array','moduleOverrides.*'=>'array','moduleOverrides.*.*'=>'boolean','_version'=>'required|integer']);
+            'moduleOverrides'=>'present|array','moduleOverrides.*'=>'array','moduleOverrides.*.*'=>'boolean',
+            'moduleOverrides.sales.roadsideBoards'=>'sometimes|nullable|boolean:strict','_version'=>'required|integer']);
         abort_unless($v['_version']===$u->version,409);
         // Older editors do not send this key. Only an explicit null restores the department default.
         $v['globalOverrides'] ??= [];
@@ -172,6 +173,16 @@ class AccountController extends Controller
                 abort_unless($r->user()->canCreateGeneralTask(), 403);
             }
             unset($v['globalOverrides']['createGeneralTasks']);
+        }
+        $v['moduleOverrides'] ??= [];
+        $previousBoards = data_get($u->data, 'moduleOverrides.sales.roadsideBoards');
+        if (array_key_exists('roadsideBoards', $v['moduleOverrides']['sales'] ?? [])) {
+            $boards = $v['moduleOverrides']['sales']['roadsideBoards'];
+            // Clearing a denial can restore a board grant from the reporting hierarchy.
+            if ($boards !== $previousBoards) abort_unless($r->user()->canManageSalesBoards(), 403);
+            if ($boards === null) unset($v['moduleOverrides']['sales']['roadsideBoards']);
+        } elseif (is_bool($previousBoards)) {
+            $v['moduleOverrides']['sales']['roadsideBoards'] = $previousBoards;
         }
         $this->permissionCeiling($r->user(),['globals'=>$v['globalOverrides'],'modules'=>$v['moduleOverrides']]);
         $old=$u->document(); unset($v['_version']);

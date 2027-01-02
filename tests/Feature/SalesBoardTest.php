@@ -8,6 +8,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\{Http, Schema};
+use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
 final class SalesBoardTest extends TestCase
@@ -56,6 +57,15 @@ final class SalesBoardTest extends TestCase
         ]]);
     }
 
+    private function saveSalesPermissions(User $target, array $permissions): TestResponse
+    {
+        return $this->putJson('/api/users/'.$target->id.'/permissions', [
+            '_version' => $target->fresh()->version,
+            'globalOverrides' => $target->data['globalOverrides'] ?? [],
+            'moduleOverrides' => ['sales' => $permissions],
+        ]);
+    }
+
     private function assertDenied(User $user): void
     {
         $this->login($user);
@@ -68,7 +78,7 @@ final class SalesBoardTest extends TestCase
         $this->getJson(self::API.'/media/'.str_repeat('a', 48))->assertForbidden();
     }
 
-    public function test_only_the_three_designated_accounts_can_open_the_boards(): void
+    public function test_the_three_designated_accounts_can_open_the_boards_by_default(): void
     {
         Http::fake([self::HOST.'/api/revision' => Http::response(['revision' => 4])]);
         $admin = $this->account('mosh_admin', 'app_programmer');
@@ -89,6 +99,57 @@ final class SalesBoardTest extends TestCase
             }
         }
         Http::assertSentCount(3);
+    }
+
+    public function test_saved_account_permission_grants_and_revokes_employee_board_access(): void
+    {
+        Http::fake([self::HOST.'/api/revision' => Http::response(['revision' => 2])]);
+        $admin = $this->account('mosh_admin', 'app_programmer');
+        $staff = $this->account('sales_employee', 'role_employee', 'المبيعات');
+        $this->login($admin);
+        $this->saveSalesPermissions($staff, ['roadsideBoards' => true, 'view' => false])
+            ->assertOk()->assertJsonPath('data.canManageSalesBoards', true);
+        // A permission editor opened on an older client can still save unrelated changes.
+        $this->saveSalesPermissions($staff, ['view' => false])
+            ->assertOk()->assertJsonPath('data.moduleOverrides.sales.roadsideBoards', true);
+
+        $this->login($staff->fresh());
+        $this->getJson(self::API.'/revision')->assertOk()->assertJsonPath('data.revision', 2);
+        $this->assertFalse($staff->fresh()->allows('sales', 'view'));
+
+        $this->login($admin);
+        $this->saveSalesPermissions($staff, ['roadsideBoards' => false])
+            ->assertOk()->assertJsonPath('data.canManageSalesBoards', false);
+        $this->saveSalesPermissions($staff, [])->assertOk()->assertJsonPath('data.moduleOverrides.sales.roadsideBoards', false);
+        $this->assertDenied($staff->fresh());
+        Http::assertSentCount(1);
+    }
+
+    public function test_board_denial_can_be_reset_to_the_executive_default_only_by_a_permitted_editor(): void
+    {
+        Http::fake();
+        $admin = $this->account('mosh_admin', 'app_programmer');
+        $executive = $this->account('exec');
+        $this->appoint(null, $executive);
+        $this->login($admin);
+        $this->saveSalesPermissions($executive, ['roadsideBoards' => false])->assertOk();
+        $this->assertDenied($executive->fresh());
+
+        $editor = $this->account('editor', 'role_employee', 'الإدارة', ['globalOverrides' => ['managePermissions' => true]]);
+        $this->login($editor);
+        $this->saveSalesPermissions($editor, ['roadsideBoards' => true])->assertForbidden();
+        $this->saveSalesPermissions($executive, ['roadsideBoards' => null])->assertForbidden();
+        $this->assertFalse($executive->fresh()->canManageSalesBoards());
+
+        $this->login($admin);
+        $this->saveSalesPermissions($executive, ['roadsideBoards' => '1'])->assertUnprocessable();
+        $this->saveSalesPermissions($editor, ['roadsideBoards' => true])->assertOk();
+        $this->login($editor->fresh());
+        $this->saveSalesPermissions($executive, ['roadsideBoards' => null])->assertOk()->assertJsonPath('data.canManageSalesBoards', true);
+        $this->assertArrayNotHasKey('roadsideBoards', $executive->fresh()->data['moduleOverrides']['sales']);
+        $this->appoint(null, null);
+        $this->assertDenied($executive->fresh());
+        Http::assertNothingSent();
     }
 
     public function test_guests_sales_managers_extra_admins_and_employees_are_denied_even_with_full_sales_rights(): void

@@ -99,6 +99,7 @@ class User extends LaravelUser implements Authenticatable
     public function allows(string $module, string $action='view'): bool
     {
         if (!$this->active) return false;
+        if ($module === 'sales' && $action === 'roadsideBoards') return $this->canManageSalesBoards();
         if ($module === 'instructions') {
             if ($action === 'view') return true;
             if (in_array($action, ['create', 'edit', 'delete'], true)) {
@@ -225,20 +226,23 @@ class User extends LaravelUser implements Authenticatable
             && $this->allows('sales', 'view') && $this->allows('sales', 'edit') && $this->allows('sales', 'create');
     }
 
-    /** Private inventory and offers. The two positions come from the reporting hierarchy,
-     * never department management, acting assignments, role names or module grants. */
+    /** A saved account decision takes precedence over the two reporting hierarchy positions. */
     public function canManageSalesBoards(): bool
     {
         if ($this->primaryAdmin()) return true;
         if (!$this->active || $this->must_change || !$this->employee_id) return false;
 
         $employeeId = (string) $this->employee_id;
-        $hierarchy = Hierarchy::get();
-        if (!in_array($employeeId, [$hierarchy['generalManagerId'], $hierarchy['executiveId']], true)) {
+        $grant = data_get($this->data, 'moduleOverrides.sales.roadsideBoards');
+        if ($grant === null) {
+            $hierarchy = Hierarchy::get();
+            $grant = in_array($employeeId, [$hierarchy['generalManagerId'], $hierarchy['executiveId']], true);
+        }
+        if ($grant !== true) {
             return false;
         }
 
-        // A missing or ambiguous link must not authorize any login for this position.
+        // A missing or ambiguous employee link must not authorize a login.
         $account = Hierarchy::userFor($employeeId);
         if (!$account || !$account->is($this) || $account->must_change) return false;
         $employee = $account->employee;
