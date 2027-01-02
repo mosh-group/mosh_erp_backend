@@ -104,7 +104,9 @@ final class OperationsDispatchTest extends TestCase
         $this->command('presence',4,['inside'=>false])->assertOk();
         $this->login('requester');
         $this->getJson(self::PATH.'/history')->assertForbidden();
-        $this->getJson(self::REQUESTS)->assertOk()->assertJsonPath('data.items.0.status','done')->assertDontSee('خاص بالإدارة',false);
+        $this->getJson(self::REQUESTS)->assertOk()->assertJsonPath('data.items.0.status','active')
+            ->assertJsonMissingPath('data.items.0.dispatch')->assertDontSee('خاص بالإدارة',false);
+        $this->assertTrue(OperationsRequests::get($id)['pendingConfirmation']);
         $this->assertStringNotContainsString('المطار', json_encode(OperationsRequests::get($id),JSON_UNESCAPED_UNICODE));
         $this->login('manager');
         $this->getJson(self::PATH.'?mode=settings')->assertOk()->assertJsonPath('data.vehicles.0.away',false)
@@ -121,11 +123,14 @@ final class OperationsDispatchTest extends TestCase
         $id=$this->task();
         $data=['id'=>$id,'workerId'=>'account-first','specialty'=>'driver','destination'=>'المعرض'];
         $this->command('assign',2,$data)->assertConflict();
-        $this->command('assign',2,array_replace($data,['workerId'=>'account-repair']))->assertUnprocessable();
+        $this->command('assign',2,array_replace($data,['workerId'=>'account-repair']))->assertConflict();
+        $this->command('assign',2,array_replace($data,['workerId'=>'account-requester']))->assertUnprocessable();
         $this->login('other');
         $this->command('assign',2,$data)->assertForbidden();
         $this->getJson(self::PATH.'?mode=settings')->assertForbidden();
         $this->command('config',1,$this->roster())->assertForbidden();
+        $this->command('presence',0,['inside'=>true])->assertOk();
+        $this->login('requester');
         $this->command('presence',0,['inside'=>true])->assertForbidden();
         $this->login('manager');
         $this->command('config',1,['workers'=>[['id'=>'account-requester','specialty'=>'driver']],'vehicles'=>[]])->assertUnprocessable();
@@ -177,6 +182,122 @@ final class OperationsDispatchTest extends TestCase
         $this->command('finish',3,['id'=>$id,'notes'=>'غيّرنا الوصلة.'])->assertOk();
         $this->getJson(self::PATH.'/history')->assertJsonMissingPath('data.entries.0.vehicle')
             ->assertJsonPath('data.entries.0.specialty','maintenance');
+    }
+
+    public function test_service_timer_excludes_waiting_and_all_pauses_and_keeps_confirmation_separate(): void
+    {
+        $this->freezeTime();
+        $id = $this->task();
+        // A former driver can also perform maintenance without a trip form.
+        $this->assign($id, 'first', 'maintenance');
+        $this->getJson(self::PATH)->assertJsonPath('data.specialty','maintenance')->assertJsonCount(0,'data.vehicles');
+        $reason = 'بانتظار قطعة من المشتريات';
+        $this->command('pause',2,compact('id','reason'))->assertConflict();
+        $this->travel(5)->minutes();
+        $this->command('start',2,compact('id'))->assertOk();
+        $this->command('resume',3,compact('id'))->assertConflict();
+        $this->command('pause',3,['id'=>$id,'reason'=>'   '])->assertUnprocessable();
+        $this->travel(2)->minutes();
+        $this->command('pause',3,compact('id','reason'))->assertOk();
+        $this->command('pause',4,compact('id','reason'))->assertConflict();
+        $this->command('finish',4,compact('id'))->assertConflict();
+        $this->command('resume',3,compact('id'))->assertConflict();
+        $this->getJson(self::PATH)->assertOk()->assertJsonPath('data.job.pauseReason',$reason);
+        $this->login('manager');
+        $this->getJson(self::REQUESTS)->assertOk()->assertJsonPath('data.items.0.dispatch.pauseReason',$reason);
+        $this->login('requester');
+        $this->getJson(self::REQUESTS)->assertOk()->assertJsonMissingPath('data.items.0.dispatch')->assertDontSee($reason,false);
+        $this->login('first');
+        $this->travel(30)->minutes();
+        $this->command('resume',4,compact('id'))->assertOk();
+        $this->travel(3)->minutes();
+        $this->command('pause',5,['id'=>$id,'reason'=>'تأخر تركيب القطعة'])->assertOk();
+        $this->travel(10)->minutes();
+        $this->command('resume',6,compact('id'))->assertOk();
+        $this->travel(1)->minute();
+        $this->command('finish',7,compact('id'))->assertOk();
+        $this->getJson(self::PATH.'/history')->assertJsonPath('data.entries.0.waitSeconds',300)
+            ->assertJsonPath('data.entries.0.pausedSeconds',2400)->assertJsonPath('data.entries.0.seconds',360)
+            ->assertJsonPath('data.entries.0.totalSeconds',3060)->assertJsonPath('data.entries.0.pauses.0.reason',$reason)
+            ->assertJsonPath('data.entries.0.pauses.1.seconds',600);
+        $this->login('coordinator');
+        $this->travel(4)->minutes();
+        $this->postJson(self::REQUESTS.'/'.$id,['action'=>'done','version'=>OperationsRequests::get($id)['_version'],
+            'requestId'=>(string)Str::ulid()])->assertOk();
+        $this->getJson(self::PATH.'/history')->assertJsonPath('data.entries.0.confirmationWaitSeconds',240)
+            ->assertJsonPath('data.entries.0.confirmedByName','coordinator')
+            ->assertJsonPath('data.entries.0.seconds',360);
+    }
+
+    public function test_vehicle_is_reserved_up_front_and_can_be_stopped_and_restored_only_by_manager(): void
+    {
+        $this->freezeTime();
+        foreach (['repair','other'] as $employee) {
+            $this->login($employee);
+            $this->command('presence',0,['inside'=>true])->assertOk();
+        }
+        $this->login('manager');
+        $this->command('config',1,['vehicles'=>['سيارة 123','سيارة 456']])->assertOk();
+        $this->getJson(self::PATH.'?mode=assignment')->assertOk()->assertJsonPath('data.version',0)
+            ->assertJsonCount(6,'data.workers');
+        $trip = ['workerId'=>'account-repair','specialty'=>'driver','details'=>'توصيل المصوّر','destination'=>'كتاكيت'];
+        $this->command('assign',0,$trip)->assertUnprocessable();
+        $trip['vehicle']='سيارة 123';
+        $id = $this->command('assign',0,$trip)->assertOk()->json('data.id');
+        $this->getJson(self::PATH.'?mode=settings')->assertJsonPath('data.vehicles.0.reserved',true)
+            ->assertJsonPath('data.vehicles.0.away',false);
+        $this->command('assign',0,['workerId'=>'account-other']+$trip)->assertConflict();
+        $this->command('config',2,['vehicles'=>[]])->assertConflict();
+        $this->command('release',1,compact('id'))->assertOk();
+        $this->getJson(self::PATH.'?mode=settings')->assertJsonPath('data.vehicles.0.reserved',false);
+        $this->command('assign',2,['id'=>$id,'workerId'=>'account-other']+$trip)->assertOk();
+        $this->login('other');
+        $this->getJson(self::PATH)->assertJsonPath('data.job.vehicle','سيارة 123')
+            ->assertJsonCount(1,'data.vehicles')->assertJsonPath('data.vehicles.0.name','سيارة 123');
+        $this->command('start',2,['id'=>$id,'vehicle'=>'سيارة 456','reading'=>20])->assertUnprocessable();
+        $this->command('start',2,['id'=>$id,'reading'=>20])->assertOk();
+        $this->command('pause',3,['id'=>$id,'reason'=>'توقف'])->assertUnprocessable();
+        $stop = ['id'=>$id,'vehicle'=>'سيارة 123','disabled'=>true,'reason'=>'تعطّل المحرك'];
+        $this->command('vehicle',4,$stop)->assertForbidden();
+        $this->login('manager');
+        $this->command('vehicle',4,$stop)->assertConflict();
+        $this->login('other');
+        $this->command('finish',3,['id'=>$id,'reading'=>30,'flags'=>['maintenance']])->assertOk();
+        $this->login('manager');
+        $this->command('vehicle',4,$stop)->assertConflict();
+        $this->command('vehicle',5,['reason'=>'']+$stop)->assertUnprocessable();
+        $this->command('vehicle',5,$stop)->assertOk();
+        $this->getJson(self::PATH.'?mode=settings')->assertJsonPath('data.vehicles.0.reading',30)
+            ->assertJsonPath('data.vehicles.0.disabled',true)->assertJsonPath('data.vehicles.0.reason',$stop['reason']);
+        $this->command('config',2,['vehicles'=>['سيارة 456']])->assertConflict();
+        $this->postJson(self::REQUESTS.'/'.$id,['action'=>'done','version'=>5,'requestId'=>(string)Str::ulid()])->assertOk();
+        $this->command('assign',0,$trip)->assertConflict();
+        $this->travel(2)->hours();
+        $this->command('vehicle',6,['vehicle'=>$trip['vehicle'],'disabled'=>false])->assertOk();
+        $this->getJson(self::PATH.'/history?vehicle='.urlencode('سيارة 123'))
+            ->assertJsonPath('data.entries.0.kind','downtime')->assertJsonPath('data.entries.0.seconds',7200)
+            ->assertJsonPath('data.entries.0.reason',$stop['reason'])->assertJsonPath('data.entries.0.id',$id);
+        $this->getJson(self::PATH.'?mode=settings')->assertJsonPath('data.vehicles.0.reading',30)
+            ->assertJsonPath('data.vehicles.0.disabled',false)->assertJsonPath('data.vehicles.0.version',7);
+        $this->command('assign',0,$trip)->assertOk();
+        $this->login('other');
+        $this->getJson(self::PATH.'/history')->assertJsonCount(1,'data.entries')->assertDontSee($stop['reason'],false);
+    }
+
+    public function test_relinking_a_field_account_does_not_transfer_the_assignment(): void
+    {
+        $id = $this->task();
+        $this->assign($id,'first');
+        Employee::create(['id'=>'replacement','department'=>'الخدمات الإدارية','data'=>['name'=>'new','active'=>true]]);
+        User::whereKey('account-first')->update(['employee_id'=>'replacement']);
+        $this->login('first');
+        $this->getJson(self::PATH)->assertForbidden();
+        $this->getJson(self::REQUESTS)->assertOk()->assertJsonCount(0,'data.items');
+        $this->command('start',2,['id'=>$id,'vehicle'=>'سيارة 123','reading'=>20])->assertForbidden();
+        $this->login('manager');
+        $this->command('release',3,compact('id'))->assertOk();
+        $this->login('first');
+        $this->getJson(self::PATH)->assertOk()->assertJsonPath('data.inside',false);
     }
 
     public function test_direct_maintenance_trip_is_driver_work_and_server_owns_the_clock(): void

@@ -39,18 +39,16 @@ final class OperationsRequestController extends Controller
             'recipientId'=>'nullable|string|max:190','destination'=>'nullable|string|max:250',
             'due'=>'nullable|date_format:Y-m-d','neededDate'=>'nullable|date_format:Y-m-d',
             'neededTime'=>'nullable|date_format:H:i','direct'=>'nullable|boolean:strict','ownerId'=>'nullable|string|max:190',
-            'files'=>'nullable|array|list|max:3','files.*'=>'array:name,content','files.*.name'=>'required|string|max:180',
-            'files.*.content'=>'required|string|max:2796300',
-            'voice'=>'sometimes|required|array:name,content','voice.name'=>'required_with:voice|string|in:voice.webm,voice.m4a,voice.ogg',
-            'voice.content'=>'required_with:voice|string|max:2796300',
-        ], 12*1024*1024); // Up to three 2 MiB files and one 2 MiB recording, base64 encoded.
+        ] + Ops::MEDIA_RULES, Ops::MEDIA_LIMIT);
         return $this->ok(Ops::create($request->user(),$v),201);
     }
 
     public function update(Request $request, string $id)
     {
         $v = $this->payload($request,[
-            'version'=>'required|integer:strict|min:1', 'action'=>'required|in:take,update,read,transfer,done,fail',
+            'version'=>'required|integer:strict|min:1', 'action'=>'required|in:take,update,read,transfer,done,fail,followup',
+            'target'=>'required_if:action,followup|prohibited_unless:action,followup|in:logistics,purchase',
+            'flag'=>'required_if:action,followup|prohibited_unless:action,followup|in:fuel,maintenance,accident,extra,notes',
             'note'=>'nullable|string|max:2000','reason'=>'nullable|string|max:500',
             'due'=>'nullable|date_format:Y-m-d','ownerId'=>'nullable|string|max:190',
         ], 32768);
