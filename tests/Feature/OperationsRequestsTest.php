@@ -57,6 +57,104 @@ final class OperationsRequestsTest extends TestCase
         return $this->getJson(self::URL.$query)->assertOk()->json('data.items');
     }
 
+    // A single silent Opus packet recorded by Chromium MediaRecorder.
+    private const WEBM = 'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH/////////FUmpZpkq17GDD0JATYCGQ2hyb21lV0GGQ2hyb21lFlSua7+uvdeBAXPFhy5b9IsWQvqDgQKGhkFfT1BVU2Oik09wdXNIZWFkAQIAAIC7AAAAAADhjbWERzuAAJ+BAmJkgSAfQ7Z1Af/////////ngQCjjIEAAID/A//+//7//g==';
+
+    public function test_recording_alone_is_enough_for_all_three_routes_and_is_private(): void
+    {
+        $voice=['name'=>'voice.webm','content'=>'data:audio/webm;base64,'.self::WEBM];
+        $files=array_fill(0,3,['name'=>'طلب.pdf','content'=>'data:application/pdf;base64,'.base64_encode("%PDF-1.4\n%%EOF")]);
+        foreach (['logistics'=>'boss','purchase'=>'buyer','employee'=>'worker'] as $type=>$recipient) {
+            $this->login('creator');
+            $payload=compact('type','voice','files')+['taskId'=>'source','neededDate'=>'2028-01-03','neededTime'=>'10:30',
+                'requestId'=>'voice-retry-'.$type];
+            if ($type==='employee') $payload['recipientId']='user-worker';
+            $id=$this->send($payload)->assertCreated()->json('data.id');
+            $this->send($payload)->assertCreated()->assertJsonPath('data.id',$id);
+            $this->assertSame(1,collect($this->items())->where('id',$id)->count());
+            $this->login($recipient);
+            $r=collect($this->items())->firstWhere('id',$id);
+            $this->assertSame('2028-01-03',$r['neededDate']);
+            $this->assertSame('10:30',$r['neededTime']);
+            $this->assertStringContainsString('تسجيل صوتي',$r['title']);
+            $this->assertCount(4,$r['files']);
+            $file=collect($r['files'])->firstWhere('voice',true);
+            $this->assertSame('audio/webm',$file['mime']);
+            $this->assertArrayNotHasKey('content',$file);
+            $url=self::URL.'/'.$id.'/files/'.$file['key'];
+            $this->assertSame(base64_decode(self::WEBM),$this->get($url)->assertOk()->assertHeader('Content-Type','audio/webm')->getContent());
+            $this->login('other');
+            $this->get($url)->assertNotFound();
+        }
+    }
+
+    public function test_free_text_with_or_without_voice_is_preserved_and_hidden_from_task_only_viewers(): void
+    {
+        $details=str_repeat("تفاصيل خاصة بالطلب\n",55);
+        $payload=['type'=>'employee','recipientId'=>'user-worker','taskId'=>'source','details'=>$details];
+        $this->send($payload)->assertCreated();
+        $voice=['name'=>'voice.ogg','content'=>'data:audio/ogg;base64,T2dnUwACAAAAAAAAAAABAAAAAAAAAByf9dkBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAAEAAAABAAAAh1hgGgEQT3B1c1RhZ3MAAAAAAAAAAE9nZ1MABMADAAAAAAAAAQAAAAIAAAApk7DdAQP4//4='];
+        $id=$this->send($payload+compact('voice'))->assertCreated()->json('data.id');
+        $this->login('worker');
+        $rows=collect($this->items());
+        $this->assertCount(2,$rows);
+        foreach ($rows as $r) {
+            $this->assertSame(trim($details),$r['details']);
+            $this->assertStringStartsWith('تفاصيل خاصة',$r['title']);
+            $this->assertLessThanOrEqual(81,mb_strlen($r['title']));
+        }
+        $file=$rows->firstWhere('id',$id)['files'][0];
+        $url=self::URL.'/'.$id.'/files/'.$file['key'];
+        $this->get($url)->assertOk()->assertHeader('Content-Type','audio/ogg');
+        $task=Task::findOrFail('source');
+        $task->update(['employee_id'=>'other','department'=>'التصميم',
+            'data'=>['assigneeId'=>'other','department'=>'التصميم']+$task->data]);
+        $this->login('other');
+        $linked=$this->items('?taskId=source');
+        $this->assertCount(2,$linked);
+        foreach ($linked as $r) {
+            $this->assertTrue($r['linkedOnly']);
+            $this->assertSame([],$r['files']);
+            $this->assertStringNotContainsString('تفاصيل خاصة',json_encode($r,JSON_UNESCAPED_UNICODE));
+        }
+        $this->get($url)->assertNotFound();
+    }
+
+    public function test_empty_or_invalid_voice_requests_are_rejected_without_persisting_files(): void
+    {
+        $v=['type'=>'logistics','taskId'=>'source','details'=>' '];
+        $this->send($v)->assertUnprocessable();
+        $webm=base64_decode(self::WEBM);
+        $voice=['name'=>'voice.webm','content'=>'data:audio/webm;base64,'.self::WEBM];
+        $this->send($v+['files'=>[$voice]])->assertUnprocessable();
+        foreach ([[],['name'=>'voice.webm'],['content'=>$voice['content']],$voice+['key'=>'client-key'],
+            ['name'=>'voice.ogg','content'=>$voice['content']],['name'=>'voice.webm','content'=>'data:audio/webm;base64,AAAA'],
+            ['name'=>'voice.webm','content'=>'data:audio/webm;base64,'.base64_encode(str_replace("\x83\x81\x02","\x83\x81\x01",$webm))],
+            ['name'=>'voice.webm','content'=>'data:audio/webm;base64,'.base64_encode(str_pad($webm,2097153,'x'))]] as $bad) {
+            $this->send($v+['voice'=>$bad])->assertUnprocessable();
+        }
+        $this->send($v+['voice'=>$voice,'files'=>[['name'=>'fake.png','content'=>'data:image/png;base64,AA==']]])->assertUnprocessable();
+        $this->assertSame([],$this->items());
+        $this->assertSame(0,Setting::where('id','like','_ops_public_file:%')->count());
+    }
+
+    public function test_transferred_voice_follows_the_request_and_no_longer_plays_for_logistics(): void
+    {
+        $voice=['name'=>'voice.webm','content'=>'data:audio/webm;base64,'.self::WEBM];
+        $id=$this->send(['type'=>'logistics','voice'=>$voice])->assertCreated()->json('data.id');
+        $this->login('operator');
+        $url=self::URL.'/'.$id.'/files/'.$this->items()[0]['files'][0]['key'];
+        $this->get($url)->assertOk();
+        $this->send(['action'=>'transfer','version'=>1],$id)->assertOk();
+        $this->assertSame([],$this->items()[0]['files']);
+        $this->get($url)->assertNotFound();
+        $this->login('buyer');
+        $this->assertSame('طلب شراء · تسجيل صوتي',$this->items()[0]['title']);
+        $this->get($url)->assertOk();
+        $this->login('creator');
+        $this->get($url)->assertOk();
+    }
+
     public function test_task_link_employee_reply_and_receipts_never_create_extra_work_or_require_opening_task(): void
     {
         $task=Task::find('source')->getAttributes();

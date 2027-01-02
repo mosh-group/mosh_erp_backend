@@ -34,14 +34,16 @@ final class OperationsRequestController extends Controller
     public function create(Request $request)
     {
         $v = $this->payload($request,[
-            'type'=>'required|in:logistics,purchase,employee','title'=>'required|string|max:200',
+            'type'=>'required|in:logistics,purchase,employee','title'=>'nullable|string|max:200',
             'details'=>'nullable|string|max:4000','taskId'=>'nullable|string|max:190',
             'recipientId'=>'nullable|string|max:190','destination'=>'nullable|string|max:250',
             'due'=>'nullable|date_format:Y-m-d','neededDate'=>'nullable|date_format:Y-m-d',
             'neededTime'=>'nullable|date_format:H:i','direct'=>'nullable|boolean:strict','ownerId'=>'nullable|string|max:190',
             'files'=>'nullable|array|list|max:3','files.*'=>'array:name,content','files.*.name'=>'required|string|max:180',
             'files.*.content'=>'required|string|max:2796300',
-        ], 9*1024*1024);
+            'voice'=>'sometimes|required|array:name,content','voice.name'=>'required_with:voice|string|in:voice.webm,voice.m4a,voice.ogg',
+            'voice.content'=>'required_with:voice|string|max:2796300',
+        ], 12*1024*1024); // Up to three 2 MiB files and one 2 MiB recording, base64 encoded.
         return $this->ok(Ops::create($request->user(),$v),201);
     }
 
