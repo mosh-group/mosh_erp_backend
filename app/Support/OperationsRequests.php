@@ -129,6 +129,11 @@ final class OperationsRequests
         $operator = $full && (self::manager($u,$r['type']) || self::canTake($u,$r)
             || $r['ownerId'] === (string)$u->id || ($r['workerId'] ?? '') === (string)$u->id);
         unset($r['transferSnapshot']);
+        // Only expand the explanation into a title for people allowed to see the full request.
+        if ($full && !empty($r['autoTitle']) && $r['details'] !== '') {
+            $r['title'] = Str::limit(Str::squish($r['details']), 80, '…');
+        }
+        unset($r['autoTitle']);
         $r['unread'] = isset($unread[$r['id']]);
         $r['canTake'] = $full && self::canTake($u,$r);
         $r['canAct'] = $full && self::canAct($u,$r);
@@ -186,6 +191,7 @@ final class OperationsRequests
                 $snapshot = $r['transferSnapshot'];
                 $snapshot['id'] = 'transferred-'.$r['id'];
                 $snapshot['files'] = [];
+                unset($snapshot['autoTitle']);
                 $items[] = $snapshot + ['canTake'=>false,'canAct'=>false,'canFinance'=>false,'unread'=>false];
             }
         }
@@ -221,21 +227,58 @@ final class OperationsRequests
         return User::where('active',true)->whereIn('employee_id',$ids)->pluck('id')->all();
     }
 
-    private static function attach(array $files): array
+    /**
+     * Fileinfo reports video/webm and video/mp4 even for audio-only MediaRecorder output.
+     * Check the audio track and media payload as well as the container, rejecting video.
+     */
+    private static function isRecording(string $bytes, string $mime): bool
+    {
+        $detected = (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
+        if ($mime === 'audio/webm') {
+            $tracks = strpos($bytes, "\x16\x54\xae\x6b");
+            $cluster = strpos($bytes, "\x1f\x43\xb6\x75");
+            if (!in_array($detected, ['audio/webm','video/webm'], true) || $tracks === false
+                || $cluster === false || $cluster <= $tracks || strlen($bytes) < $cluster + 16) return false;
+            $header = substr($bytes, $tracks, $cluster - $tracks);
+            return str_contains($header, 'A_OPUS') && str_contains($header, 'OpusHead')
+                && str_contains($header, "\x83\x81\x02") && !str_contains($header, "\x83\x81\x01")
+                && !preg_match('/\x86[\x80-\xff]V_/', $header);
+        }
+        if ($mime === 'audio/mp4') {
+            $media = strpos($bytes, 'mdat');
+            return in_array($detected, ['audio/mp4','audio/x-m4a','video/mp4','application/mp4'], true)
+                && $media !== false && strlen($bytes) > $media + 4
+                && preg_match('/hdlr.{8}soun/s', $bytes) && !preg_match('/hdlr.{8}vide/s', $bytes)
+                && (str_contains($bytes, 'mp4a') || str_contains($bytes, 'Opus'));
+        }
+        // MediaRecorder Ogg/Opus uses one stream with identification, metadata and audio pages.
+        return $mime === 'audio/ogg' && in_array($detected, ['application/ogg','audio/ogg'], true)
+            && str_starts_with($bytes, "OggS\x00\x02") && substr($bytes, 28, 8) === 'OpusHead'
+            && str_contains($bytes, 'OpusTags') && substr_count($bytes, "OggS\x00\x02") === 1
+            && substr_count($bytes, "OggS\x00") >= 3;
+    }
+
+    private static function attach(array $files, ?array $voice): array
     {
         $result = [];
-        foreach ($files as $f) {
+        // The controller accepts only a numeric list for ordinary attachments.
+        if ($voice !== null) $files['voice'] = $voice;
+        foreach ($files as $slot=>$f) {
             $name = trim($f['name']);
             abort_if(preg_match('~[\\x00-\\x1f/\\\\]~u',$name),422,'اسم الملف غير صالح.');
             $parts = explode(',', $f['content'], 2);
             $bytes = isset($parts[1]) ? base64_decode($parts[1],true) : false;
-            $types = ['pdf'=>'application/pdf','png'=>'image/png','jpg'=>'image/jpeg','jpeg'=>'image/jpeg'];
+            $recording = $slot === 'voice';
+            $types = $recording ? ['webm'=>'audio/webm','m4a'=>'audio/mp4','ogg'=>'audio/ogg']
+                : ['pdf'=>'application/pdf','png'=>'image/png','jpg'=>'image/jpeg','jpeg'=>'image/jpeg'];
             $mime = $types[strtolower(pathinfo($name,PATHINFO_EXTENSION))] ?? '';
             abort_unless($bytes && strlen($bytes) <= 2097152 && $mime !== '' && $parts[0] === 'data:'.$mime.';base64'
-                && (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes) === $mime,422,'أرفق صورة JPG أو PNG أو ملف PDF بحد أقصى 2 ميغابايت.');
+                && ($recording ? self::isRecording($bytes,$mime) : (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes) === $mime),
+                422,$recording ? 'التسجيل الصوتي غير صالح أو أكبر من 2 ميغابايت. سجّل من جديد.'
+                    : 'أرفق صورة JPG أو PNG أو ملف PDF بحد أقصى 2 ميغابايت.');
             $key = (string) Str::ulid();
             R19Store::put(self::FILE.$key,['data'=>base64_encode($bytes),'mime'=>$mime],0);
-            $result[] = compact('key','name');
+            $result[] = compact('key','name') + ($recording ? ['mime'=>$mime,'voice'=>true] : []);
         }
         return $result;
     }
@@ -276,6 +319,14 @@ final class OperationsRequests
         return $prefix.'-'.str_pad((string)$seq['n'],5,'0',STR_PAD_LEFT);
     }
 
+    private static function defaultTitle(string $type, string $details): string
+    {
+        $title = match ($type) {
+            'logistics'=>'طلب لوجستي', 'purchase'=>'طلب شراء', 'employee'=>'طلب من موظف',
+        };
+        return $details === '' ? $title.' · تسجيل صوتي' : $title;
+    }
+
     public static function create(User $actor, array $v): array
     {
         return R19Store::commit($actor,'operations.create',$v,function () use ($actor,$v) {
@@ -287,15 +338,20 @@ final class OperationsRequests
             abort_if($type==='purchase' && !$task && !$actor->allows('purchases','create')
                 && !self::member($actor,'purchase'),403,'صلاحية طلب الشراء غير مفعّلة.');
             abort_if(!$direct && (!empty($v['ownerId']) || !empty($v['due'])),422);
+            $title = Str::trim($v['title'] ?? '');
+            $details = Str::trim($v['details'] ?? '');
+            abort_if($title === '' && $details === '' && !isset($v['voice']),422,'اكتب المطلوب أو أضف تسجيلاً صوتياً.');
             $id=(string)Str::ulid();
             $r=['id'=>$id,'_version'=>0,'type'=>$type,'requestNo'=>self::number('REQ'),
-                'title'=>trim($v['title']), 'details'=>trim($v['details']??''), 'destination'=>trim($v['destination']??''),
+                'title'=>$title !== '' ? $title : self::defaultTitle($type,$details),
+                'details'=>$details, 'destination'=>trim($v['destination']??''),
                 'creatorId'=>(string)$actor->id,'creatorName'=>$actor->name,'department'=>AccountAccess::department($actor),
                 'taskId'=>$task['id']??'', 'taskNo'=>$task['taskNo']??'', 'taskTitle'=>$task['title']??'',
                 'neededDate'=>$v['neededDate']??'', 'neededTime'=>$v['neededTime']??'',
                 'ownerId'=>'','ownerName'=>'','workerId'=>'','workerName'=>'','status'=>'new','stage'=>'طلب جديد',
                 'due'=>'','createdAt'=>now('Asia/Damascus')->toIso8601String(),'lastUpdate'=>'','result'=>'',
-                'financeStatus'=>'','transferred'=>false,'history'=>[],'files'=>self::attach($v['files']??[])];
+                'financeStatus'=>'','transferred'=>false,'history'=>[],'files'=>self::attach($v['files']??[], $v['voice']??null)];
+            if ($title === '') $r['autoTitle'] = true;
             if ($employee) {
                 $to=self::recipient($v['recipientId']??'');
                 abort_if($to->is($actor) || !$to->employee_id,422,'اختر موظفاً آخر.');
@@ -344,6 +400,7 @@ final class OperationsRequests
                     'transferred'=>true,'updatedAt'=>now('Asia/Damascus')->toIso8601String(),'result'=>$message]);
                 $r['transferSnapshot']['history'][]=['at'=>$r['transferSnapshot']['updatedAt'],'by'=>$actor->name,'text'=>$message];
                 $r['type']='purchase';
+                if (!empty($r['autoTitle'])) $r['title'] = self::defaultTitle('purchase',$r['details']);
                 $r['status']='new';
                 $r['stage']='بانتظار المشتريات';
                 $r['transferred']=true;
