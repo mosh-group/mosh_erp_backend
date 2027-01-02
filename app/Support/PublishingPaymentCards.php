@@ -18,6 +18,7 @@ final class PublishingPaymentCards
     // A source amount from a publishing form always has at most two decimal places.
     private const MAX_CENTS = 99_999_999_999_999;
     private const FX = 'integer:strict|between:1,9999999';
+    private const SOURCE_RATE = 'required_if:sourceCurrency,USD|prohibited_unless:sourceCurrency,USD|'.self::FX;
     private const RATE = 'integer:strict|between:0,10000';
     private const COMMAND = ['requestId' => 'required|string', 'version' => 'required|integer:strict|min:1'];
 
@@ -292,7 +293,7 @@ final class PublishingPaymentCards
             abort_unless($card['currency'] === $currency, 422, 'اختر بطاقة متوافقة مع عملة التمويل.');
             if ($currency === 'JOD') $amount *= 10;
         }
-        abort_if($amount < 1 || $amount > self::MAX_CENTS, 422, 'قيمة التمويل خارج حدود البطاقة بعد التحويل.');
+        abort_if($amount < 1 || $amount > self::MAX_CENTS, 422, 'المبلغ خارج حدود البطاقة بعد التحويل.');
         return ['amountCents' => $amount, 'sourceCurrency' => $currency, 'sourceCents' => $cents]
             + array_intersect_key($card, ['usdRateMicros' => true]);
     }

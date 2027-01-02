@@ -472,6 +472,70 @@ final class PublishingPaymentCardTest extends TestCase
             ->assertJsonPath('data.entries.2.balanceCents', 24466)->assertJsonPath('data.entries.3.balanceCents', 25518);
     }
 
+    public function test_dinar_card_accepts_usd_and_fils_expenses_but_only_native_deposits(): void
+    {
+        $this->signIn('publisher');
+        $id = $this->postJson(self::API, ['currency' => 'JOD', 'usdRateMicros' => 708000] + self::CARD)
+            ->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        $usd = ['sourceCurrency' => 'USD', 'usdRateMicros' => 708000];
+        $deposit = ['kind' => 'deposit', 'amountCents' => 490000, 'version' => 1, 'requestId' => 'deposit-jod'];
+        $this->postJson($url.'/entries', $usd + $deposit)->assertUnprocessable();
+        $depositId = $this->postJson($url.'/entries', $deposit)->assertOk()
+            ->assertJsonPath('data.balanceCents', 500000)->json('data.entries.0.id');
+        $this->postJson($url.'/corrections', $usd + ['action' => 'edit', 'entryId' => $depositId,
+            'amountCents' => 49000, 'reason' => 'تعديل الإيداع', 'version' => 2, 'requestId' => 'edit-deposit'])->assertUnprocessable();
+
+        $expense = ['kind' => 'expense', 'amountCents' => 30000, 'version' => 2, 'note' => 'اشتراك', 'requestId' => 'buy-usd-1'];
+        $this->postJson($url.'/entries', ['sourceCurrency' => 'USD'] + $expense)->assertUnprocessable();
+        $this->postJson($url.'/entries', ['usdRateMicros' => 709000] + $usd + $expense)->assertConflict();
+        $entry = $this->postJson($url.'/entries', $usd + $expense)->assertOk()
+            ->assertJsonPath('data.entries.0.sourceCurrency', 'USD')->assertJsonPath('data.entries.0.sourceCents', 30000)
+            ->assertJsonPath('data.entries.0.amountCents', 212400)->assertJsonPath('data.entries.0.feeCents', 11045)
+            ->assertJsonPath('data.balanceCents', 276555)->json('data.entries.0.id');
+        $refund = ['action' => 'refund', 'entryId' => $entry, 'keepFee' => true, 'version' => 3,
+            'reason' => 'استرداد دون عمولة', 'requestId' => 'refund-usd'];
+        $this->postJson($url.'/corrections', $usd + $refund)->assertUnprocessable();
+        $this->postJson($url.'/corrections', $refund)->assertOk()->assertJsonPath('data.balanceCents', 488955)
+            ->assertJsonPath('data.entries.0.sourceCents', 30000)->assertJsonPath('data.entries.0.feeCents', 0);
+        $native = ['amountCents' => 1001, 'sourceCurrency' => 'JOD', 'version' => 4, 'requestId' => 'buy-jod-1'] + $expense;
+        $this->postJson($url.'/entries', $native + $usd)->assertUnprocessable();
+        $this->postJson($url.'/entries', $native)->assertOk()->assertJsonPath('data.entries.0.amountCents', 1001)
+            ->assertJsonMissingPath('data.entries.0.sourceCurrency')->assertJsonPath('data.balanceCents', 487902);
+    }
+
+    public function test_expense_corrections_switch_currency_using_the_original_exchange_rate_and_fee(): void
+    {
+        $this->signIn('manager');
+        $id = $this->postJson(self::API, ['currency' => 'JOD', 'usdRateMicros' => 708000, 'openingCents' => 500000] + self::CARD)
+            ->assertCreated()->json('data.id');
+        $url = self::API.'/'.$id;
+        $legacy = $this->postJson($url.'/entries', ['kind' => 'expense', 'version' => 1, 'requestId' => 'legacy-jod',
+            'amountCents' => 300000, 'note' => 'اشتراك'])->assertOk()->assertJsonPath('data.balanceCents', 184400)
+            ->json('data.entries.0.id');
+        $this->postJson($url.'/exchange', ['version' => 2, 'usdRateMicros' => 710000, 'requestId' => 'change-rate'])->assertOk();
+        $this->postJson($url.'/fee', ['version' => 3, 'feeBps' => 0, 'requestId' => 'change-fee'])->assertOk();
+        $path = $url.'/corrections';
+        $edit = ['action' => 'edit', 'reason' => 'تصحيح العملة', 'note' => 'اشتراك'];
+        $usd = ['version' => 4, 'entryId' => $legacy, 'requestId' => 'expense-to-usd',
+            'sourceCurrency' => 'USD', 'amountCents' => 30000] + $edit;
+        $this->postJson($path, ['usdRateMicros' => 710000] + $usd)->assertConflict();
+        $entry = $this->postJson($path, ['usdRateMicros' => 708000] + $usd)->assertOk()
+            ->assertJsonPath('data.entries.1.reversesId', $legacy)->assertJsonPath('data.entries.1.balanceCents', 500000)
+            ->assertJsonPath('data.entries.0.usdRateMicros', 708000)->assertJsonPath('data.entries.0.feeBps', 520)
+            ->assertJsonPath('data.entries.0.sourceCents', 30000)->assertJsonPath('data.balanceCents', 276555)
+            ->json('data.entries.0.id');
+        $same = $this->postJson($path, ['version' => 6, 'entryId' => $entry, 'requestId' => 'edit-usd',
+            'amountCents' => 10000] + $edit)->assertOk()->assertJsonPath('data.entries.0.sourceCurrency', 'USD')
+            ->assertJsonPath('data.entries.0.amountCents', 70800)->assertJsonPath('data.balanceCents', 425518)
+            ->json('data.entries.0.id');
+        $this->postJson($path, ['version' => 8, 'entryId' => $same, 'requestId' => 'expense-to-jod',
+            'sourceCurrency' => 'JOD', 'amountCents' => 10001] + $edit)->assertOk()
+            ->assertJsonPath('data.entries.1.sourceCents', 10000)->assertJsonPath('data.entries.0.amountCents', 10001)
+            ->assertJsonMissingPath('data.entries.0.sourceCents')->assertJsonMissingPath('data.entries.0.sourceCurrency')
+            ->assertJsonPath('data.entries.0.feeCents', 520)->assertJsonPath('data.balanceCents', 489479);
+    }
+
     public function test_manual_usd_funding_charges_only_converted_principal_against_a_dinar_allocation(): void
     {
         $this->signIn('publisher');

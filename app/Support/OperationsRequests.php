@@ -12,6 +12,14 @@ use Illuminate\Support\Str;
  */
 final class OperationsRequests
 {
+    // Three 2 MiB files and one 2 MiB recording with base64 overhead.
+    public const MEDIA_LIMIT = 12*1024*1024;
+    public const MEDIA_RULES = [
+        'files'=>'nullable|array|list|max:3','files.*'=>'array:name,content','files.*.name'=>'required|string|max:180',
+        'files.*.content'=>'required|string|max:2796300',
+        'voice'=>'sometimes|required|array:name,content','voice.name'=>'required_with:voice|string|in:voice.webm,voice.m4a,voice.ogg',
+        'voice.content'=>'required_with:voice|string|max:2796300',
+    ];
     private const PREFIX = '_ops_request:';
     private const FILE = '_ops_public_file:';
     private const DEPARTMENTS = [
@@ -45,7 +53,7 @@ final class OperationsRequests
         if (self::manager($u, $type)) return true;
         if (!in_array(AccountAccess::department($u), self::DEPARTMENTS[$type], true)) return false;
         // A driver/technician gets only assignments, never the coordinator's queue.
-        if ($type === 'logistics' && OperationsDispatch::worker($u)) return false;
+        if ($type === 'logistics' && OperationsDispatch::workerOnly($u)) return false;
         return $u->allows($type === 'purchase' ? 'purchases' : 'logistics', 'view');
     }
 
@@ -106,7 +114,9 @@ final class OperationsRequests
     {
         $uid = (string)$u->id;
         return $u->active && ($uid === $r['creatorId'] || self::canTake($u, $r)
-            || self::manager($u,$r['type']) || $uid === ($r['workerId'] ?? '')
+            || self::manager($u,$r['type']) || ($uid === ($r['workerId'] ?? '')
+                && OperationsDispatch::worker($u) && (!isset($r['dispatch']['workerEmployeeId'])
+                    || (string)$u->employee_id === $r['dispatch']['workerEmployeeId']))
             || ($uid === $r['ownerId'] && ($r['type']==='employee' || self::member($u,$r['type']))));
     }
 
@@ -122,6 +132,22 @@ final class OperationsRequests
         return $records;
     }
 
+    private static function supervises(User $u, array $r): bool
+    {
+        return $r['type']==='logistics' && (self::manager($u,'logistics') ||
+            ($r['ownerId']===(string)$u->id && self::member($u,'logistics')));
+    }
+
+    // Disclosure follows the assignment, including direct file downloads.
+    private static function visibleFiles(User $u, array $r): array
+    {
+        if ($r['type']==='logistics' && ($r['workerId'] ?? '')===(string)$u->id
+            && $r['creatorId']!==(string)$u->id && !self::supervises($u,$r)) {
+            return OperationsDispatch::sharedFiles($r);
+        }
+        return $r['files'];
+    }
+
     private static function project(User $u, array $r, array $unread, bool $linked): ?array
     {
         $full = self::readable($u,$r);
@@ -129,6 +155,16 @@ final class OperationsRequests
         $operator = $full && (self::manager($u,$r['type']) || self::canTake($u,$r)
             || $r['ownerId'] === (string)$u->id || ($r['workerId'] ?? '') === (string)$u->id);
         unset($r['transferSnapshot']);
+        $r['files'] = $full ? self::visibleFiles($u,$r) : [];
+        if ($r['type']==='logistics' && ($r['workerId']??'')===(string)$u->id &&
+            !self::supervises($u,$r) && isset($r['dispatch']['details'])) {
+            $r['details']=$r['dispatch']['details'];
+        }
+        if ($full && isset($r['dispatch']['time'])) $r['executionTime']=$r['dispatch']['time'];
+        if (!$full || $linked || !self::supervises($u,$r)) {
+            unset($r['dispatch'], $r['followups']);
+        }
+        if (!$full) unset($r['sourceRequestId'],$r['sourceRequestNo'],$r['sourceFlag']);
         // Only expand the explanation into a title for people allowed to see the full request.
         if ($full && !empty($r['autoTitle']) && $r['details'] !== '') {
             $r['title'] = Str::limit(Str::squish($r['details']), 80, '…');
@@ -195,15 +231,45 @@ final class OperationsRequests
                 $items[] = $snapshot + ['canTake'=>false,'canAct'=>false,'canFinance'=>false,'unread'=>false];
             }
         }
+        // Only managers and the request coordinator have a dispatch projection.
+        // Bulk load its return notes, never the raw fleet log for a task viewer.
+        if (!$task && $member['logistics']) {
+            $keys=[];
+            foreach ($items as $i=>$item) {
+                if (!empty($item['dispatch']['historyId'])) {
+                    $keys[$i]=OperationsDispatch::HISTORY.$item['dispatch']['historyId'];
+                }
+            }
+            foreach (array_chunk($keys, 300, true) as $chunk) {
+                $reports=Setting::whereIn('id',array_values($chunk))->get()->keyBy('id');
+                foreach ($chunk as $i=>$key) {
+                    $report=$reports->get($key)?->value;
+                    if ($report && $report['id']===$items[$i]['id']) {
+                        $items[$i]['dispatch'] += self::returnReport($report);
+                    }
+                }
+            }
+        }
         return compact('task','items','userId','manager','member','owners') + [
+            'logisticsOverview'=>!$task && $manager['logistics'] ? OperationsDispatch::overview($u) : null,
             'today'=>self::today(), 'canPurchase'=>!!$task || $u->allows('purchases','create') || $member['purchase'],
             'canConfigure'=>OperationsFinance::configure($u), 'worker'=>OperationsDispatch::worker($u),
             'approvals'=>$task ? [] : OperationsFinance::inbox($u), 'accounting'=>OperationsFinance::accountant($u),
         ];
     }
 
+    private const REPORT_FIELDS = ['flags'=>true, 'notes'=>true, 'extraBy'=>true, 'extraRoute'=>true];
+
+    private static function returnReport(array $job): array
+    {
+        return array_intersect_key($job, self::REPORT_FIELDS);
+    }
+
     public static function store(User $actor, array $r, string $historyText, array $notifyAccountIds = []): array
     {
+        if (isset($r['dispatch'])) {
+            $r['dispatch']=array_diff_key($r['dispatch'],self::REPORT_FIELDS);
+        }
         $r['updatedAt'] = now('Asia/Damascus')->toIso8601String();
         $r['history'][] = ['at'=>$r['updatedAt'], 'text'=>$historyText, 'by'=>$actor->name,
             'internal'=>($r['type']==='purchase' && !empty($r['financeStatus'])
@@ -287,7 +353,7 @@ final class OperationsRequests
     {
         $r = self::get($id);
         abort_unless(self::readable($u,$r),404);
-        $meta = collect($r['files'])->firstWhere('key',$key);
+        $meta = collect(self::visibleFiles($u,$r))->firstWhere('key',$key);
         abort_unless($meta && ($file = R19Store::get(self::FILE.$key)),404);
         $disposition = \Symfony\Component\HttpFoundation\HeaderUtils::makeDisposition('attachment',$meta['name'],'request-file');
         return response(base64_decode($file['data'],true),200,['Content-Type'=>$file['mime'],
@@ -327,6 +393,26 @@ final class OperationsRequests
         return $details === '' ? $title.' · تسجيل صوتي' : $title;
     }
 
+    private static function newRecord(User $actor, array $v, ?array $task=null): array
+    {
+        $type=$v['type'];
+        $title = Str::trim($v['title'] ?? '');
+        $details = Str::trim($v['details'] ?? '');
+        abort_if($title === '' && $details === '' && !isset($v['voice']),422,'اكتب المطلوب أو أضف تسجيلاً صوتياً.');
+        $id=(string)Str::ulid();
+        $r=['id'=>$id,'_version'=>0,'type'=>$type,'requestNo'=>self::number('REQ'),
+            'title'=>$title !== '' ? $title : self::defaultTitle($type,$details),
+            'details'=>$details, 'destination'=>trim($v['destination']??''),
+            'creatorId'=>(string)$actor->id,'creatorName'=>$actor->name,'department'=>AccountAccess::department($actor),
+            'taskId'=>$task['id']??'', 'taskNo'=>$task['taskNo']??'', 'taskTitle'=>$task['title']??'',
+            'neededDate'=>$v['neededDate']??'', 'neededTime'=>$v['neededTime']??'',
+            'ownerId'=>'','ownerName'=>'','workerId'=>'','workerName'=>'','status'=>'new','stage'=>'طلب جديد',
+            'due'=>'','createdAt'=>now('Asia/Damascus')->toIso8601String(),'lastUpdate'=>'','result'=>'',
+            'financeStatus'=>'','transferred'=>false,'history'=>[],'files'=>self::attach($v['files']??[], $v['voice']??null)];
+        if ($title === '') $r['autoTitle'] = true;
+        return $r;
+    }
+
     public static function create(User $actor, array $v): array
     {
         return R19Store::commit($actor,'operations.create',$v,function () use ($actor,$v) {
@@ -338,20 +424,8 @@ final class OperationsRequests
             abort_if($type==='purchase' && !$task && !$actor->allows('purchases','create')
                 && !self::member($actor,'purchase'),403,'صلاحية طلب الشراء غير مفعّلة.');
             abort_if(!$direct && (!empty($v['ownerId']) || !empty($v['due'])),422);
-            $title = Str::trim($v['title'] ?? '');
-            $details = Str::trim($v['details'] ?? '');
-            abort_if($title === '' && $details === '' && !isset($v['voice']),422,'اكتب المطلوب أو أضف تسجيلاً صوتياً.');
-            $id=(string)Str::ulid();
-            $r=['id'=>$id,'_version'=>0,'type'=>$type,'requestNo'=>self::number('REQ'),
-                'title'=>$title !== '' ? $title : self::defaultTitle($type,$details),
-                'details'=>$details, 'destination'=>trim($v['destination']??''),
-                'creatorId'=>(string)$actor->id,'creatorName'=>$actor->name,'department'=>AccountAccess::department($actor),
-                'taskId'=>$task['id']??'', 'taskNo'=>$task['taskNo']??'', 'taskTitle'=>$task['title']??'',
-                'neededDate'=>$v['neededDate']??'', 'neededTime'=>$v['neededTime']??'',
-                'ownerId'=>'','ownerName'=>'','workerId'=>'','workerName'=>'','status'=>'new','stage'=>'طلب جديد',
-                'due'=>'','createdAt'=>now('Asia/Damascus')->toIso8601String(),'lastUpdate'=>'','result'=>'',
-                'financeStatus'=>'','transferred'=>false,'history'=>[],'files'=>self::attach($v['files']??[], $v['voice']??null)];
-            if ($title === '') $r['autoTitle'] = true;
+            $r=self::newRecord($actor,$v,$task);
+            $id=$r['id'];
             if ($employee) {
                 $to=self::recipient($v['recipientId']??'');
                 abort_if($to->is($actor) || !$to->employee_id,422,'اختر موظفاً آخر.');
@@ -371,6 +445,89 @@ final class OperationsRequests
         });
     }
 
+    /** Part of the dispatch transaction. A failed reservation must not accept
+     * the incoming request or leave an orphaned direct request behind. */
+    public static function prepareDispatch(User $actor, array $input): array
+    {
+        $id=$input['id']??'';
+        if ($id==='') {
+            abort_unless(self::member($actor,'logistics'),403);
+            abort_unless($input['version']===0,409);
+            abort_if((!empty($input['files']) && empty($input['shareFiles'])) ||
+                (isset($input['voice']) && empty($input['shareVoice'])),422,'حدّد ما تريد إرساله مع التكليف.');
+            $description=Str::trim($input['details']??'');
+            $r=self::newRecord($actor, [
+                'files'=>$input['files']??[], 'voice'=>$input['voice']??null,
+                'type'=>'logistics', 'details'=>$description, 'title'=>Str::limit(Str::squish($description),80,'…'),
+                'destination'=>$input['destination']??'', 'neededDate'=>$input['due']??'', 'neededTime'=>$input['time']??'',
+            ]);
+        } else {
+            $r=self::get($id);
+            abort_unless($r['type']==='logistics' && (self::canTake($actor,$r) || self::canAct($actor,$r)),403);
+            abort_unless($input['version']===$r['_version'],409,'تغيّر الطلب. حدّث القائمة وجرّب مجدداً.');
+            abort_if(!empty($r['workerId']) || !empty($r['pendingConfirmation']),409,'الطلب مسند مسبقاً.');
+        }
+        $due=array_key_exists('due',$input) ? ($input['due']??'') : ($r['due'] ?: $r['neededDate']);
+        // Preserve an overdue requested date when the coordinator accepts a late request.
+        if ($due!=='' && $due!==$r['due'] && ($id==='' || $due!==$r['neededDate'])) {
+            abort_if($due<self::today(),422,'اختر موعداً من اليوم أو لاحقاً.');
+        }
+        if ($r['status']==='new') self::assign($actor,$r,'','');
+        $r['due']=$due;
+        return $r;
+    }
+
+    private static function confirm(User $actor, array &$r): void
+    {
+        abort_unless(self::supervises($actor,$r),403);
+        abort_unless(!empty($r['pendingConfirmation']) && !empty($r['dispatch']['endedAt']),
+            409,'بانتظار إنهاء العمل من المنفّذ.');
+        $r['pendingConfirmation']=false;
+        $r['dispatch']['confirmedAt']=now()->toIso8601String();
+        $r['dispatch']['confirmedByName']=$actor->name;
+        $r['dispatch']['confirmedBy']=(string)$actor->id;
+        $r['dispatch']['confirmationWaitSeconds']=max(0,now()->timestamp-strtotime($r['dispatch']['endedAt']));
+        OperationsDispatch::recordConfirmation($r['dispatch']);
+    }
+
+    /** One separate request per reported item, without copying the original
+     * conversation, files, or unrelated driver notes to the next team. */
+    private static function followup(User $actor, array $r, array $v): array
+    {
+        abort_unless(self::supervises($actor,$r),403);
+        $job=$r['dispatch']??[];
+        abort_unless(!empty($job['historyId']) && !empty($job['endedAt']),409);
+        $report=R19Store::get(OperationsDispatch::HISTORY.$job['historyId']);
+        abort_unless($report && $report['id']===$r['id'],409);
+        $flag=$v['flag'];
+        abort_if(isset($r['followups'][$flag]),409,'تم إنشاء طلب لهذه الملاحظة مسبقاً.');
+        abort_unless($flag==='notes' ? trim($report['notes']??'')!=='' : in_array($flag,$report['flags']??[],true),422);
+        $label=match ($flag) {
+            'fuel'=>'تعبئة بنزين', 'maintenance'=>'صيانة السيارة', 'accident'=>'متابعة حادث',
+            'extra'=>'متابعة مشاوير إضافية', 'notes'=>'متابعة ملاحظة المنفّذ',
+        };
+        $title=$label.' · '.($report['vehicle']??$r['requestNo']);
+        $facts=[
+            'الطلب الأصلي '.$r['requestNo'],
+            'المنفّذ '.$report['workerName'],
+            isset($report['endReading'])?'العدّاد '.$report['endReading'].' كم':'',
+            $flag==='extra'?($report['extraRoute']??'').' · '.($report['extraBy']??''):'',
+            $flag==='notes'?$report['notes']:'',
+        ];
+        $child=self::newRecord($actor, ['type'=>$v['target'],'title'=>$title,
+            'details'=>implode("\n",array_filter($facts))]);
+        $child['sourceRequestNo']=$r['requestNo'];
+        $child['sourceRequestId']=$r['id'];
+        $child['sourceFlag']=$flag;
+        $child['sourceVehicle']=$report['vehicle']??'';
+        self::store($actor,$child,'طلب جديد · '.$title,self::routeToDepartment($child['type']));
+        $r['followups'][$flag]=array_intersect_key($child,array_flip(['id','requestNo','type']));
+        // No requester-facing update for private fleet work. Keep the original
+        // execution status, last update and notification independent.
+        R19Store::put(self::PREFIX.$r['id'],$r,$r['_version']);
+        return ['id'=>$r['id'],'followupId'=>$child['id'],'requestNo'=>$child['requestNo']];
+    }
+
     public static function change(User $actor, string $id, array $v): array
     {
         return R19Store::commit($actor,'operations.'.$id,$v,function () use ($actor,$id,$v) {
@@ -382,6 +539,7 @@ final class OperationsRequests
                 R19Notifications::readOperation($actor,$id);
                 return ['id'=>$id];
             }
+            if ($action==='followup') return self::followup($actor,$r,$v);
             $note=trim($v['note']??'');
             $reason=trim($v['reason']??'');
             $due=array_key_exists('due',$v) ? ($v['due']??'') : $r['due'];
@@ -409,6 +567,7 @@ final class OperationsRequests
             } else {
                 abort_unless($canAct,403);
                 if ($action==='update') {
+                    abort_if(!empty($r['pendingConfirmation']),409,'هذا الطلب بانتظار تأكيد التنفيذ.');
                     abort_if($due===$r['due'] && $note==='',422,'اكتب تحديثاً أو حدّد موعداً.');
                     abort_if($due!==$r['due'] && $due!=='' && $due < self::today(),422,'اختر موعداً من اليوم أو لاحقاً.');
                     $message=$note;
@@ -418,7 +577,10 @@ final class OperationsRequests
                         $r['due']=$due;
                     }
                 } else {
-                    abort_if(!empty($r['workerId']),409,'يُنهي الموظف المكلّف طلبه من لوحة التنفيذ.');
+                    if (!empty($r['workerId'])) {
+                        abort_unless($action==='done',409,'يوجد منفّذ مكلّف بهذا الطلب.');
+                        self::confirm($actor,$r);
+                    }
                     abort_if($action==='done' && $r['type']==='purchase' && $r['financeStatus']!=='purchased',
                         422,'سجّل الشراء بعد الموافقة المالية قبل تأكيد التسليم.');
                     abort_if($action==='fail' && !$note,422,'اكتب سبب التعذّر.');

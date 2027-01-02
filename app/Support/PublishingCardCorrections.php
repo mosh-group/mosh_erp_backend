@@ -19,6 +19,8 @@ trait PublishingCardCorrections
             'note' => ['prohibited_unless:action,edit', 'nullable', 'string', 'max:500', 'regex:/[^\s\p{C}]/u'],
             'customerId' => 'prohibited_unless:action,edit|nullable|string|max:190',
             'allocationCents' => 'prohibited_unless:action,edit|integer:strict|between:0,'.self::MAX_CENTS,
+            'sourceCurrency' => 'prohibited_unless:action,edit|in:USD,JOD',
+            'usdRateMicros' => self::SOURCE_RATE,
             'keepFee' => 'prohibited_unless:action,refund|boolean:strict',
             'confirmReserved' => 'boolean:strict',
         ])->validate();
@@ -26,6 +28,8 @@ trait PublishingCardCorrections
             $original = self::correctableEntry($card, $values['entryId']);
             $kind = $original['kind'];
             $action = $values['action'];
+            abort_if(isset($values['sourceCurrency']) && $kind !== 'expense', 422,
+                'يمكن تغيير عملة الشراء عند تعديل مصروف فقط.');
             $keepFee = $values['keepFee'] ?? false;
             abort_if($kind === 'deposit' && $action === 'refund', 422, 'اختر إلغاء الإيداع أو تعديله.');
             $details = array_intersect_key($original, array_flip(['taskId', 'taskNo', 'title', 'customer', 'customerId',

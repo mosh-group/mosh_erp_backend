@@ -3,7 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Setting;
-use App\Support\{OperationsDispatch, R19Store};
+use App\Support\{OperationsDispatch, OperationsRequests, R19Store};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -13,7 +13,7 @@ final class OperationsDispatchController extends Controller
     public function show(Request $request)
     {
         $input = $request->validate(['mode'=>'sometimes|in:worker,settings,assignment',
-            'id'=>'required_if:mode,assignment|string|max:190']);
+            'id'=>'nullable|string|max:190']);
         $state = Setting::readOnlySnapshot(fn () => OperationsDispatch::state(
             $request->user(), $input['mode'] ?? 'worker', $input['id'] ?? ''
         ));
@@ -30,11 +30,14 @@ final class OperationsDispatchController extends Controller
     public function update(Request $request)
     {
         abort_unless($request->isJson(), 415);
-        abort_if(strlen($request->getContent()) > 256 * 1024, 413);
+        $size = strlen($request->getContent());
+        abort_if($size > OperationsRequests::MEDIA_LIMIT, 413);
         $body = $request->json()->all();
+        $direct = ($body['action'] ?? '') === 'assign' && ($body['id'] ?? '') === '';
+        abort_if(!$direct && $size > 256 * 1024, 413);
         $base = Validator::make($body, [
             'requestId'=>'required|string|min:8|max:128',
-            'action'=>'required|in:config,presence,assign,release,start,finish',
+            'action'=>'required|in:config,vehicle,presence,assign,release,start,pause,resume,finish',
             'version'=>'required|integer:strict|min:0',
         ])->validate();
         $id = ['id'=>'required|string|max:190'];
@@ -42,7 +45,7 @@ final class OperationsDispatchController extends Controller
         $specialty = ['required', Rule::in(OperationsDispatch::SERVICES)];
         $rules = match ($base['action']) {
             'config' => [
-                'workers'=>'present|array|list|max:500',
+                'workers'=>'sometimes|array|list|max:500',
                 'workers.*'=>'array:id,specialty',
                 'workers.*.id'=>'required|distinct|string|max:190',
                 'workers.*.specialty'=>$specialty,
@@ -50,12 +53,20 @@ final class OperationsDispatchController extends Controller
                 'vehicles.*'=>'required|distinct:ignore_case|string|max:100',
             ],
             'presence' => ['inside'=>'required|boolean:strict'],
-            'assign' => $id + [
+            'vehicle' => [
+                'id'=>'nullable|string|max:190', 'vehicle'=>'required|string|max:100',
+                'disabled'=>'required|boolean:strict', 'reason'=>'required_if:disabled,true|nullable|string|max:500',
+            ],
+            'assign' => [
+                'id'=>'nullable|string|max:190', 'vehicle'=>'nullable|string|max:100',
+                'due'=>'nullable|date_format:Y-m-d', 'details'=>'nullable|string|max:4000',
+                'shareVoice'=>'sometimes|boolean:strict', 'shareFiles'=>'sometimes|boolean:strict',
                 'workerId'=>'required|string|max:190', 'specialty'=>$specialty,
                 'destination'=>'required_if:specialty,driver|nullable|string|max:350',
                 'time'=>'nullable|date_format:H:i',
-            ],
-            'release' => $id,
+            ] + ($direct ? OperationsRequests::MEDIA_RULES : []),
+            'release', 'resume' => $id,
+            'pause' => $id + ['reason'=>'required|string|max:500'],
             'start' => $id + ['vehicle'=>'nullable|string|max:100', 'reading'=>$counter],
             'finish' => $id + [
                 'reading'=>$counter, 'notes'=>'nullable|string|max:1500',

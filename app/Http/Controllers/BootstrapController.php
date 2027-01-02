@@ -86,6 +86,7 @@ class BootstrapController extends Controller
             'operationsRequests'=>[
                 'enabled'=>!$u->must_change,
                 'worker'=>!$u->must_change && \App\Support\OperationsDispatch::worker($u),
+                'logisticsMember'=>!$u->must_change && \App\Support\OperationsRequests::member($u,'logistics'),
                 'configure'=>\App\Support\OperationsFinance::configure($u),
             ],
             'departmentManagerCoverage'=>$u->must_change?null:\App\Support\DepartmentManagers::view($u),'loadedResources'=>$loaded,'user'=>$u->document(),'roles'=>$roles->map(fn($x)=>$x->document())->values(),

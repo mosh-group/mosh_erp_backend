@@ -42,16 +42,11 @@ trait PublishingCardAllocations
             'note' => ['required_if:kind,expense,funding', 'nullable', 'string', 'max:500', 'regex:/[^\s\p{C}]/u'],
             'customerId' => 'required_if:kind,funding|prohibited_if:kind,expense|nullable|string|max:190',
             'allocationCents' => 'prohibited_unless:kind,deposit|integer:strict|between:0,'.self::MAX_CENTS,
-            'sourceCurrency' => 'prohibited_unless:kind,funding|required_with:usdRateMicros|in:USD',
-            'usdRateMicros' => 'prohibited_unless:kind,funding|required_with:sourceCurrency|'.self::FX,
+            'sourceCurrency' => 'prohibited_unless:kind,funding,expense|in:USD,JOD',
+            'usdRateMicros' => self::SOURCE_RATE,
             'confirmReserved' => 'boolean:strict',
         ])->validate();
         return self::edit($actor, $id, 'entry', $values, function (array $card, string $tx) use ($actor, $values) {
-            if (isset($values['sourceCurrency'])) {
-                abort_unless($card['currency'] === 'JOD', 422, 'تحويل الدولار متاح للبطاقات بالدينار الأردني.');
-                abort_unless($values['usdRateMicros'] === $card['usdRateMicros'], 409,
-                    'تغيّر سعر الصرف. حدّث بيانات البطاقة وراجع الخصم.');
-            }
             $entry = self::manualMovement($actor, $card, $values);
             self::post($actor, $card, $tx, [$entry], $values['confirmReserved'] ?? false);
         });
@@ -78,9 +73,20 @@ trait PublishingCardAllocations
             abort_unless($customer && $customer['id'] === $customerId, 422, 'حدّد عميلاً موجوداً ونشطاً.');
             $source += ['customerId' => $customerId, 'customer' => $customer['name']];
         }
-        $currency = $original['sourceCurrency'] ?? $values['sourceCurrency'] ?? null;
-        if ($currency) {
-            $source += self::convert(($original ?? []) + $card, $amount, $currency);
+        // Native JOD is already in fils. Only a foreign amount needs conversion.
+        // Older edit requests omit the selector and keep the original input unit.
+        $snapshot = ($original ?? []) + $card;
+        $currency = $values['sourceCurrency'] ?? $original['sourceCurrency'] ?? null;
+        if (isset($values['sourceCurrency'])) {
+            abort_unless($card['currency'] === 'JOD' && ($kind === 'expense' || ($kind === 'funding' && $currency === 'USD')),
+                422, 'عملة الشراء متاحة لمصاريف البطاقة بالدينار الأردني.');
+            if ($currency === 'USD') {
+                abort_unless($values['usdRateMicros'] === ($snapshot['usdRateMicros'] ?? null), 409,
+                    'تغيّر سعر الصرف. حدّث بيانات البطاقة وراجع الخصم.');
+            }
+        }
+        if ($currency && !($kind === 'expense' && $currency === 'JOD')) {
+            $source += self::convert($snapshot, $amount, $currency);
             $amount = $source['amountCents'];
         }
         return self::movement($card, $kind, $amount, $source, $original);
