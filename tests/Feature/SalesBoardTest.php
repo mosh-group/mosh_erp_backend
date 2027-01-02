@@ -278,6 +278,213 @@ final class SalesBoardTest extends TestCase
         $disk->assertMissing('sales-boards/mosh.sqlite3');
     }
 
+    private function bookingState(bool $paired = false): object
+    {
+        config(['services.sales_boards.driver' => 'embedded']);
+        \Illuminate\Support\Facades\Storage::fake('local');
+        $this->login($this->account('mosh_admin', 'app_programmer'));
+        $state = json_decode($this->getJson(self::API.'/state')->assertOk()->getContent())->data;
+        $state->boards = [['id'=>'board', 'company'=>'mu', 'code'=>'TEST', 'paired'=>$paired,
+            'faces'=>[['id'=>'f1'], ['id'=>'f2']]]];
+        return $state;
+    }
+
+    private function saveBoardState(object $state): TestResponse
+    {
+        return $this->call('PUT', self::API.'/state', [], [], [], [
+            'CONTENT_TYPE'=>'application/json', 'HTTP_X_MOSH_ACCOUNT'=>'board-mosh_admin',
+        ], json_encode($state, JSON_THROW_ON_ERROR));
+    }
+
+    private function uploadProof(): string
+    {
+        return $this->call('POST', self::API.'/media', [], [], [], [
+            'CONTENT_TYPE'=>'image/jpeg', 'HTTP_X_MOSH_ACCOUNT'=>'board-mosh_admin',
+        ], "\xff\xd8\xff\x00\xff\xd9")->assertOk()->json('data.url');
+    }
+
+    public function test_pending_pair_blocks_other_reservations_until_confirmed_for_one_day(): void
+    {
+        $state = $this->bookingState(true);
+        $token = str_repeat('c', 64);
+        $pair = fn ($start, $end, $status = null) => array_map(fn ($face) =>
+            ['face'=>$face, 'start'=>$start, 'end'=>$end] + ($status ? ['status'=>$status] : []), ['f1', 'f2']);
+        $cycles = [...$pair('2027-01-01', '2027-01-14'), ...$pair('2027-01-15', '2027-01-28')];
+        $state->offers = [['id'=>'offer', 'token'=>$token, 'fields'=>['period'], 'items'=>$cycles]];
+        $state->bookings = [['id'=>'hold', 'durationMode'=>'pending', 'items'=>$pair('', '', 'hold')]];
+        $this->saveBoardState($state)->assertOk()->assertJsonPath('data.revision', 1);
+        $state->revision = 1;
+        $public = fn () => $this->postJson('/api/public/sales-boards/offer', ['token'=>$token])->assertOk();
+        $public()->assertJsonPath('items.0.available', true);
+
+        $state->bookings[] = ['id'=>'competing', 'items'=>$pair('2029-01-26', '2029-02-08', 'hold')];
+        $this->saveBoardState($state)->assertConflict();
+        array_pop($state->bookings);
+        $state->bookings[0]['items'] = $pair('2027-01-01', '2027-01-14', 'confirmed');
+        unset($state->bookings[0]['durationMode']);
+        $this->saveBoardState($state)->assertBadRequest();
+        $state->bookings[0]['durationMode'] = 'days';
+        $state->bookings[0]['items'] = $pair('2027-01-14', '2027-01-14', 'hold');
+        $this->saveBoardState($state)->assertBadRequest();
+        $state->bookings[0]['items'] = $pair('2027-01-14', '2027-01-14', 'confirmed');
+        $state->boards[0]['faces'][1]['out'] = true;
+        $this->saveBoardState($state)->assertConflict();
+        $state->boards[0]['faces'][1]['out'] = false;
+        $this->saveBoardState($state)->assertOk()->assertJsonPath('data.revision', 2);
+        $this->saveBoardState($state)->assertConflict();
+        $public()->assertJsonPath('items.0.available', false)->assertJsonPath('items.1.available', false)
+            ->assertJsonPath('items.2.available', true);
+        $this->postJson('/api/public/sales-boards/submit', ['token'=>$token, 'selected'=>[0,1], 'itemCount'=>4])
+            ->assertConflict();
+    }
+
+    public function test_only_automatic_faces_allow_undated_holds_without_installation_data(): void
+    {
+        $state = $this->bookingState();
+        $hold = ['face'=>'f1', 'start'=>'', 'end'=>'', 'status'=>'hold'];
+        $state->bookings = [['id'=>'booking', 'durationMode'=>'pending', 'items'=>[$hold]]];
+        $photo = $this->uploadProof();
+        foreach ([['status'=>'confirmed'], ['start'=>'2027-01-01'], ['end'=>'2027-01-14'],
+                  ['photo'=>$photo], ['date'=>'2020-01-01']] as $invalid) {
+            $state->bookings[0]['items'] = [$invalid + $hold];
+            $this->saveBoardState($state)->assertBadRequest();
+        }
+        $state->bookings[0]['items'] = [$hold, $hold];
+        $this->saveBoardState($state)->assertConflict();
+        $state->bookings[0]['items'] = [$hold];
+        $state->companies[0]->auto = false;
+        $this->saveBoardState($state)->assertBadRequest();
+        $state->companies[0]->auto = true;
+        $state->boards[0]['paired'] = true;
+        $this->saveBoardState($state)->assertBadRequest();
+    }
+
+    public function test_confirming_a_cycle_hold_for_days_checks_every_touched_manual_cycle_and_overlap(): void
+    {
+        $state = $this->bookingState();
+        $state->companies[0]->auto = false;
+        $state->manual = ['mu@2027-01-01'=>['f1']];
+        $state->bookings = [['id'=>'legacy', 'items'=>[
+            ['face'=>'f1', 'start'=>'2027-01-01', 'end'=>'2027-01-14', 'status'=>'hold']]]];
+        $this->saveBoardState($state)->assertOk();
+        $state->revision = 1;
+        $state->bookings[0]['durationMode'] = 'days';
+        $state->bookings[0]['items'] = [['face'=>'f1', 'start'=>'2027-01-14', 'end'=>'2027-01-29', 'status'=>'confirmed']];
+        $state->manual['mu@2027-01-29'] = ['f1'];
+        $this->saveBoardState($state)->assertConflict();
+        $state->manual['mu@2027-01-15'] = ['f1'];
+        $state->manual['mu@2027-01-29'] = ['f2'];
+        $this->saveBoardState($state)->assertConflict();
+        $state->manual['mu@2027-01-29'] = ['f1'];
+        unset($state->manual['mu@2027-01-01']);
+        $this->saveBoardState($state)->assertConflict();
+        $state->manual['mu@2027-01-01'] = ['f1'];
+        $this->saveBoardState($state)->assertOk();
+        $state->revision = 2;
+        $state->bookings[] = ['id'=>'next', 'durationMode'=>'days', 'items'=>[
+            ['face'=>'f1', 'start'=>'2027-01-29', 'end'=>'2027-01-31', 'status'=>'hold']]];
+        $this->saveBoardState($state)->assertConflict();
+        $state->bookings[1]['items'][0]['start'] = '2027-01-30';
+        $this->saveBoardState($state)->assertOk();
+        $this->getJson(self::API.'/state')->assertOk()->assertJsonPath('data.bookings.0.durationMode', 'days')
+            ->assertJsonPath('data.bookings.0.items.0.end', '2027-01-29');
+    }
+
+    public function test_arbitrary_dates_require_an_explicit_day_booking_and_a_valid_inclusive_range(): void
+    {
+        $state = $this->bookingState();
+        $item = ['face'=>'f1', 'start'=>'2027-01-02', 'end'=>'2027-01-04', 'status'=>'confirmed'];
+        $state->bookings = [['id'=>'booking', 'items'=>[$item]]];
+        $this->saveBoardState($state)->assertBadRequest();
+        foreach (['cycles', 'unknown', null] as $mode) {
+            $state->bookings[0]['durationMode'] = $mode;
+            $this->saveBoardState($state)->assertBadRequest();
+        }
+        $state->bookings[0]['durationMode'] = 'days';
+        foreach ([['start'=>'2026-12-31'], ['end'=>'2027-01-01'], ['end'=>'2027-02-29'],
+                  ['end'=>''], ['durationMode'=>'days']] as $invalid) {
+            $state->bookings[0]['items'] = [$invalid + $item];
+            $this->saveBoardState($state)->assertBadRequest();
+        }
+        $state->bookings = [];
+        unset($item['status']);
+        $doc = ['id'=>'document', 'fields'=>['period'], 'items'=>[$item], 'durationMode'=>'days'];
+        $state->offers = [$doc + ['token'=>str_repeat('b', 64)]];
+        $this->saveBoardState($state)->assertBadRequest();
+        $state->offers = [];
+        $state->quotes = [$doc + ['pricing'=>['rent'=>[], 'print'=>[]]]];
+        $this->saveBoardState($state)->assertBadRequest();
+    }
+
+    public function test_maintenance_confirmations_require_an_explicit_import_of_a_new_automatic_board_and_faces(): void
+    {
+        $state = $this->bookingState();
+        $this->saveBoardState($state)->assertOk();
+        $state->revision = 1;
+        $state->boards[0]['out'] = true;
+        $state->boards[0]['bookingDuringMaintenance'] = true;
+        $state->boards[0]['faces'] = [['id'=>'imported'], ['id'=>'other']];
+        $item = ['face'=>'imported', 'start'=>'2027-01-03', 'end'=>'2027-01-05', 'status'=>'confirmed'];
+        $state->bookings = [['id'=>'reservation', 'durationMode'=>'days', 'items'=>[$item]]];
+        $this->saveBoardState($state)->assertConflict(); // Reused board ID.
+        $state->boards[0]['id'] = 'new-board';
+        $state->boards[0]['faces'][1]['id'] = 'f2';
+        $this->saveBoardState($state)->assertConflict(); // Reused face ID.
+        $state->boards[0]['faces'][1]['id'] = 'other';
+        unset($state->boards[0]['bookingDuringMaintenance']);
+        $this->saveBoardState($state)->assertConflict();
+        $state->boards[0]['bookingDuringMaintenance'] = true;
+        $state->boards[0]['faces'][0]['out'] = true;
+        $this->saveBoardState($state)->assertConflict();
+        $state->boards[0]['faces'][0]['out'] = false;
+        $state->companies[0]->auto = false;
+        $state->manual = ['mu@2027-01-01'=>['imported']];
+        $this->saveBoardState($state)->assertConflict();
+        $state->companies[0]->auto = true;
+        $state->bookings[0]['items'] = [['status'=>'hold'] + $item];
+        $this->saveBoardState($state)->assertConflict();
+        $state->bookings[0]['items'] = [['date'=>'2020-01-01'] + $item];
+        $this->saveBoardState($state)->assertConflict();
+        $state->bookings[0]['items'] = [$item];
+        $this->saveBoardState($state)->assertOk()->assertJsonPath('data.revision', 2);
+        $state->revision = 2;
+        $this->getJson(self::API.'/state')->assertJsonPath('data.boards.0.out', true)
+            ->assertJsonPath('data.bookings.0.items.0.status', 'confirmed');
+        $state->bookings[] = ['id'=>'later', 'durationMode'=>'days', 'items'=>[['face'=>'other'] + $item]];
+        $this->saveBoardState($state)->assertConflict(); // The saved import flag cannot be reused.
+    }
+
+    public function test_maintenance_allows_retaining_or_removing_proof_but_no_new_installation_or_confirmation(): void
+    {
+        $state = $this->bookingState();
+        $installed = ['face'=>'f1', 'start'=>'2027-01-01', 'end'=>'2027-01-14', 'status'=>'confirmed',
+            'photo'=>$this->uploadProof(), 'date'=>'2020-01-01'];
+        $replacement = $this->uploadProof();
+        $state->bookings = [['id'=>'installed', 'items'=>[$installed]], ['id'=>'held', 'items'=>[
+            ['face'=>'f2', 'start'=>'2027-01-01', 'end'=>'2027-01-14', 'status'=>'hold']]]];
+        $this->saveBoardState($state)->assertOk();
+        $state->revision = 1;
+        $state->boards[0]['out'] = true;
+        $this->saveBoardState($state)->assertOk();
+        $state->revision = 2;
+        $state->bookings[1]['items'][0]['status'] = 'confirmed';
+        $this->saveBoardState($state)->assertConflict();
+        $state->bookings[1]['items'][0]['status'] = 'hold';
+        $state->bookings[0]['items'][0]['photo'] = $replacement;
+        $this->saveBoardState($state)->assertConflict();
+        $state->boards[0]['out'] = false;
+        $state->boards[0]['faces'][0]['out'] = true;
+        $state->bookings[0]['items'][0] = ['date'=>'2020-01-02'] + $installed;
+        $this->saveBoardState($state)->assertConflict();
+        $state->bookings[0]['items'][0] = ['photo'=>'', 'date'=>''] + $installed;
+        $this->saveBoardState($state)->assertOk();
+        $state->revision = 3;
+        $state->bookings[0]['items'][0]['photo'] = $replacement;
+        $this->saveBoardState($state)->assertConflict();
+        $state->boards[0]['faces'][0]['out'] = false;
+        $this->saveBoardState($state)->assertOk();
+    }
+
     public function test_embedded_offers_are_scoped_and_preserve_selections_and_revisions(): void
     {
         config(['services.sales_boards.driver' => 'embedded']);
@@ -304,11 +511,8 @@ final class SalesBoardTest extends TestCase
         $items = array_map(fn ($face) => ['face'=>$face,'start'=>'2027-01-01','end'=>'2027-01-14'], ['f1','f2']);
         $state->offers = [['id'=>'demo-offer', 'client'=>'QA', 'token'=>$token, 'fields'=>['code','image','note','period'],
             'selected'=>[], 'submitted'=>'', 'closed'=>false, 'items'=>$items]];
-        $save = fn ($state) => $this->call('PUT', self::API.'/state', [], [], [], [
-            'CONTENT_TYPE'=>'application/json', 'HTTP_X_MOSH_ACCOUNT'=>'board-mosh_admin',
-        ], json_encode($state, JSON_THROW_ON_ERROR));
-        $save($state)->assertOk()->assertJsonPath('data.revision', 1);
-        $save($state)->assertConflict();
+        $this->saveBoardState($state)->assertOk()->assertJsonPath('data.revision', 1);
+        $this->saveBoardState($state)->assertConflict();
         $this->getJson(self::API.'/revision')->assertJsonPath('data.revision', 1);
         $this->postJson($api.'offer', ['token'=>str_repeat('b',64)])->assertNotFound();
         $this->postJson($api.'offer', compact('token'))->assertOk()->assertJsonPath('items.0.note','public note')
@@ -327,7 +531,7 @@ final class SalesBoardTest extends TestCase
         $this->assertSame([0,1], $saved->offers[0]->selected);
         $this->assertSame([], $saved->bookings);
         $saved->offers[0]->closed = true;
-        $save($saved)->assertOk();
+        $this->saveBoardState($saved)->assertOk();
         $this->postJson($api.'offer', compact('token'))->assertStatus(410);
         $this->postJson($api.'image', compact('token')+['index'=>0])->assertStatus(410);
         $submit()->assertStatus(410);

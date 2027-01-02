@@ -24,6 +24,10 @@ STALE = "تغيّرت البيانات من جهاز آخر. حدّث الصفح
 BUSY = "أحد الأوجه لم يعد متاحاً لهذه الفترة. حدّث القائمة وراجع اختيارك."
 UNIQUE = "يوجد تكرار في الأرقام أو المعرّفات. راجع البيانات."
 BAD_DATE = "يجب أن يبدأ الحجز وينتهي ضمن دورات الشركة الكاملة."
+BAD_DAYS = "اختر تاريخاً من بداية عمل الشركة وحدّد مدة الحجز بيوم واحد على الأقل."
+PENDING = "الحجز بلا مدة متاح مبدئياً فقط للشركات ذات التوفّر التلقائي."
+NEED_DAYS = "حدّد تاريخ البداية والمدة بالأيام لتأكيد الحجز المبدئي."
+NO_INSTALL = "أعد اللوحة أو الوجه إلى الخدمة قبل تسجيل التركيب أو تعديل بياناته."
 CLOSED = "هذا العرض مغلق. تواصل مع فريق موش للحصول على عرض جديد."
 PAIR = "هذه اللوحة تُحجز بوجهيها معاً. اختر الوجهين لنفس الفترة وبنفس حالة الحجز."
 CONFIRMED = "تم تأكيد الحجز"
@@ -62,14 +66,14 @@ def encode(obj):
         raise Problem(400, INVALID)
 
 
-def day(s):
-    check(isinstance(s, str) and len(s) == 10, BAD_DATE)
+def day(s, message=BAD_DATE):
+    check(isinstance(s, str) and len(s) == 10, message)
     try:
         t = dt.date.fromisoformat(s)
-        check(t.isoformat() == s, BAD_DATE)
+        check(t.isoformat() == s, message)
         return t
     except ValueError:
-        raise Problem(400, BAD_DATE)
+        raise Problem(400, message)
 
 
 def records(rows):
@@ -113,7 +117,8 @@ class Snapshot:
         self.faces, self.offers, self.confirmed, self.manual = {}, {}, {}, {}
         self.empty_periods = {}
         self.image_refs = {}
-        self.prior_items = set()
+        self.prior_items = {}
+        self.pending_bookings = set()
         self.pairs, self.group_indices, self.referenced = {}, {}, set()
         self.double_faces, self.forced_links, self.booking_modes = {}, set(), {}
         check(isinstance(state.get("prefs"), dict) and isinstance(state.get("manual"), dict))
@@ -133,15 +138,23 @@ class Snapshot:
                 if media_ids is not None:
                     check(path[7:] in media_ids, "إحدى الصور غير موجودة. أعد رفعها.")
 
-        codes = set()
-        for board in records(state.get("boards")).values():
+        codes, maintenance_imports = set(), set()
+        self.boards = records(state.get("boards"))
+        for board in self.boards.values():
             strings(board, "code", "company", "gov", "area", "address", "size", "light", "note", "publicNote")
             check(board.get("company") in self.companies and type(board.get("out", False)) is bool)
+            check(type(board.get("bookingDuringMaintenance", False)) is bool)
             code = board.get("code", "").strip().casefold()
             check(code and code not in codes, "رقم موش مكرّر أو فارغ.")
             codes.add(code)
             faces = records(board.get("faces"))
             check(faces)
+            # Only a new board and entirely new faces can arrive with an existing
+            # confirmation during maintenance. A saved flag never grants availability.
+            if (previous and board.get("out") and board.get("bookingDuringMaintenance")
+                    and self.companies[board["company"]]["auto"] and board["id"] not in previous.boards
+                    and previous.faces.keys().isdisjoint(faces)):
+                maintenance_imports.add(board["id"])
             check(type(board.get("paired", False)) is bool)
             if board.get("paired"):
                 check(len(faces) == 2, PAIR)
@@ -187,6 +200,13 @@ class Snapshot:
         for booking in records(state.get("bookings")).values():
             strings(booking, "name", "client", "offer")
             mode = pair_mode(booking)
+            duration = booking.get("durationMode", "cycles")
+            check(duration in ("cycles", "days", "pending"))
+            was_pending = previous and booking["id"] in previous.pending_bookings
+            if duration == "pending":
+                self.pending_bookings.add(booking["id"])
+            elif was_pending:
+                check(duration == "days", NEED_DAYS)
             self.booking_modes[booking["id"]] = mode
             if previous and booking["id"] in previous.booking_modes:
                 check(mode == previous.booking_modes[booking["id"]],
@@ -195,22 +215,33 @@ class Snapshot:
                 check(mode == pair_mode(offers[booking["offer"]]), "يجب أن يطابق ربط الوجهين العرض الأصلي.")
             client = client_key(booking.get("client", ""))
             check(isinstance(booking.get("items"), list))
+            check(duration == "cycles" or booking["items"])
             groups = {}
             for item in booking["items"]:
-                self.period(item, mode)
+                self.period(item, mode, duration)
                 strings(item, "photo", "date")
+                if was_pending and duration != "pending":
+                    check(item.get("status") == "confirmed", NEED_DAYS)
                 if item.get("date"):
                     check(day(item["date"]) <= dt.datetime.now(DAMASCUS).date(), "تاريخ التركيب لا يمكن أن يكون مستقبلياً.")
                 check(item.get("status") in ("hold", "confirmed"))
                 face, start, end = item["face"], item["start"], item["end"]
                 key = (booking["id"], face, start, end)
                 image(("booking",) + key, item.get("photo"))
-                same = previous and key in previous.prior_items
-                if previous and (not same or (item["status"] == "confirmed" and key + ("hold",) in previous.prior_items)):
-                    check(self.allowed(item, mode), BUSY, 409)
-                self.prior_items.add(key)
-                self.prior_items.add(key + (item["status"],))
-                reserved.setdefault(face, []).append((start, end))
+                if previous:
+                    old = previous.prior_items.get(key, {})
+                    board, physical_face = self.faces[face]
+                    if board.get("out") or physical_face.get("out"):
+                        check(all(not item.get(k) or item[k] == old.get(k) for k in ("photo", "date")),
+                              NO_INSTALL, 409)
+                    if not old or (item["status"] == "confirmed" and old["status"] == "hold"):
+                        importing = item["status"] == "confirmed" and board["id"] in maintenance_imports
+                        check(self.allowed(item, mode, importing=importing), BUSY, 409)
+                self.prior_items[key] = item
+                # A hold without dates excludes every other reservation on this face.
+                # Keep the actual empty dates in the state and in the prior-item key.
+                span = (dt.date.min.isoformat(), dt.date.max.isoformat()) if duration == "pending" else (start, end)
+                reserved.setdefault(face, []).append(span)
                 if item["status"] == "confirmed":
                     self.confirmed.setdefault(face, []).append((start, end, client))
                 groups.setdefault((start, end, item["status"]), set()).add(face)
@@ -222,6 +253,7 @@ class Snapshot:
 
         for offer in offers.values():
             strings(offer, "name", "client", "token", "submitted")
+            check("durationMode" not in offer)
             mode = pair_mode(offer)
             token = offer.get("token", "")
             check(re.fullmatch(r"[a-f0-9]{64}", token) and token not in self.offers)
@@ -296,6 +328,7 @@ class Snapshot:
 
     def validate_quote(self, quote):
         strings(quote, "client", "offerId", "createdAt", "updatedAt")
+        check("durationMode" not in quote)
         mode = pair_mode(quote)
         check(type(quote.get("flatList", False)) is bool)
         fields = quote.get("fields")
@@ -382,28 +415,37 @@ class Snapshot:
         for idx, first in enumerate(self.group_indices[token]):
             check((idx in choices) == (first in choices), PAIR)
 
-    def period(self, item, mode):
-        check(isinstance(item, dict) and "pairMode" not in item)
+    def period(self, item, mode, duration="cycles"):
+        check(isinstance(item, dict) and "pairMode" not in item and "durationMode" not in item)
         strings(item, "face", "start", "end")
         check(item.get("face") in self.faces, "يوجد وجه مرتبط بعرض أو حجز. لا يمكن حذفه.")
         self.referenced.add(item["face"])
         if mode == "together":
             self.forced_links.add(item["face"])
         c = self.companies[self.faces[item["face"]][0]["company"]]
-        start, end = day(item.get("start")), day(item.get("end"))
+        if duration == "pending":
+            check(c["auto"] and item.get("status") == "hold" and item.get("start") == item.get("end") == ""
+                  and not item.get("photo") and not item.get("date"), PENDING)
+            return
+        message = BAD_DAYS if duration == "days" else BAD_DATE
+        start, end = day(item.get("start"), message), day(item.get("end"), message)
         delta = (start - day(c["start"])).days
-        check(delta >= 0 and start <= end and delta % c["days"] == 0 and ((end - start).days + 1) % c["days"] == 0, BAD_DATE)
+        check(delta >= 0 and start <= end, message)
+        if duration == "cycles":
+            check(delta % c["days"] == 0 and ((end - start).days + 1) % c["days"] == 0, BAD_DATE)
 
-    def allowed(self, item, mode="default"):
+    def allowed(self, item, mode="default", *, importing=False):
         board = self.faces[item["face"]][0]
         members = self.pair(item["face"], mode) or (item["face"],)
-        if board.get("out") or any(self.faces[f][1].get("out") for f in members):
+        if (board.get("out") and not importing) or any(self.faces[f][1].get("out") for f in members):
             return False
         c = self.companies[board["company"]]
         if c["auto"]:
             return True
         start, end = day(item["start"]), day(item["end"])
-        for n in range(0, (end - start).days + 1, c["days"]):
+        # Manual approvals use the supplier's cycle start, even for a single day mid-cycle.
+        offset = (start - day(c["start"])).days % c["days"]
+        for n in range(-offset, (end - start).days + 1, c["days"]):
             key = c["id"] + "@" + (start + dt.timedelta(days=n)).isoformat()
             if not all(f in self.manual.get(key, ()) for f in members):
                 return False
